@@ -1,0 +1,31 @@
+# Fully pinned production dependency set verified by the regression suite.
+# Upgrade deliberately in a separate change and rerun every check_*.py script.
+aiofiles==25.1.0
+aiogram==3.31.0
+aiohappyeyeballs==2.7.1
+aiohttp==3.14.3
+aiosignal==1.4.0
+aiosqlite==0.22.1
+annotated-types==0.8.0
+attrs==26.1.0
+base58==2.1.1
+certifi==2026.7.22
+cffi==2.0.0
+cryptography==46.0.3
+frozenlist==1.8.0
+greenlet==3.5.5
+idna==3.19
+magic-filter==1.0.12
+multidict==6.7.1
+propcache==0.5.2
+psycopg==3.3.4
+psycopg-binary==3.3.4
+pydantic==2.13.5
+pydantic_core==2.46.5
+pycparser==2.23
+python-dotenv==1.2.3
+SQLAlchemy==2.0.52
+typing-inspection==0.4.4
+typing_extensions==4.16.0
+tzdata==2026.3
+yarl==1.24.5

@@ -1,0 +1,198 @@
+"""Private proxy uploads. Credentials are held only until confirmation or expiry."""
+import asyncio
+import csv
+from ipaddress import ip_address
+import re
+from secrets import token_hex
+from urllib.parse import quote, urlsplit
+
+from .api import ApiError, TelegramError
+from .db import now
+from .presentation import h, keyboard
+from .proxy_traffic import ensure_proxy_workspace_idle
+
+MAX_BYTES = 1024 * 1024
+MAX_ROWS = 1000
+PREVIEW_TTL = 600
+UPLOAD = 'cabinet_proxy_upload'
+BACK = ('↶ Прокси', 'proxies', None)
+RETRY = ('↑ Другой файл', 'px:import', None)
+
+
+def proxy_document(doc):
+    name = str(doc.get('file_name') or '').lower()
+    return name.endswith(('.txt', '.csv')) or not name and doc.get('mime_type') in ('text/plain', 'text/csv')
+
+
+async def read_proxy_input(tg, msg, limit):
+    doc = msg.get('document')
+    if not doc:
+        return msg.get('text', '')
+    if not proxy_document(doc) or (doc.get('file_size') or 0) > limit:
+        raise ValueError()
+    data, _ = await tg.fetch_upload(doc['file_id'], limit)
+    if len(data) > limit:
+        raise ValueError()
+    if data.startswith((b'\xff\xfe', b'\xfe\xff')):
+        return data.decode('utf-16')
+    try:
+        return data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return data.decode('cp1251')
+
+
+def _normalize(line):
+    if len(line) > 500 or '\\' in line:
+        raise ValueError()
+    # Parse delimited exports without splitting punctuation inside URL credentials.
+    if '://' not in line and not re.match(r'^(?:\[[^]]+\]|[^:]+):\d+:', line):
+        sep = next((s for s in ('\t', ';', ',') if s in line), None)
+        if sep and not re.search(r'@[^@]+:\d+$', line):
+            fields = [v.strip() for v in next(csv.reader([line], delimiter=sep, strict=True))]
+            if len(fields) not in (2, 4):
+                raise ValueError()
+            line = ':'.join(fields)
+    scheme, marker, address = line.partition('://')
+    if not marker:
+        scheme, address = 'http', line
+    match = re.fullmatch(r'(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+):([0-9]+):([^:]+):(.+)', address)
+    if match:
+        host, port, login, password = match.groups()
+        address = f'{quote(login,safe="")}:{quote(password,safe="")}@{host}:{port}'
+    if any(ch.isspace() or ord(ch) < 32 for ch in line):
+        raise ValueError()
+    url = urlsplit(scheme + '://' + address)
+    host, port = url.hostname, url.port
+    if (url.scheme not in ('http', 'socks5', 'https') or not host or not port or url.path not in ('', '/')
+            or url.query or url.fragment or (url.username is not None and not url.username)
+            or '%' in host or url.netloc.count('@') > 1):
+        raise ValueError()
+    try:
+        address = ip_address(host)
+    except ValueError:
+        if (not re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)+', host)
+                or host.endswith(('.localhost', '.local', '.internal'))
+                or not re.search(r'[a-z]', host.rsplit('.', 1)[-1])):
+            raise ValueError() from None
+    else:
+        if not address.is_global or address.is_multicast:
+            raise ValueError()
+        host = f'[{address}]' if address.version == 6 else str(address)
+    auth = url.netloc.rpartition('@')[0]
+    return f'{url.scheme}://{auth+"@" if auth else ""}{host}:{port}'
+
+
+def parse_proxy_list(text, limit):
+    unique, invalid = {}, []
+    received = duplicates = 0
+    for index, line in enumerate(text.lstrip('\ufeff').splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith(('#', '//')):
+            continue
+        if not received and re.match(r'^(ip|host|адрес)[;,\t] *(port|порт)([;,\t]|$)', line, re.I):
+            continue
+        received += 1
+        if received > limit:
+            raise ValueError(f'В одной загрузке можно отправить до {limit} прокси.')
+        try:
+            proxy = _normalize(line)
+        except (ValueError, csv.Error):
+            invalid.append(index)
+            continue
+        if proxy in unique:
+            duplicates += 1
+        unique[proxy] = None
+    return list(unique), invalid, duplicates, received
+
+
+class CabinetProxyUploadMixin:
+    _proxy_preview = None
+
+    def forget_proxy_preview(self, token=None):
+        if self._proxy_preview and (token is None or self._proxy_preview[0] == token):
+            self._proxy_preview = None
+
+    async def prompt_proxy_upload(self, uid):
+        if not self.owner(uid):
+            return
+        self.forget_proxy_preview()
+        self.db.save_draft(uid, UPLOAD, 'file', {})
+        await self.say(uid, '<b>↑ Импорт прокси в кабинет</b>\n\n'
+            'Пришли TXT или CSV до 1 МБ либо вставь список сообщением. До 1 000 прокси, по одному на строку.\n\n'
+            '<pre>host:port\nhost:port:login:password\nlogin:password@host:port\n'
+            'socks5://login:password@host:port\nhost;port;login;password</pre>\n'
+            'Без префикса используется HTTP. Можно указать HTTPS или SOCKS5.\n\n'
+            'Сначала покажу результат разбора. Список в кабинете сохранится.',
+            keyboard([('↶ Отмена', 'proxies', None)]))
+
+    async def cabinet_proxy_message(self, uid, msg, *, prompted):
+        if not self.owner(uid):
+            return
+        if prompted:
+            self.forget_proxy_preview()
+            self.db.save_draft(uid, UPLOAD, 'file', {})
+        retry = keyboard([RETRY, BACK])
+        lines = []
+        try:
+            text = await read_proxy_input(self.tg, msg, MAX_BYTES)
+            try:
+                lines, invalid, duplicates, received = await asyncio.to_thread(parse_proxy_list, text, MAX_ROWS)
+            except ValueError as exc:
+                return await self.say(uid, h(exc)+' Раздели файл на части.', retry)
+        except (ValueError, KeyError, TelegramError):
+            return await self.say(uid, 'Не удалось прочитать файл. Пришли TXT или CSV до 1 МБ в UTF-8, UTF-16 или Windows-1251.', retry)
+        finally:
+            if (prompted or lines) and type(msg.get('message_id')) is int and hasattr(self.tg, 'call'):
+                try:
+                    await self.tg.call('deleteMessage', {'chat_id': uid, 'message_id': msg['message_id']})
+                except TelegramError:
+                    pass
+        summary = (f'Строк с данными · {received}\nУникальных прокси · {len(lines)}\n'
+                   f'Повторов в файле · {duplicates}\nОшибок формата · {len(invalid)}')
+        if invalid:
+            summary += '\nПроверь строки ' + ', '.join(map(str, invalid[:20])) + (' и другие' if len(invalid)>20 else '')
+        if not lines:
+            return await self.say(uid, '<b>Прокси не найдены</b>\n\n'+summary+'\nПришли исправленный файл.', retry)
+        token = token_hex(8)
+        self._proxy_preview = (token, lines)
+        asyncio.get_running_loop().call_later(PREVIEW_TTL, self.forget_proxy_preview, token)
+        self.db.save_draft(uid, UPLOAD, 'preview', {'token': token})
+        await self.say(uid, '<b>Импорт прокси в кабинет</b>\n\n'+summary+
+            '\n\nОшибочные строки пропущены. Повторы в кабинете проверим при добавлении. Подтверждение действует 10 минут.',
+            keyboard([(f'Добавить · {len(lines)}', 'px:save_import:'+token, 'success')], [RETRY, BACK]))
+
+    async def confirm_proxy_upload(self, uid, token):
+        if not self.owner(uid):
+            return
+        draft = self.db.draft(uid)
+        if (not draft or draft['mode'] != UPLOAD or draft['data'].get('token') != token
+                or not self._proxy_preview or self._proxy_preview[0] != token or now()-draft['updated_at'] >= PREVIEW_TTL):
+            return await self.say(uid, 'Этот список уже закрыт. Отправь файл заново.', keyboard([RETRY, BACK]))
+        lines = self._proxy_preview[1]
+        try:
+            with self.db.account_action(None):
+                if self.db.account_check_pending():
+                    raise ValueError('Дождись завершения проверки аккаунтов.')
+                await ensure_proxy_workspace_idle(self.api)
+                if not self._proxy_preview or self._proxy_preview[0] != token:
+                    return await self.say(uid, 'Срок подтверждения истёк. Пришли файл ещё раз.', keyboard([RETRY, BACK]))
+                self.forget_proxy_preview(token)
+                self.db.clear_draft(uid)
+                try:
+                    result = await self.api.call('POST', '/v1/proxies', payload={'lines':lines,'replaceEngine':False}, retries=0)
+                except (ValueError, ApiError):
+                    return await self.say(uid, 'Импорт не подтверждён. Проверь список в кабинете перед повторной загрузкой.', keyboard([BACK]))
+        except ValueError as exc:
+            return await self.say(uid, h(exc), keyboard([('Повторить', 'px:save_import:'+token, 'primary'), BACK]))
+        except ApiError:
+            return await self.say(uid, 'Не удалось проверить занятость кабинета. Прокси не отправлены.',
+                                  keyboard([('Повторить', 'px:save_import:'+token, 'primary'), BACK]))
+        info = result.get('import') if isinstance(result, dict) else None
+        added, skipped = (info.get('added'), info.get('duplicates')) if isinstance(info, dict) else (None, None)
+        if any(type(n) is not int or n < 0 for n in (added, skipped)) or added+skipped > len(lines):
+            return await self.say(uid, 'Кабинет не подтвердил количество добавленных прокси. Обнови список.', keyboard([BACK]))
+        summary = f'Добавлено · {added}\nУже в кабинете · {skipped}\nНе принято · {len(lines)-added-skipped}'
+        if result.get('engineSync') == 'pending':
+            summary += '\nСинхронизация ещё выполняется.'
+        await self.say(uid, '<b>Импорт завершён</b>\n\n'+summary,
+            keyboard([('✓ Проверить все', 'px:check', 'primary')], [RETRY, BACK]))

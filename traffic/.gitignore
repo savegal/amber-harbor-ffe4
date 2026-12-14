@@ -1,0 +1,28 @@
+# Secrets
+.env*
+!.env.example
+!.env.production.example
+
+# Runtime state and local databases
+.runtime/
+subscriber-import/
+backups/
+/output/
+/reports/
+/.codex-remote-attachments/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Python/tool caches
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+
+# Local logs and temporary diagnostics
+*.log
+out.txt
+temp_*.txt

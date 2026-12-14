@@ -1,0 +1,17 @@
+[Unit]
+Description=Verified PostgreSQL backup for admin bot
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+User=adminbot
+Group=adminbot
+SupplementaryGroups=docker
+WorkingDirectory=/opt/admin-bot
+Environment=PROJECT_DIR=/opt/admin-bot
+Environment=ENV_FILE=/opt/admin-bot/.env
+ExecStart=/opt/admin-bot/deploy/backup_postgres.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

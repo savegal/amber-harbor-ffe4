@@ -1,0 +1,36 @@
+# Secrets and live configs
+.env
+.env.*
+!.env.example
+!.env.production.example
+*.keys
+
+# Virtual environments and Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Databases, runtime state, logs, backups, reports and exports
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3*
+.runtime/
+data/
+private/
+backups/
+reports/
+output/
+subscriber-import/
+.codex-remote-attachments/
+*.log
+*.jsonl
+*.tmp
+*.zip
+dead_buttons_report.*
+out.txt
+temp_*.txt

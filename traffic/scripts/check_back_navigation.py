@@ -1,0 +1,152 @@
+"""Regression checks for contextual Back navigation in Telegram panels."""
+
+from __future__ import annotations
+
+import inspect
+import sys
+from pathlib import Path
+
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+import app
+from keyboards import kb_offer_card
+
+
+def _buttons(markup) -> list[tuple[str, str]]:
+    return [
+        (str(button.text or ""), str(button.callback_data or ""))
+        for row in getattr(markup, "inline_keyboard", [])
+        for button in row
+    ]
+
+
+def main() -> int:
+    offer_id = 731
+
+    # An admin using the ordinary offer catalogue must remain in that
+    # catalogue; being an admin alone must not switch the Back destination.
+    ordinary_stats = app._admin_offer_subview_callback(
+        "adm_offer_stats",
+        offer_id,
+        page=0,
+        return_offer_page=7,
+    )
+    ordinary_buttons = _buttons(kb_offer_card(
+        offer_id,
+        is_admin=True,
+        back_callback="offers:page:7",
+        links_callback=f"offer_links:{offer_id}:page:0:op:7",
+        stats_callback=ordinary_stats,
+        stop_callback=f"offer_stop:{offer_id}:r:o:7",
+    ))
+    assert ("← Назад", "offers:page:7") in ordinary_buttons
+    assert ("▤ Статистика", ordinary_stats) in ordinary_buttons
+    assert ("⊘ Остановить", f"offer_stop:{offer_id}:r:o:7") in ordinary_buttons
+    assert app._admin_offer_subview_back_callback(offer_id, 7) == (
+        f"offer_open:{offer_id}:page:7"
+    )
+    assert app._offer_return_card_callback(offer_id, "o", 7) == (
+        f"offer_open:{offer_id}:page:7"
+    )
+    assert app._offer_return_list_callback("o", 7) == "offers:page:7"
+
+    # Administrator catalogue pages are preserved through the card,
+    # analytics screens and destructive confirmations.
+    admin_stats = app._admin_offer_subview_callback(
+        "adm_offer_stats",
+        offer_id,
+        page=3,
+        return_admin_page=11,
+    )
+    assert app._parse_admin_offer_subview_admin_page(admin_stats) == 11
+    assert app._admin_offer_subview_back_callback(offer_id, None, 11) == (
+        f"adm_offer_detail:{offer_id}:sp:11"
+    )
+    assert app._offer_return_card_callback(offer_id, "a", 11) == (
+        f"adm_offer_detail:{offer_id}:sp:11"
+    )
+    assert app._offer_return_list_callback("a", 11) == "adm_offers:page:11"
+    assert app._parse_offer_return_context(
+        f"offer_stop_confirm:{offer_id}:r:a:11"
+    ) == ("a", 11)
+
+    # The payments panel remembers whether it was opened from the global
+    # payment list or from the traffer card, including nested confirmations.
+    from_card = app._team_payables_worker_callback(
+        912,
+        5,
+        from_worker_card=True,
+        suffix="refresh:details:2",
+    )
+    from_list = app._team_payables_worker_callback(
+        912,
+        5,
+        from_worker_card=False,
+        suffix="refresh:details:2",
+    )
+    assert app._payables_from_worker_card(from_card)
+    assert not app._payables_from_worker_card(from_list)
+    assert from_card.endswith(":src:w")
+    assert not from_list.endswith(":src:w")
+    nested = app._with_payables_origin(
+        "adm_team_payables_mark_bundle_confirm:912:normal:pg:5",
+        True,
+    )
+    assert app._payables_from_worker_card(nested)
+    assert app._extract_source_page(nested) == 5
+
+    worker_card_source = inspect.getsource(app.adm_worker_card)
+    payables_source = inspect.getsource(app._render_admin_team_payables_worker_panel)
+    assert "from_worker_card=True" in worker_card_source
+    assert 'text="← К карточке траффера"' in payables_source
+    assert 'text="← К списку выплат"' in payables_source
+
+    # Transition channels preserve both entry points: Settings returns to
+    # Settings, while a detail opened from a traffer card returns to that card.
+    assert app._admin_transition_list_callback(4, "admin") == "adm_transitions:page:4"
+    assert app._admin_transition_list_callback(4, "settings") == (
+        "adm_transitions:page:4:src:settings"
+    )
+    settings_buttons = _buttons(app._admin_transition_list_markup(
+        {
+            "page": 0,
+            "total_pages": 1,
+            "items": [],
+        },
+        source="settings",
+    ))
+    assert ("← Назад", "adm_settings") in settings_buttons
+    transition_detail_source = inspect.getsource(app.adm_transition_detail)
+    assert 'source_kind == "worker"' in transition_detail_source
+    assert 'back_text = "← К карточке траффера"' in transition_detail_source
+
+    # Representative production IDs and pages must remain valid Telegram
+    # callback payloads (Telegram accepts at most 64 UTF-8 bytes).
+    representative_callbacks = (
+        app._admin_offer_subview_callback(
+            "adm_offer_quality_refresh",
+            9_999_999,
+            page=999,
+            return_admin_page=999,
+        ),
+        app._team_payables_worker_callback(
+            9_999_999,
+            999,
+            from_worker_card=True,
+            suffix="refresh:details:999",
+        ),
+        "adm_transition:9999999:worker:9999999:page:999",
+        app._admin_transition_list_callback(999, "settings"),
+    )
+    for callback in representative_callbacks:
+        assert len(callback.encode("utf-8")) <= 64, callback
+
+    print("OK: contextual Back navigation checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

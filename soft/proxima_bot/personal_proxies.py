@@ -1,0 +1,627 @@
+from collections import Counter
+from hashlib import blake2s
+from ipaddress import ip_address
+import re
+from secrets import token_hex
+from .proxy_upload import parse_proxy_list, read_proxy_input
+
+from .accounts import check_status
+from .api import ApiError, TelegramError
+from .db import MAX_USER_ID, OPEN_STATES, now
+from .message_privacy import neutral_text
+from .presentation import h, keyboard, rich_table
+from .proxy_console import DRAFT_LIFETIME, check_progress, ensure_proxies_unbound, proxy_details
+from .proxy_traffic import (LITE_CHECKING, LITE_EXHAUSTED, LITE_FAILED, assign_personal_proxies,
+                            ensure_proxy_workspace_idle, format_proxy_bytes, personal_account_has_proxy, personal_proxy_inventory,
+                            proxy_endpoint, proxy_row_status)
+from .proxy_ui import FILTERS, MARKERS, ProxyPage, short_name
+from .rich_ui import HOME_BACK, screen
+
+
+IMPORT_LIMIT = 100
+FILE_LIMIT = 100 * 1024
+INPUT_TTL = 600
+STATUS = {'valid':'Работает','failed':'Ошибка подключения','unknown':'Нет результата',
+          LITE_CHECKING:'Уточняем статус', LITE_EXHAUSTED:'Трафик закончился', LITE_FAILED:'Прокси не работает'}
+GROUP = {LITE_FAILED:'failed', LITE_EXHAUSTED:'failed', LITE_CHECKING:'unknown'}
+REMOVE_DRAFT = 'personal_proxy_remove'
+
+
+def _proxy_ref(pid):
+    # Reserve room for the current filter and page within a 64-byte callback.
+    return pid if len(pid) <= 36 else '~' + blake2s(pid.encode(),digest_size=12).hexdigest()
+
+
+def _resolve_ref(inventory, ref):
+    if not ref.startswith('~'):
+        return ref if ref in inventory else None
+    return next((pid for pid in inventory if _proxy_ref(pid)==ref),None)
+
+
+def _personal_route(status, page):
+    return 'pp:mine' if status == 'all' and not page else f'pp:list:{status}:{page}'
+
+
+def _address(row):
+    host,port = proxy_endpoint(row['address'])
+    return f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
+
+
+def _proxy_version(row):
+    identity = f'{row.get("createdAt")}:{row["address"]}'
+    return blake2s(identity.encode(),digest_size=16).hexdigest()
+
+
+def parse_personal_proxies(text):
+    return parse_proxy_list(text, IMPORT_LIMIT)
+
+
+class PersonalProxiesMixin:
+    def personal_proxy_access(self, uid):
+        return (self.db.proxy_mode_for(uid)=='personal' and self.db.is_active(uid,self.cfg.owner_id)
+                and getattr(self,'personal_proxy_target_allowed',lambda _uid:False)(uid))
+
+    def personal_proxy_viewable(self, uid, member):
+        return self.personal_proxy_access(uid) or (self.owner(uid) and member is not None
+            and getattr(self,'personal_proxy_target_allowed',lambda _uid:False)(member))
+
+    def personal_proxy_uploads_enabled(self,uid):
+        legacy=bool(self.db.personal_proxy_config()['uploads_enabled'])
+        policy=getattr(self,'proxy_import_policy',None)
+        return policy(uid,legacy) if policy else legacy
+
+    async def personal_proxy_admin(self, uid):
+        if not self.owner(uid):
+            return
+        cfg=self.db.personal_proxy_config()
+        member=cfg['member_id']
+        enabled=bool(member and self.personal_proxy_uploads_enabled(member))
+        values=[('Трафер',self._member_label(member) if member else 'Пул пока не подключён'),
+                ('Загрузка личных прокси','Разрешена' if enabled else 'Выключена')]
+        rows=[]
+        if member:
+            imports=self.db.conn.execute('''SELECT COUNT(*),COALESCE(SUM(added),0),COALESCE(SUM(duplicates),0),
+                COALESCE(SUM(invalid),0) FROM personal_proxy_imports WHERE user_id=?''',(member,)).fetchone()
+            stats=self.db.proxy_overview(member)
+            values.extend(zip(('Загрузок','Добавлено','Дубликатов','Ошибок формата'),imports))
+            values.append(('Подтверждённый личный расход за месяц',format_proxy_bytes(stats['personal'])))
+            policy_route=(f'ws:proxy-policy:{member}' if hasattr(self,'proxy_import_policy')
+                          else f'pp:uploads:{int(not enabled)}')
+            rows=[[('Правило трафера' if hasattr(self,'proxy_import_policy') else
+                    ('Запретить загрузку' if enabled else 'Разрешить загрузку'),policy_route,'primary')],
+                  [('Состояние личных прокси','pp:mine',None)]]
+        elif getattr(self,'personal_proxy_workspace_ready',lambda:False)():
+            rows.append([('Подключить трафера','pp:attach','primary')])
+        elif hasattr(self,'proxy_import_policy'):
+            values=[('Подключение и импорт','Открой список траферов')]
+        else:
+            values.append(('Для подключения','Открой отдельный кабинет через /workspaces'))
+        if hasattr(self,'proxy_import_policy'):
+            rows.insert(0,[('Выбрать трафера','ws:proxy-policy:members:0','primary'),
+                           ('Общее правило','ws:proxy-policy',None)])
+        rich,plain=screen('Личные прокси · управление',values,caption='Личный кабинет обслуживает одного трафера.')
+        await self.tg.rich(uid,rich,plain,keyboard(*rows,[('↶ Прокси','proxies',None),('Трафик команды','traffic:admin:0',None)]))
+
+    async def personal_binding_count(self, uid):
+        ids = self.db.account_ids(uid)
+        if not ids:
+            return 0,0
+        try:
+            accounts = await self.api.accounts_for(ids)
+        except ApiError:
+            return None,len(ids)
+        if set(self.db.account_ids(uid)) != set(ids) or any(
+                accounts.get(aid,{}).get('accountId') != aid for aid in ids):
+            return None,len(ids)
+        return sum(personal_account_has_proxy(accounts[aid]) for aid in ids),len(ids)
+
+    async def personal_proxy_screen(self, uid, page=0, *, status='all', note='', return_workspace=''):
+        owner = self.owner(uid)
+        member = self.db.personal_proxy_config()['member_id']
+        if not self.personal_proxy_viewable(uid,member):
+            if owner or member == uid:
+                return await self.say(uid,'Личные прокси сейчас недоступны. Проверь подключение кабинета.',keyboard([HOME_BACK]))
+            return
+        back = ('↶ Управление','pp:admin',None) if owner else HOME_BACK
+        return_row=[('↶ В прежний кабинет','ws:proxy-return:'+return_workspace,None)] if return_workspace and not owner else []
+        enabled = not owner and self.personal_proxy_uploads_enabled(uid)
+        imports,finance,source = [],[],[]
+        if not owner:
+            if enabled:
+                imports = [('↑ Импортировать прокси','pp:upload',None)]
+            finance = [('Мой трафик','traffic',None),('Мои аккаунты','accounts',None)]
+            traffic = getattr(self,'proxy_workspace_for',lambda _uid,_mode:None)(uid,'shared')
+            if traffic:
+                source.append(('Пакеты трафика',f'ws:proxy:{traffic}',None))
+            if hasattr(self,'proxy_import_policy'):
+                source.append(('Выбрать источник','ws:proxy-source',None))
+                if not enabled:
+                    imports = [('Статус импорта','ws:proxy-help',None)]
+        managed = getattr(self, 'flash_lite', None)
+        purchased = managed.managed_ids(member) if managed else set()
+        sources = managed.purchase_sources(uid) if purchased and not owner else []
+        shop = [] if owner else self.proxy_store_controls(uid,purchase_source=sources[0] if len(sources)==1 else None)
+        try:
+            inventory,only = await personal_proxy_inventory(self.api,require_only=False)
+        except (ApiError,ValueError):
+            rich,plain = screen('Личные прокси',subtitle=note,
+                caption='Список временно недоступен. Обнови раздел, чтобы повторить запрос.')
+            return await self.section_screen(uid,'proxies',rich,plain,keyboard(
+                [('↻ Обновить список',_personal_route(status,page),'primary')],shop,imports,finance,source,return_row,[back]))
+        unavailable,_ = await managed.issues(member,inventory) if purchased else ({},[])
+        statuses = {pid:unavailable.get(pid,proxy_row_status(row)) for pid,row in inventory.items()}
+        groups = {pid:GROUP.get(state,state) for pid,state in statuses.items()}
+        counts = Counter(statuses.values())
+        view = ProxyPage(groups,status,page)
+        refresh = _personal_route(status,view.page)
+        values = []
+        if not owner:
+            if cabinet:=getattr(self,'cabinet_name',''):
+                values.append(('Кабинет',neutral_text(cabinet)))
+            values.append(('Импорт', 'Разрешён' if enabled else 'Выключен'))
+        if inventory:
+            values.extend([('Всего',len(inventory)),('Готовы к работе' if only else 'Прошли проверку',counts['valid'])])
+            if purchased:
+                values.append(('Из пакетов',len(purchased.intersection(inventory))))
+            if counts[LITE_EXHAUSTED]:
+                values.append(('Трафик закончился',counts[LITE_EXHAUSTED]))
+        try:
+            check = await self.api.call('GET','/v1/proxies/check',retries=0)
+        except ApiError:
+            check = {}
+        check_state = check_status(check)
+        checking, idle = check_state == 'active', check_state == 'idle'
+        bound,total = None,0
+        if checking:
+            values.append(('Проверка выполняется',check_progress(check)))
+        elif inventory and not owner and only and counts['valid']:
+            bound,total = await self.personal_binding_count(uid)
+            if total:
+                values.append(('Аккаунты с прокси',f'{bound} из {total}' if bound is not None else 'Нет данных'))
+        if not self.personal_proxy_viewable(uid,member):
+            return
+        replacement,actions = [],[]
+        if not owner and idle:
+            if counts[LITE_EXHAUSTED] or counts[LITE_FAILED] or purchased.difference(inventory):
+                replacement.append(('Проверить и выбрать замену','pp:lite-replace','primary'))
+            if inventory:
+                can_bind = counts['valid'] and only and bound is not None and bound < total
+                actions.append(('✓ Проверить все','pp:check','primary' if not can_bind and not replacement else None))
+                if can_bind:
+                    actions.append(('Привязать','pp:bind',None if replacement else 'primary'))
+        if checking:
+            actions = [('↻ Обновить проверку',refresh,'primary')]
+        hint = ''
+        if not only and inventory:
+            hint = 'Режим «Только личные прокси» ещё не подтверждён. Новые заказы ждут. '
+            hint += 'Проверь настройки кабинета.' if owner else 'Обратись к владельцу.'
+        elif checking:
+            hint = 'Дождись окончания проверки, затем обнови результат.'
+        elif not idle and inventory:
+            hint = 'Не удалось узнать ход проверки. Обнови список чуть позже.'
+        elif replacement and counts[LITE_EXHAUSTED]:
+            hint = 'Трафик части купленных прокси закончился. Когда новый пакет пройдёт проверку, нажми «Проверить и выбрать замену».'
+        elif replacement:
+            hint = 'Часть купленных прокси недоступна. Подбери замену и проверь её перед подтверждением.'
+        elif not inventory:
+            shop_action=next((label for label,route,_ in shop if route=='pay:budget' or route.startswith('ws:budget:')),'')
+            hint = 'Список пока пуст. '
+            if enabled:
+                hint += 'Нажми «Импортировать прокси» и отправь список текстом, TXT или CSV.'
+                if shop_action:
+                    hint += f' Для покупки доступна кнопка «{shop_action}».'
+            elif shop_action:
+                hint += f' Открой «{shop_action}».'
+            elif owner:
+                hint += 'Здесь появятся прокси участника.'
+            else:
+                hint += 'Загрузка личных прокси выключена. Обратись к владельцу.'
+        elif not owner:
+            if counts['valid'] and not total:
+                hint = 'Добавь аккаунты в разделе «Мои аккаунты», чтобы подключить прокси.'
+            elif status == 'failed' and counts['failed']:
+                hint = 'Открой прокси с ошибкой и нажми «Проверить этот прокси».'
+            elif counts['valid'] and bound is not None and bound < total:
+                hint = 'Нажми «Привязать», чтобы подключить рабочие прокси к аккаунтам без привязки.'
+            elif counts['unknown'] or counts['failed']:
+                hint = 'Нажми «Проверить все», чтобы обновить статус подключения.'
+            elif counts[LITE_CHECKING]:
+                hint = 'Уточняем доступность пакета. Обнови список чуть позже.'
+        rich,plain = screen('Личные прокси',subtitle=note or hint)
+        if values:
+            rich += rich_table(('Состояние','Сейчас'),values)
+            plain += '\n\n'+'\n'.join(f'{h(label)} · <b>{h(value)}</b>' for label,value in values)
+        if note and hint and (not only or replacement):
+            rich += '<p>'+h(hint)+'</p>'
+            plain += '\n\n'+h(hint)
+        rows = []
+        if inventory:
+            cards = []
+            for index,pid in view.visible:
+                if pid in purchased and not owner:
+                    name = f'Из пакета №{index}'
+                else:
+                    address = _address(inventory[pid])
+                    name = f'{index}. ' + short_name(address if owner else neutral_text(address))
+                state = statuses[pid]
+                state_label = {'failed':'Ошибка',LITE_FAILED:'Ошибка',LITE_EXHAUSTED:'Нет трафика'}.get(state,STATUS[state])
+                label = f'{MARKERS[groups[pid]]} {name} · {state_label}'
+                cards.append((label,'pp:item:'+_proxy_ref(pid)+view.suffix,None))
+            items,text,rows = view.render('pp:list:',cards,pending_label='Ожидают')
+            rich += items
+            plain += text
+        controls = [replacement,actions,imports,shop]
+        nav = [finance,source,return_row,[back] if checking else [('↻ Обновить',refresh,None),back]]
+        await self.section_screen(uid,'proxies',rich,plain,keyboard(*controls,*nav),
+                                  fallback_keyboard=keyboard(*controls,*rows,*nav))
+
+    async def personal_proxy_attach(self, uid, text):
+        if not self.owner(uid):
+            return
+        back=keyboard([('↶ Личные прокси','pp:admin',None)])
+        if not re.fullmatch(r'[1-9][0-9]{0,18}',text.strip()) or int(text)>MAX_USER_ID:
+            return await self.say(uid,'Введи Telegram ID трафера.',back)
+        target=int(text)
+        eligible=getattr(self,'personal_proxy_target_allowed',lambda _target:False)
+        if target==uid or not self.db.user(target) or not eligible(target):
+            return await self.say(uid,'Подключи одного трафера к отдельному кабинету через /workspaces и выдай ему доступ.',back)
+        try:
+            await self.connect_personal_proxy(uid,target,eligible)
+        except (ApiError,ValueError):
+            return await self.say(uid,'Не удалось подтвердить отдельный кабинет без общего пакета и незавершённых заказов.',back)
+        self.db.clear_draft(uid)
+        await self.personal_proxy_admin(uid)
+
+    async def connect_personal_proxy(self, uid, target, eligible):
+        if not self.owner(uid) or target==uid:
+            raise ValueError('Подключить личные прокси может владелец.')
+        with self.db.account_action(None):
+            await personal_proxy_inventory(self.api,require_only=False)
+            await ensure_proxy_workspace_idle(self.api)
+            with self.db._write_transaction():
+                if not eligible(target) or self.db.personal_proxy_config()['member_id'] is not None:
+                    raise ValueError('Подключение кабинета изменилось. Открой карточку трафера заново.')
+                open_tasks=','.join('?' for _ in OPEN_STATES)
+                if (self.db.conn.execute(f'SELECT 1 FROM tasks WHERE state IN ({open_tasks}) LIMIT 1',OPEN_STATES).fetchone()
+                        or self.db.conn.execute('SELECT 1 FROM accounts WHERE user_id<>? LIMIT 1',(target,)).fetchone()
+                        or self.db.outstanding_proxy_credit()
+                        or self.db.conn.execute("SELECT 1 FROM payment_invoices WHERE product='proxy' AND state='open' LIMIT 1").fetchone()):
+                    raise ValueError('Для личного пула нужен кабинет без чужих аккаунтов, открытых заказов и пакетов.')
+                self.db.register(target)
+                self.db.conn.execute('UPDATE personal_proxy_config SET member_id=? WHERE id=1',(target,))
+                self.db.conn.execute('UPDATE proxy_traffic_config SET sales_enabled=0 WHERE id=1')
+        self.db.log(uid,'personal_proxy_connected',str(target))
+
+    async def personal_proxy_callback(self, uid, data, *, return_workspace=''):
+        if not data.startswith('pp:'):
+            return False
+        cfg=self.db.personal_proxy_config()
+        owner=self.owner(uid)
+        if owner and data in ('pp:admin','pp:attach','pp:uploads:0','pp:uploads:1'):
+            draft=self.db.draft(uid)
+            if draft and draft['mode']=='personal_proxy_attach':
+                self.db.clear_draft(uid)
+            if data=='pp:attach' and not cfg['member_id'] and getattr(self,'personal_proxy_workspace_ready',lambda:False)():
+                self.db.save_draft(uid,'personal_proxy_attach','member',{})
+                await self.say(uid,'Отправь Telegram ID трафера. Он должен быть единственным участником этого кабинета.',
+                               keyboard([('↶ Отмена','pp:admin',None)]))
+            else:
+                if data.startswith('pp:uploads:') and cfg['member_id']:
+                    enabled=int(data[-1])
+                    if setter:=getattr(self,'set_proxy_import_exception',None):
+                        setter(cfg['member_id'],bool(enabled))
+                    else:
+                        self.db.conn.execute('UPDATE personal_proxy_config SET uploads_enabled=? WHERE id=1',(enabled,))
+                    self.db.log(uid,'personal_proxy_uploads',str(enabled))
+                await self.personal_proxy_admin(uid)
+            return True
+        if not owner and data in ('pp:upload','pp:import_info'):
+            if not self.db.is_active(uid,self.cfg.owner_id):
+                await self.access(uid)
+                return True
+            connected=self.personal_proxy_access(uid)
+            if not connected and (entry:=getattr(self,'open_personal_import',None)):
+                await entry(uid)
+                return True
+            if not connected or not self.personal_proxy_uploads_enabled(uid):
+                text=('Владелец выключил загрузку личных прокси.' if connected else
+                      'Для твоего аккаунта импорт пока не подключён. '
+                      'Попроси владельца открыть твою карточку и нажать «Подключить личные прокси».')
+                rich,plain=screen('Импорт прокси',subtitle=text)
+                await self.tg.rich(uid,rich,plain,keyboard([('↶ Мои прокси','proxies',None)]))
+                return True
+            data='pp:upload'
+        if not self.personal_proxy_viewable(uid,cfg['member_id']):
+            if data=='pp:mine':
+                await self.personal_proxy_screen(uid)
+            return True
+        draft=self.db.draft(uid)
+        if data=='pp:upload' and not return_workspace and draft and draft['mode']=='personal_proxy_upload':
+            return_workspace=draft['data'].get('return_workspace','')
+        if match:=re.fullmatch(r'pp:confirm:([0-9a-f]{16})',data):
+            await self.confirm_personal_proxy_removal(uid,draft,match[1])
+            return True
+        if draft and draft['mode'] in ('personal_proxy_upload',REMOVE_DRAFT):
+            self.db.clear_draft(uid)
+        if data=='pp:mine' or re.fullmatch(r'pp:page:[0-9]{1,6}',data):
+            await self.personal_proxy_screen(uid,0 if data=='pp:mine' else int(data.rsplit(':',1)[1]))
+        elif match:=re.fullmatch(r'pp:list:([a-z]+):([0-9]{1,6})',data):
+            if match[1] in FILTERS:
+                await self.personal_proxy_screen(uid,int(match[2]),status=match[1])
+        elif not owner and data=='pp:upload':
+            self.db.save_draft(uid,'personal_proxy_upload','lines',{'return_workspace':return_workspace} if return_workspace else {})
+            cabinet=neutral_text(getattr(self,'cabinet_name',''))
+            rich,plain=screen('Импорт прокси',[('Куда загрузим',cabinet)] if cabinet else (),
+                subtitle='Пришли TXT, CSV или вставь список сообщением.')
+            formats=['host:port','host:port:login:password','http://login:password@host:port',
+                     'https://login:password@host:port','socks5://login:password@host:port']
+            hint=f'Один прокси на строку. До {IMPORT_LIMIT} строк и {FILE_LIMIT//1024} КБ. Без префикса используется HTTP.'
+            result='Бот пропустит повторы, укажет номера строк с ошибками и запустит проверку добавленных прокси.'
+            rich+='<p>'+hint+'</p><pre>'+h('\n'.join(formats))+'</pre><footer>'+result+'</footer>'
+            plain+='\n\n'+hint+'\n<pre>'+h('\n'.join(formats))+'</pre>\n'+result
+            back= [('↶ В прежний кабинет','ws:proxy-return:'+return_workspace,None)] if return_workspace else []
+            await self.tg.rich(uid,rich,plain,keyboard(back,[('↶ Личные прокси','pp:mine',None)]))
+        elif not owner and data in ('pp:check','pp:bind'):
+            await self.personal_proxy_operation(uid,data)
+        elif not owner and (data in ('pp:lite-replace','pp:lite-cancel')
+                            or re.fullmatch(r'pp:lite-confirm:[0-9a-f]{12}', data)):
+            await self.personal_proxy_replacement(uid, data)
+        elif match:=re.fullmatch(r'pp:(item|remove|test):([A-Za-z0-9_-]{1,48}|~[0-9a-f]{24})(?::([a-z]+):([0-9]{1,6}))?',data):
+            status = match[3] or 'all'
+            page = int(match[4] or 0)
+            if status in FILTERS:
+                if match[1]=='test':
+                    if not owner:
+                        await self.personal_proxy_operation(uid,'pp:check',ref=match[2],status=status,page=page)
+                else:
+                    await self.personal_proxy_item(uid,match[2],remove=match[1]=='remove',status=status,page=page)
+        return True
+
+    async def personal_proxy_item(self, uid, ref, *, remove=False, status='all', page=0):
+        member = self.db.personal_proxy_config()['member_id']
+        if not self.personal_proxy_viewable(uid,member):
+            return
+        back = [('↶ К списку',_personal_route(status,page),None)]
+        try:
+            inventory,_ = await personal_proxy_inventory(self.api,require_only=False)
+        except (ApiError,ValueError):
+            return await self.say(uid,'Не удалось открыть карточку. Обнови список и попробуй снова.',keyboard(back))
+        if not self.personal_proxy_viewable(uid,member):
+            return
+        pid = _resolve_ref(inventory,ref)
+        if pid is None:
+            return await self.say(uid,'Прокси больше нет в списке. Обнови раздел.',keyboard(back))
+        row = inventory[pid]
+        managed = getattr(self,'flash_lite',None)
+        purchased = managed and pid in managed.managed_ids(member)
+        suffix = '' if status == 'all' and not page else f':{status}:{page}'
+        index = list(inventory).index(pid)+1
+        address = _address(row)
+        name = address if self.owner(uid) else neutral_text(address)
+        if remove and not purchased:
+            nonce = token_hex(8)
+            self.db.save_draft(uid,REMOVE_DRAFT,'confirm',dict(pid=pid,member=member,nonce=nonce,
+                               version=_proxy_version(row),status=status,page=page))
+            rich,plain = screen(f'Удалить личный прокси №{index}?', [('Адрес',name)],
+                caption='Для восстановления понадобится повторный импорт. Перед удалением бот проверит привязки и активные задачи.')
+            return await self.tg.rich(uid,rich,plain,keyboard(
+                [('× Удалить прокси','pp:confirm:'+nonce,'danger')],[('↶ Отмена','pp:item:'+_proxy_ref(pid)+suffix,None)]))
+        state = proxy_row_status(row)
+        rows = []
+        if purchased:
+            failures,_ = await managed.issues(member,inventory,focus={pid})
+            state = failures.get(pid,state)
+            available = await managed.line_remaining(member,pid)
+            values = [('Источник','Купленный пакет'),
+                      ('Остаток пакета','Уточняется' if available is None else format_proxy_bytes(available))]
+            caption = 'Остаток общий для всех подключений пакета.'
+            if not self.owner(uid):
+                if state in (LITE_FAILED,LITE_EXHAUSTED):
+                    rows.append([('Проверить и выбрать замену','pp:lite-replace','primary')])
+                sources = managed.purchase_sources(uid)
+                controls = self.proxy_store_controls(uid,purchase_source=sources[0] if len(sources)==1 else None)
+                rows.append([btn for btn in controls if btn[0]=='Мои покупки'])
+        else:
+            values = [('Источник','Импорт')]
+            caption = 'Остаток трафика и срок действия уточни у продавца.'
+            rows.append([('× Удалить из списка','pp:remove:'+_proxy_ref(pid)+suffix,'danger')])
+        if not self.owner(uid) and state not in (LITE_EXHAUSTED,LITE_FAILED):
+            rows.insert(0,[('✓ Проверить этот прокси','pp:test:'+_proxy_ref(pid)+suffix,'primary')])
+        if self.owner(uid) or not purchased:
+            values.append(('Адрес',name))
+        values.insert(0,('Статус',STATUS[state]))
+        values.extend(proxy_details(self,row))
+        if isinstance(row.get('egressIp'),str):
+            try:
+                exit_ip = ip_address(row['egressIp'])
+            except ValueError:
+                pass
+            else:
+                if exit_ip.is_global and not exit_ip.is_multicast and '%' not in str(exit_ip):
+                    values.append(('Выходной IP при проверке', str(exit_ip)))
+        rich,plain = screen(f'Личный прокси №{index}',values,caption=caption)
+        await self.tg.rich(uid,rich,plain,keyboard(*rows,back))
+
+    async def confirm_personal_proxy_removal(self, uid, draft, nonce):
+        back = keyboard([('↶ Личные прокси','pp:mine',None)])
+        if not draft or draft['mode'] != REMOVE_DRAFT or draft['data'].get('nonce') != nonce:
+            return await self.say(uid,'Подтверждение уже недействительно. Открой карточку заново.',back)
+        data = draft['data']
+        self.db.clear_draft(uid)
+        if now()-draft['updated_at'] > DRAFT_LIFETIME:
+            return await self.say(uid,'Время подтверждения истекло. Открой карточку заново.',back)
+        pid,member = data['pid'],data['member']
+        back = keyboard([('↶ К списку',_personal_route(data['status'],data['page']),None)])
+        try:
+            with self.db.account_action(None):
+                self.db.require_unmanaged_proxies([pid])
+                inventory,_ = await personal_proxy_inventory(self.api,require_only=False)
+                if pid not in inventory or _proxy_version(inventory[pid]) != data['version']:
+                    return await self.say(uid,'Прокси изменился или уже удалён. Обнови список.',back)
+                await ensure_proxy_workspace_idle(self.api)
+                await ensure_proxies_unbound(self.api,inventory,[pid])
+                if self.db.personal_proxy_config()['member_id'] != member or not self.personal_proxy_viewable(uid,member):
+                    return
+                await self.api.call('DELETE','/v1/proxies',payload={'ids':[pid]},retries=0)
+        except ValueError:
+            return await self.say(uid,'Удаление недоступно. Проверь привязки и дождись завершения задач и проверок.',back)
+        except ApiError:
+            return await self.say(uid,'Удаление не подтверждено. Обнови список перед повтором.',back)
+        self.db.log(uid,'personal_proxy_removed',pid)
+        await self.personal_proxy_screen(uid,data['page'],status=data['status'],note='Прокси удалён из списка.')
+
+    async def personal_proxy_operation(self, uid, action, *, ref=None, status='all', page=0):
+        note=''
+        try:
+            with self.db.account_action(None):
+                inventory,_=await personal_proxy_inventory(self.api,require_only=False)
+                await ensure_proxy_workspace_idle(self.api)
+                if not self.personal_proxy_access(uid):
+                    return
+                if action=='pp:check':
+                    if not inventory:
+                        raise ValueError('Список пуст.')
+                    payload = {}
+                    if ref is not None:
+                        pid = _resolve_ref(inventory,ref)
+                        if pid is None:
+                            raise ValueError('Список изменился.')
+                        payload = {'ids':[pid]}
+                    await self.api.call('POST','/v1/proxies/check',payload=payload,retries=0)
+                    note='Проверка запущена. Обнови раздел, чтобы посмотреть результат.'
+                else:
+                    bound,unchanged,failed,remaining=await self.bind_personal_proxies(uid,inventory)
+                    note=f'Привязано · {bound}\nУже настроено · {unchanged}\nНе удалось · {failed}'
+                    if remaining:
+                        note+=f'\nЕщё ждут привязки · {remaining}. Нажми «Привязать» снова.'
+        except (ApiError,ValueError):
+            note='Операция сейчас недоступна. Проверь список и дождись завершения текущих задач или проверок.'
+        await self.personal_proxy_screen(uid,page,status=status,note=note)
+
+    async def bind_personal_proxies(self, uid, inventory):
+        if managed := getattr(self, 'flash_lite', None):
+            failures, _ = await managed.issues(uid, inventory)
+            ready = {pid: row for pid, row in inventory.items() if pid not in failures}
+            bound,unchanged,failed,remaining=await managed.bind_empty(uid, ready)
+        else:
+            bound,unchanged,failed,remaining=await assign_personal_proxies(
+                self.api,self.db,uid,inventory,lambda:self.personal_proxy_access(uid))
+        self.db.log(uid,'personal_proxy_bind',str(bound))
+        if bound:
+            self.db.conn.execute("""UPDATE tasks SET target_retry_at=0 WHERE user_id=? AND state='queued'
+                AND error_code='personal_proxy_required'""",(uid,))
+        return bound,unchanged,failed,remaining
+
+    async def personal_proxy_replacement(self, uid, action):
+        managed = getattr(self, 'flash_lite', None)
+        if not managed or not self.personal_proxy_access(uid):
+            return
+        back = [('↶ Личные прокси', 'pp:mine', None)]
+        try:
+            if action == 'pp:lite-cancel':
+                managed.cancel_replacement(uid)
+                return await self.personal_proxy_screen(uid, note='Замена отменена.')
+            if action.startswith('pp:lite-confirm:'):
+                changed, total = await managed.confirm_replacement(uid, action.rsplit(':',1)[1])
+                note = f'Прокси заменены у {changed} из {total} аккаунтов.'
+                if changed < total:
+                    note += ' Открой подбор снова для оставшихся аккаунтов.'
+                return await self.personal_proxy_screen(uid, note=note)
+            affected, nonce, count = await managed.propose_replacement(uid)
+        except (ApiError, ValueError):
+            return await self.say(uid, 'Прокси или состояние аккаунтов изменились. Дождись завершения задач и открой подбор снова.',
+                                  keyboard(back))
+        if not affected:
+            return await self.say(uid, 'Сейчас нет привязок, для которых подтверждена необходимость замены.', keyboard(back))
+        held_order=next((task for task in self.db.running() if task['user_id']==uid
+                         and (hold:=managed.task_hold(task['task_id'])) and hold['reason']),None)
+        if held_order:
+            return await self.say(uid,'Аккаунты ещё заняты этим заказом. Для замены прокси сначала останови его. '
+                                  'При пополнении действующего пакета заказ сможет продолжиться на прежних прокси.',
+                                  keyboard([('Открыть ожидающий заказ','task:'+held_order['task_id'],'primary')],
+                                           self.proxy_store_controls(uid),back))
+        if not nonce:
+            shop = self.proxy_store_controls(uid)
+            return await self.say(uid,'Для замены нужен рабочий пакет с остатком трафика. Проверь «Мои покупки» '
+                                  'или выбери новый пакет.',keyboard(shop,back))
+        rich, plain = screen('Заменить прокси?', [('Аккаунтов в этой замене', count), ('Всего ждут замену', affected)],
+            caption='Для этих аккаунтов будут выбраны рабочие прокси из купленных пакетов. Заказы смогут продолжиться после проверки.')
+        await self.tg.rich(uid, rich, plain, keyboard(
+            [('Подтвердить замену', 'pp:lite-confirm:'+nonce, 'primary')],
+            [('Отмена', 'pp:lite-cancel', None)]))
+
+    async def personal_proxy_message(self, uid, msg, draft):
+        return_workspace=draft['data'].get('return_workspace','')
+        return_row=[('↶ В прежний кабинет','ws:proxy-return:'+return_workspace,None)] if return_workspace else []
+        back=keyboard([('↶ Личные прокси','pp:mine',None)],return_row)
+        retry=keyboard([('Форматы загрузки','pp:upload',None),('↶ Отмена','pp:mine',None)],return_row)
+        message_id=msg.get('message_id')
+        try:
+            if not self.personal_proxy_access(uid) or not self.personal_proxy_uploads_enabled(uid):
+                self.db.clear_draft(uid)
+                return await self.say(uid,'Загрузка личных прокси сейчас выключена.',back)
+            if now()-draft['updated_at']>INPUT_TTL:
+                self.db.clear_draft(uid)
+                return await self.say(uid,'Время загрузки истекло. Открой импорт заново.',retry)
+            text=await read_proxy_input(self.tg,msg,FILE_LIMIT)
+            lines,invalid,duplicates,received=parse_personal_proxies(text)
+        except (ValueError,KeyError,TelegramError):
+            return await self.say(uid,'Не удалось прочитать список. Отправь текст, TXT или CSV до 100 КБ и до 100 строк ещё раз.',retry)
+        finally:
+            if type(message_id) is int and hasattr(self.tg,'call'):
+                try:
+                    await self.tg.call('deleteMessage',{'chat_id':uid,'message_id':message_id})
+                except TelegramError:
+                    pass
+        if not lines:
+            examples=', '.join(map(str,invalid[:12]))
+            problem = f' Проверь строки {examples}.' if examples else ''
+            return await self.say(uid,'Подходящие прокси не найдены.'+problem+' Отправь исправленный список ещё раз.',retry)
+        check_started=False
+        write_started=False
+        try:
+            with self.db.account_action(None):
+                await personal_proxy_inventory(self.api,require_only=False)
+                await ensure_proxy_workspace_idle(self.api)
+                if not self.personal_proxy_access(uid) or not self.personal_proxy_uploads_enabled(uid):
+                    self.db.clear_draft(uid)
+                    return await self.say(uid,'Загрузка личных прокси сейчас выключена.',back)
+                write_started=True
+                result=await self.api.call('POST','/v1/proxies',payload={'lines':lines,'replaceEngine':False},retries=0)
+                summary=result.get('import')
+                if not isinstance(summary,dict):
+                    raise ValueError('Некорректный результат.')
+                added,skipped=summary.get('added'),summary.get('duplicates')
+                if any(type(v) is not int or v<0 for v in (added,skipped)) or added+skipped>len(lines):
+                    raise ValueError('Некорректный результат.')
+                rejected=len(lines)-added-skipped
+                self.db.conn.execute('''INSERT INTO personal_proxy_imports(user_id,created_at,received,added,duplicates,invalid)
+                    VALUES (?,?,?,?,?,?)''',(uid, now(), received, added, skipped+duplicates,len(invalid)+rejected))
+                if added and self.personal_proxy_access(uid):
+                    try:
+                        await self.api.call('POST','/v1/proxies/check',payload={},retries=0)
+                        check_started=True
+                    except ApiError:
+                        pass
+        except (ApiError,ValueError) as exc:
+            if not write_started:
+                reason=str(exc) if isinstance(exc,ValueError) else 'Не удалось проверить состояние личного пула.'
+                return await self.say(uid,h(reason)+' Когда пул будет готов, отправь список повторно.',retry)
+            self.db.clear_draft(uid)
+            return await self.say(uid,'Загрузка не подтверждена. Обнови список, чтобы проверить, какие записи сохранились.',back)
+        self.db.clear_draft(uid)
+        rows=[('Добавлено',added),('Дубликаты',duplicates+skipped),('Ошибки формата',len(invalid))]
+        hints=[]
+        if invalid:
+            hints.append('Проверь строки '+', '.join(map(str,invalid[:12]))+(' и другие' if len(invalid)>12 else '')+'.')
+        if rejected:
+            rows.append(('Не принято',rejected))
+        if result.get('engineSync')=='pending':
+            hints.append('Синхронизация ещё выполняется.')
+        if added:
+            hints.append('Проверка запущена. В списке видно, какие прокси уже работают.' if check_started
+                         else 'Открой список и нажми «Проверить все», чтобы узнать статус подключений.')
+        rich,plain=screen('Итог импорта прокси',rows,caption=' '.join(hints))
+        controls=keyboard([('Открыть личные прокси','pp:mine','primary'),('Загрузить ещё','pp:upload',None)],
+                          self.proxy_store_controls(uid),return_row)
+        await self.tg.rich(uid,rich,plain,controls)

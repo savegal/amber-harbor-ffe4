@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily verified PostgreSQL backup for admin bot
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+Unit=admin-bot-backup.service
+
+[Install]
+WantedBy=timers.target
