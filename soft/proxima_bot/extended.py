@@ -39,6 +39,7 @@ from .db import (ACTIVE_STATES, ORDER_DRAFT_MODES, QUEUED_POOL_CHANGE, TERMINAL_
 from .export_parts import EXPORT_PART_BYTES, ExportParts
 from .live_cards import LiveCards, POLL_SECONDS, workspace_task_updates_live
 from .operations import POOL_WRITE_OPERATIONS, declared_operations, load_spec, operation_channel, operation_plan, valid_body
+from .brand import soft_notice
 from .message_privacy import neutral_text
 from .presentation import (MODE_SYMBOLS, account_launch_rejected, error_breakdown, h, keyboard, minutes_label, number, pagination, report_view,
                            result_status, state_label, task_view, task_rich, table_html, rich_table, rich_time,
@@ -380,8 +381,10 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                       f'{h(self._member_label(alert["user_id"]))} · <code>{alert["user_id"]}</code>\n'
                       f'{h(alert["display_name"])}\n{number(published)} из {number(attempts)} попыток · {value//100},{value%100:02d}%')
                 if attempts<100:text+='\nПока мало попыток для устойчивого вывода.'
+                route=getattr(self,'order_alert_route','adm:job')
                 try:
-                    await self.tg.send(self.cfg.owner_id,text,keyboard([('Открыть заказ','adm:job:'+alert['task_id'],'primary')]))
+                    await self.tg.send(self.cfg.owner_id,soft_notice(text),
+                                       keyboard([('Открыть заказ',route+':'+alert['task_id'],'primary')]))
                 except TelegramError as exc:
                     self.db.conn.execute('UPDATE order_quality_alerts SET retry_at=? WHERE task_id=?',
                         (now()+max(60,exc.retry_after),alert['task_id']))
@@ -407,12 +410,19 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             ('photo_post',('＋ Фотоальбом','owner_edit:album',None)),
         ) if not self.mode_restricted(uid,mode)]
 
+    @staticmethod
+    def _is_suspendable_draft(draft:dict|None)->bool:
+        return bool(draft and (
+            draft['mode'] in ORDER_DRAFT_MODES
+            or (draft['mode']=='image_upload' and draft['step']=='batch')
+        ))
+
     def leave_for_home(self,uid:int)->None:
         draft=self.db.draft(uid)
-        if draft and draft['mode'] not in ORDER_DRAFT_MODES and draft['mode']!='suspended_order':
+        if draft and draft['mode']!='suspended_order' and not self._is_suspendable_draft(draft):
             self.db.clear_draft(uid)
             draft=self.db.draft(uid)
-        if draft and draft['mode'] in ORDER_DRAFT_MODES:
+        if self._is_suspendable_draft(draft):
             order={key:draft[key] for key in ('mode','step','data')}
             self.db.save_draft(uid,'suspended_order','resume',{'order':order})
 
@@ -420,20 +430,37 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         draft=self.db.draft(uid)
         if not draft:
             return None
-        order=draft['data'].get('_return_draft',draft)
-        if order['mode']=='suspended_order':
-            order=order['data']['order']
+        if draft['mode']=='image_upload' and draft['step']=='batch':
+            order=draft
+        else:
+            order=draft['data'].get('_return_draft',draft)
+            if order['mode']=='suspended_order':
+                order=order['data']['order']
         mode=order['mode']
+        if mode=='image_upload' and order.get('step')=='batch':
+            base=(order.get('data') or {}).get('_return_draft')
+            if not base:
+                return None
+            mode=base['mode']
+            base_data=base.get('data') or {}
+            mode=str(base_data.get('kind'))+'_post' if mode=='media_order' else mode
+            return order if not self.mode_restricted(uid,mode) else None
         if mode not in ORDER_DRAFT_MODES:
             return None
         mode=str(order['data'].get('kind'))+'_post' if mode=='media_order' else mode
         return order if not self.mode_restricted(uid,mode) else None
 
-    async def show_home(self,uid:int)->None:
+    async def show_home(self,uid:int,*,quick:bool=False)->None:
         is_owner=self.owner(uid)
         active=self.db.is_active(uid,self.cfg.owner_id)
         member=self.db.user(uid) or {}
-        metrics=await self.get_main_menu_data(uid)
+        if quick:
+            cache=getattr(self,'_home_stats_cache',{})
+            entry=cache.get('owner' if is_owner else f'user:{uid}')
+            metrics=entry[1] if entry else {'total_accounts':len(self.db.account_ids(uid)),
+                                             'stats_unavailable':True}
+        else:
+            metrics=await self.get_main_menu_data(uid)
 
         pool_switch=getattr(self,'can_switch_cabinet',None)
         can_switch=bool(pool_switch and pool_switch(uid))
@@ -479,10 +506,11 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             [('◈ Прокси','proxies',None),('⚙ Настройки','settings',None)] if active else [],
             [('▥ Отчёты и расписание','tools',None)]+([subscription] if active else []),
             [('▦ Рабочие пулы','ws:menu',None)] if can_switch else [],
+            [('◆ Офферы и статистика','hub:traffic','primary')] if self.cfg.hub_mode else [],
             [('▣ Панель владельца','admin','primary')] if is_owner else [],
         )
         full=keyboard([primary],*rows)
-        await self.section_screen(uid,'home',rich,plain,keyboard(*rows),fallback_keyboard=full)
+        await self.section_screen(uid,'home',rich,plain,keyboard(*rows),fallback_keyboard=full,native=quick)
 
     async def tools_menu(self,uid:int)->None:
         rich,plain=screen('Отчёты и расписание')
@@ -1150,9 +1178,14 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             order=self.resumable_order(uid)
             if not order:
                 return await self.create(uid)
-            if not draft or draft['mode'] not in ORDER_DRAFT_MODES:
+            if not draft or (
+                draft['mode'] not in ORDER_DRAFT_MODES
+                and not (draft['mode']=='image_upload' and draft['step']=='batch')
+            ):
                 self.db.save_draft(uid,order['mode'],order['step'],order['data'])
                 draft=self.db.draft(uid)
+        if draft and draft['mode']=='image_upload' and draft['step']=='batch' and action=='wiz_continue':
+            return await self.resume_order_image_batch(uid,draft)
         if draft and draft['mode']=='media_order' and action=='wiz_continue':
             return await self.media_order_screen(uid)
         if draft and draft['mode']=='source_reply' and action=='wiz_continue':

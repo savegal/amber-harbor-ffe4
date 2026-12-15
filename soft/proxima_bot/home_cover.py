@@ -1,5 +1,8 @@
 """Owner-managed covers for the main Telegram sections."""
 from hashlib import blake2s
+from io import BytesIO
+
+from PIL import Image, ImageOps
 
 from .api import TelegramError
 from .presentation import keyboard
@@ -27,6 +30,23 @@ COVER_SECTIONS = {
 def cover_file_id(media):
     value=media.get('file_id') if isinstance(media,dict) else None
     return value if isinstance(value,str) and 0<len(value)<=512 else None
+
+
+def cover_photo_jpeg(content):
+    try:
+        with Image.open(BytesIO(content),formats=('JPEG','PNG','WEBP')) as source:
+            if source.width*source.height>36_000_000 or max(source.size)>20*min(source.size):
+                raise ValueError('Unsupported cover dimensions')
+            photo=ImageOps.exif_transpose(source)
+            photo.thumbnail((2560,2560),Image.Resampling.LANCZOS)
+            rgba=photo.convert('RGBA')
+            background=Image.new('RGB',rgba.size,'#20262f')
+            background.paste(rgba,mask=rgba.getchannel('A'))
+            with BytesIO() as output:
+                background.save(output,format='JPEG',quality=88)
+                return output.getvalue()
+    except (OSError,Image.DecompressionBombError) as exc:
+        raise ValueError('Invalid cover photo') from exc
 
 
 class HomeCoverMixin:
@@ -107,7 +127,7 @@ class HomeCoverMixin:
         return True
 
     async def home_cover_prompt(self,uid,section='home',*,notice=''):
-        prompt='Пришли фото, видео MP4 или GIF. GIF и MP4 можно отправить файлом до 20 МБ.'
+        prompt='Пришли фото, видео MP4 или GIF. JPG, PNG, WebP, MP4 и GIF можно отправить файлом до 20 МБ.'
         if notice:prompt=notice+'\n\n'+prompt
         await self.say(uid,f'<b>Обложка · {COVER_SECTIONS[section][0]}</b>\n\n'+prompt,
                        keyboard([('↶ Отмена','home_cover:open:'+section,None)]))
@@ -119,15 +139,23 @@ class HomeCoverMixin:
             kind='animation'
         elif filename.endswith('.mp4') or mime=='video/mp4':
             kind='video'
+        elif filename.endswith(('.jpg','.jpeg','.png','.webp')) or mime in ('image/jpeg','image/png','image/webp'):
+            kind='photo'
         else:
             raise ValueError('Unsupported cover format')
         file_id=cover_file_id(document)
         if not file_id:raise ValueError('Missing cover file')
         content,_=await self.tg.fetch_upload(file_id,COVER_FILE_LIMIT)
-        valid=(content.startswith((b'GIF87a',b'GIF89a')) if kind=='animation' else content[4:8]==b'ftyp')
-        if not valid:raise ValueError('Invalid cover file')
+        if kind=='photo':
+            content=cover_photo_jpeg(content)
+        elif ((kind=='animation' and not content.startswith((b'GIF87a',b'GIF89a')))
+              or (kind=='video' and content[4:8]!=b'ftyp')):
+            raise ValueError('Invalid cover file')
         result=await self.tg.upload_cover_file(uid,kind,content)
-        file_id=cover_file_id(result.get(kind)) if isinstance(result,dict) else None
+        media=result.get(kind) if isinstance(result,dict) else None
+        if kind=='photo':
+            media=media[-1] if isinstance(media,list) and media else None
+        file_id=cover_file_id(media)
         if not file_id:raise ValueError('Missing Telegram media')
         return kind,file_id
 

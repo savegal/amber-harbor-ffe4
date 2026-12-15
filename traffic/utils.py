@@ -230,6 +230,7 @@ def _md_escape(s: str) -> str:
 
 
 TELEGRAM_MESSAGE_MAX_UTF16_UNITS = 4096
+TRAFFIC_NOTICE_PREFIX = "Офферы и статистика\n\n"
 
 
 def fit_telegram_text(value: object, max_units: int = TELEGRAM_MESSAGE_MAX_UTF16_UNITS) -> str:
@@ -254,6 +255,10 @@ def fit_telegram_text(value: object, max_units: int = TELEGRAM_MESSAGE_MAX_UTF16
         result.append(char)
         used += char_units
     return "".join(result).rstrip() + suffix
+
+
+def traffic_notice(text: str) -> str:
+    return fit_telegram_text(text if text.startswith(TRAFFIC_NOTICE_PREFIX) else TRAFFIC_NOTICE_PREFIX + text)
 
 
 async def _send_or_edit_with_fallbacks(sender, **kwargs):

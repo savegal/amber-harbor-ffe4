@@ -28,6 +28,11 @@ os.environ["DATABASE_URL"] = os.environ.get("AUDIENCE_TEST_DATABASE_URL") or (
 os.environ["APP_ENV"] = "development"
 os.environ.setdefault("BOT_TOKEN", "123456:TESTTOKEN")
 
+from dataclasses import replace
+import hub_features
+# Exercise the original feature in this isolated process.
+hub_features.HUB_FEATURES = replace(hub_features.HUB_FEATURES, audience_collection=True)
+
 import db  # noqa: E402
 import audience_collection as collection  # noqa: E402
 import audience_exports as exports  # noqa: E402

@@ -128,6 +128,19 @@ def is_admin_channel_tx(s, channel_id: int) -> bool:
     return bool(s.scalar(select(literal(True)).where(channel_in_admin_scope(int(channel_id)))))
 
 
+def channel_in_observation_scope(channel_id):
+    """Observe offer channels and channels where the current bot held admin rights."""
+    column = literal(channel_id) if isinstance(channel_id, int) else channel_id
+    confirmed = select(ChannelAdminBotAccess.channel_id).where(ChannelAdminBotAccess.is_admin.is_(True))
+    if (bot_id := current_bot_id()) is not None:
+        confirmed = confirmed.where(ChannelAdminBotAccess.bot_id == bot_id)
+    return and_(or_(column.in_(_offer_channels()), column.in_(confirmed)), _channel_can_be_monitored(column))
+
+
+def is_observed_channel_tx(s, channel_id: int) -> bool:
+    return bool(s.scalar(select(literal(True)).where(channel_in_observation_scope(int(channel_id)))))
+
+
 def observation_access(channel_id: int | list[int] | None = None):
     """Ordered access facts, including late updates, as non-overlapping intervals."""
     stmt = select(ChannelAdminBotAccess.channel_id, ChannelAdminBotAccess.is_admin,
@@ -183,7 +196,7 @@ def observation_events(channel_id: int | list[int] | None = None):
             links.c.invite_link == ChannelTrafficEvent.invite_link))\
         .where(ChannelTrafficEvent.event_kind.in_(("request", "join")),
                ChannelTrafficEvent.admission != "admin_role", ~no_access,
-               channel_in_admin_scope(ChannelTrafficEvent.channel_id))
+               channel_in_observation_scope(ChannelTrafficEvent.channel_id))
     if ids is not None:
         stmt = stmt.where(ChannelTrafficEvent.channel_id.in_(ids))
     return stmt.cte("admin_observations")
@@ -236,8 +249,8 @@ def report_target_tx(s, target_id: int):
     """Accept a channel ID or a legacy offer button; both open the whole channel."""
     offer = s.get(Offer, int(target_id)) if int(target_id) > 0 else None
     channel_id = int(offer.channel_id) if offer else int(target_id)
-    if not is_admin_channel_tx(s, channel_id):
-        raise ValueError("Канал не относится к офферам")
+    if not is_observed_channel_tx(s, channel_id):
+        raise ValueError("Для канала нет подтверждённого доступа к статистике")
     channel = s.get(ChannelAdminChannel, channel_id)
     latest_offer = s.scalar(select(Offer).where(Offer.channel_id == channel_id)
                            .order_by(Offer.start_at.desc(), Offer.id.desc()).limit(1))
@@ -708,7 +721,7 @@ def _project_tx(s, *, channel_id: int, at: datetime,
 
 def record_request_tx(s, *, ingest_key: str, channel_id: int, user_tg_id: int,
                       event_at: datetime, invite_link: str, metadata: dict | None = None) -> None:
-    if (not is_admin_channel_tx(s, channel_id) or not analytics_enabled_tx(s)
+    if (not is_observed_channel_tx(s, channel_id) or not analytics_enabled_tx(s)
             or not event_access_allowed_tx(s, channel_id, event_at)):
         return
     key = "request:" + str(ingest_key)
@@ -787,7 +800,7 @@ def record_join_tx(s, event, *, creator_is_bot: bool | None = None) -> None:
     """Capture an actual membership transition independently of its billing unit."""
     if str(event.transition_kind) != "join":
         return
-    if (not is_admin_channel_tx(s, event.channel_id) or not analytics_enabled_tx(s)
+    if (not is_observed_channel_tx(s, event.channel_id) or not analytics_enabled_tx(s)
             or not event_access_allowed_tx(s, event.channel_id, event.event_at)):
         return
     key = "join:" + str(event.event_key)
@@ -1055,7 +1068,7 @@ def observation_health(channel_id: int) -> dict[str, int]:
     """
     with report_slot(), session() as s:
         begin_report_snapshot(s, query_timeout_seconds=REPORT_QUERY_TIMEOUT_SECONDS)
-        if not is_admin_channel_tx(s, channel_id):
+        if not is_observed_channel_tx(s, channel_id):
             return {"requests": 0, "joins": 0}
         request_inbox = int(s.scalar(select(func.count()).select_from(LeadIngestEvent).where(
             LeadIngestEvent.source_channel_id == int(channel_id),
@@ -1531,7 +1544,7 @@ def activity_report(offer_id: int, period: str, *, event_kind: str = "request") 
 
 
 def projects_page(page: int = 0, size: int = 6) -> dict:
-    """Show channel-wide statistics for offer channels."""
+    """Show channel-wide statistics wherever the bot observed traffic."""
     with session() as s:
         begin_report_snapshot(s)
         channel_first_seen = (
@@ -1556,10 +1569,10 @@ def projects_page(page: int = 0, size: int = 6) -> dict:
             .subquery()
         )
         total = int(s.scalar(select(func.count()).select_from(known).where(
-            channel_in_admin_scope(known.c.channel_id))) or 0)
+            channel_in_observation_scope(known.c.channel_id))) or 0)
         page = min(max(0, int(page)), max(0, (total - 1) // size))
         ids = list(s.scalars(select(known.c.channel_id).where(
-            channel_in_admin_scope(known.c.channel_id))
+            channel_in_observation_scope(known.c.channel_id))
             .order_by(known.c.first_seen_at.desc(), known.c.channel_id.desc())
                              .limit(size).offset(page * size)))
         events = observation_events(ids).c

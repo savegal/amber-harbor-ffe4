@@ -2,7 +2,10 @@ import asyncio
 from contextlib import suppress
 import json
 import sqlite3
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+from cryptography.fernet import Fernet
 import pytest
 
 from proxima_bot.advanced_db import ExtendedStore
@@ -93,6 +96,10 @@ def test_unstarted_chat_update_survives_restart(tmp_path):
     db = ExtendedStore(str(tmp_path / 'bot.db'))
     try:
         inbox = UpdateInbox(app_for(db))
+        interrupted, = inbox.ready(2)
+        assert interrupted['update_id'] == 10
+        assert json.loads(interrupted['payload']) == {'_interrupted_chat_action': True}
+        inbox.conn.execute('DELETE FROM telegram_inbox WHERE update_id=10')
         assert [row['update_id'] for row in inbox.ready(2)] == [11]
         assert db.get_offset() == 12
     finally:
@@ -118,3 +125,59 @@ def test_proxy_credentials_and_file_ids_are_memory_only_even_when_prompt_is_queu
         assert inbox.private_updates=={22:file,23:paste}
     finally:
         db.close()
+
+
+@pytest.mark.parametrize('kind', ['video', 'animation', 'document'])
+def test_queued_cover_media_keeps_its_file_reference_across_restart(tmp_path, kind):
+    path = str(tmp_path / 'media.db')
+    media = {'file_id': 'telegram-media', 'file_unique_id': 'unique-media'}
+    if kind == 'document':
+        media.update(file_name='cover.gif', mime_type='image/gif')
+    forwarded = message(42, uid=99)
+    forwarded['message'].update(message_id=12, **{kind: media})
+    del forwarded['message']['text']
+
+    db = ExtendedStore(path)
+    try:
+        UpdateInbox(app_for(db)).persist_hub_update(forwarded)
+    finally:
+        db.close()
+    db = ExtendedStore(path)
+    try:
+        item, = UpdateInbox(app_for(db)).ready(1)
+        assert json.loads(item['payload'])['message'][kind] == media
+    finally:
+        db.close()
+
+
+def test_hub_document_reference_is_encrypted_and_usable_after_restart(tmp_path):
+    path = str(tmp_path / 'document.db')
+    cipher = Fernet(Fernet.generate_key())
+    forwarded = message(43)
+    forwarded['message']['document'] = {'file_id': 'unique-document-proof', 'file_name': 'upload.txt'}
+    del forwarded['message']['text']
+
+    db = ExtendedStore(path)
+    try:
+        app = app_for(db)
+        app.registry = SimpleNamespace(cipher=lambda: cipher)
+        UpdateInbox(app).persist_hub_update(forwarded)
+        stored = db.conn.execute('SELECT payload FROM telegram_inbox WHERE update_id=43').fetchone()[0]
+        assert 'unique-document-proof' not in stored and 'upload.txt' not in stored
+    finally:
+        db.close()
+
+    async def consume():
+        db = ExtendedStore(path)
+        try:
+            app = app_for(db)
+            app.registry = SimpleNamespace(cipher=lambda: cipher)
+            app.handle_chat_update = AsyncMock()
+            inbox = UpdateInbox(app)
+            row, = inbox.ready(1)
+            await inbox.process(row)
+            app.handle_chat_update.assert_awaited_once_with(forwarded)
+        finally:
+            db.close()
+
+    asyncio.run(consume())

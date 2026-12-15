@@ -275,6 +275,34 @@ class Worker(Base):
     approval_notified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     last_started_bot_username: Mapped[Optional[str]] = mapped_column(String(64))
     last_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    soft_access: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    soft_access_revision: Mapped[int] = mapped_column(
+        BigInteger, default=0, server_default="0", nullable=False
+    )
+    last_section: Mapped[str] = mapped_column(
+        String(16), default="traffic", server_default="traffic", nullable=False
+    )
+
+
+class HubPhotoForward(Base):
+    __tablename__ = "hub_photo_forwards"
+
+    update_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    actor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class HubForward(Base):
+    __tablename__ = "hub_forwards"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    update_id: Mapped[Optional[int]] = mapped_column(BigInteger, unique=True, nullable=True)
+    actor: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    ciphertext: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class TeamLeadRole(Base):
@@ -517,6 +545,7 @@ class AdminNotification(Base):
     category: Mapped[str] = mapped_column(String(160))
     text: Mapped[str] = mapped_column(Text)
     parse_mode: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    buttons_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     next_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), index=True)
@@ -3757,6 +3786,7 @@ def _verify_schema_complete() -> None:
             "tg_id", "usdt_trc20", "usdt_bep20", "usdt_ton",
             "preferred_usdt_network",
         },
+        "workers": {"soft_access", "soft_access_revision", "last_section"},
         "payments": {"payout_network", "wallets_snapshot"},
         "membership_events": {
             "event_key", "bot_id", "channel_id", "affected_user_tg_id",
@@ -4591,6 +4621,9 @@ def ensure_schema():
             # Base.create_all creates new tables but never adds columns to an
             # existing table. This migration must therefore run for SQLite and
             # PostgreSQL before either schema-verification branch.
+            _migrate_workers_add_broadcast_fields()
+            _migrate_workers_hub_columns()
+            _migrate_admin_notification_buttons()
             _migrate_worker_offer_links_lifecycle()
             _migrate_subscriber_compat_columns()
             _migrate_offer_customer_rate_column()
@@ -4690,6 +4723,13 @@ def _migrate_pairing_owner_approval() -> None:
         for table, field in (("ar_pairings", "owner_approved"), ("ar_worker_access", "pairing_allowed")):
             if field not in {column["name"] for column in inspect(connection).get_columns(table)}:
                 connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {field} BOOLEAN NOT NULL DEFAULT FALSE")
+
+
+def _migrate_admin_notification_buttons() -> None:
+    with engine.begin() as con:
+        columns = {column["name"] for column in inspect(con).get_columns("admin_notifications")}
+        if "buttons_json" not in columns:
+            con.exec_driver_sql("ALTER TABLE admin_notifications ADD COLUMN buttons_json TEXT")
 
 
 def _migrate_channel_admin_wave_confirmation() -> None:
@@ -5673,6 +5713,53 @@ def _migrate_workers_add_fixed_price():
                 con.exec_driver_sql("ALTER TABLE workers ADD COLUMN fixed_price_uah INTEGER")
     except Exception:
         pass
+
+
+def _migrate_workers_hub_columns() -> None:
+    """Migrate Hub entitlement fields and invalidate decisions made from old cards."""
+    with engine.begin() as con:
+        existing = {column["name"] for column in inspect(con).get_columns("workers")}
+        if "soft_access" not in existing:
+            con.exec_driver_sql(
+                "ALTER TABLE workers ADD COLUMN soft_access BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+        elif con.dialect.name == 'sqlite':
+            con.exec_driver_sql("UPDATE workers SET soft_access = 0 WHERE soft_access IS NULL OR lower(soft_access) = 'false'")
+            # Existing tables created with the earlier quoted default keep that default.
+            con.exec_driver_sql("""CREATE TRIGGER IF NOT EXISTS workers_hub_normalize_insert
+                AFTER INSERT ON workers WHEN typeof(NEW.soft_access) = 'text'
+                BEGIN UPDATE workers SET soft_access = 0 WHERE id = NEW.id; END""")
+        if "soft_access_revision" not in existing:
+            con.exec_driver_sql("ALTER TABLE workers ADD COLUMN soft_access_revision BIGINT NOT NULL DEFAULT 0")
+        if con.dialect.name == 'sqlite':
+            con.exec_driver_sql("""CREATE TRIGGER IF NOT EXISTS workers_hub_access_revision
+                AFTER UPDATE OF soft_access, is_approved, is_blocked ON workers
+                WHEN OLD.soft_access IS NOT NEW.soft_access OR OLD.is_approved IS NOT NEW.is_approved
+                    OR OLD.is_blocked IS NOT NEW.is_blocked
+                BEGIN UPDATE workers SET soft_access_revision = OLD.soft_access_revision + 1 WHERE id = NEW.id; END""")
+        else:
+            con.exec_driver_sql("""CREATE OR REPLACE FUNCTION hub_worker_access_revision() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF (NEW.soft_access, NEW.is_approved, NEW.is_blocked)
+                        IS DISTINCT FROM (OLD.soft_access, OLD.is_approved, OLD.is_blocked) THEN
+                        NEW.soft_access_revision := OLD.soft_access_revision + 1;
+                    END IF;
+                    RETURN NEW;
+                END $$""")
+            con.exec_driver_sql("DROP TRIGGER IF EXISTS workers_hub_access_revision ON workers")
+            con.exec_driver_sql("""CREATE TRIGGER workers_hub_access_revision
+                BEFORE UPDATE OF soft_access, is_approved, is_blocked ON workers
+                FOR EACH ROW EXECUTE FUNCTION hub_worker_access_revision()""")
+        if "last_section" not in existing:
+            con.exec_driver_sql(
+                "ALTER TABLE workers ADD COLUMN last_section VARCHAR(16) NOT NULL DEFAULT 'traffic'"
+            )
+        else:
+            con.exec_driver_sql(
+                "UPDATE workers SET last_section = 'traffic' "
+                "WHERE last_section IS NULL OR lower(trim(last_section)) NOT IN ('traffic', 'soft')"
+            )
 
 
 def _migrate_leads_add_worker_price():

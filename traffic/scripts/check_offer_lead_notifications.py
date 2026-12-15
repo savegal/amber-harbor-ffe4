@@ -286,7 +286,7 @@ def main() -> int:
                 logging.disable(logging.NOTSET)
             assert [item[0] for item in fake_bot.sent] == [101]
             assert fake_bot.sent[0][1] == (
-                "◇ В оффере «Тест 100% [без Markdown]» уже 3 заявки."
+                "Офферы и статистика\n\n◇ В оффере «Тест 100% [без Markdown]» уже 3 заявки."
             )
             assert fake_bot.sent[0][2] is None
             with Session() as s:

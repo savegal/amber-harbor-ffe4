@@ -361,7 +361,9 @@ class AdminPanelMixin:
         rich+=disclosure('Статистика команды',rich_table(('Показатель','Значение'),rows))
         plain+='\n\n<b>Статистика команды</b>\n'+'\n'.join(f'{h(label)} · {h(value)}' for label,value in rows)
         await self.tg.rich(uid,rich,plain,keyboard(*controls,sections[:2],sections[2:4],
-            [('Обложки разделов','home_cover:sections',None),*sections[4:]],[HOME_BACK]))
+            [('Обложки разделов','home_cover:sections',None),*sections[4:]],
+            [('▣ Админ-панель Traffic','hub:traffic_admin','primary')] if self.cfg.hub_mode else [],
+            [HOME_BACK]))
 
     async def admin_section(self,uid:int,section:str):
         if not self.owner(uid) or section not in OWNER_SECTIONS:

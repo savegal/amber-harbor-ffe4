@@ -58,17 +58,16 @@ def control_panel(snapshot):
             for key, label in (("auto", "Автоответы"), ("broadcast", "Рассылки"), ("request", "Пост по условию"))
         )
     target = "configured" if snapshot["participants"] else "all"
-    rows = []
-    if attention:
-        rows += [[(f"⚠ Требуют внимания · {number(attention)}", "ara:users:attention:0")]]
-    rows += [
-        [("👥 Аккаунты", f"ara:users:{target}:0"), ("📈 Конверсия", "ars:conversion:0:0")],
-        [("⌕ Найти рабочий аккаунт", "ara:account_search")],
-        [("📣 Рассылка по всем", "arc:mass_new")],
-        [("📨 Рассылки", "arc:home"), ("◇ Пост по условию", "arq:home")],
-        [("▤ Статистика", "ars:all:0:0"), ("≡ История", "arh:home")],
-        [("ⓘ Помощь", "ara:help"), ("↻ Обновить", "ara:home")],
-        [("← Личный автоответчик", "ar:home")],
+    refresh = ("↻ Обновить", "ara:home")
+    attention_link = (f"⚠ Внимание · {number(attention)}", "ara:users:attention:0")
+    back = [("← Личный автоответчик", "ar:home")]
+    rows = [
+        [("👥 Аккаунты", f"ara:users:{target}:0"), attention_link if attention else refresh],
+        [("⌕ Найти аккаунт", "ara:account_search"), ("📈 Конверсия", "ars:conversion:0:0")],
+        [("📣 Рассылка по всем", "arc:mass_new"), ("📨 Рассылки", "arc:home")],
+        [("◇ Пост по условию", "arq:home"), ("▤ Статистика", "ars:all:0:0")],
+        [("≡ История", "arh:home"), ("ⓘ Помощь", "ara:help")],
+        back + ([refresh] if attention else []),
     ]
     return rich_article(text, folds=("<b>Отправлено сообщений · за всё время</b>",)), rows
 

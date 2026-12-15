@@ -1,0 +1,192 @@
+name: proxima-hub
+
+services:
+  postgres:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    shm_size: ${POSTGRES_SHM_SIZE:-256mb}
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-proxima_traffic}
+      POSTGRES_USER: ${POSTGRES_USER:-proxima_traffic}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-256MB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-768MB}
+      - -c
+      - maintenance_work_mem=${POSTGRES_MAINTENANCE_WORK_MEM:-64MB}
+      - -c
+      - autovacuum_work_mem=${POSTGRES_AUTOVACUUM_WORK_MEM:-32MB}
+      - -c
+      - work_mem=${POSTGRES_WORK_MEM:-4MB}
+      - -c
+      - max_parallel_workers_per_gather=${POSTGRES_MAX_PARALLEL_WORKERS_PER_GATHER:-0}
+      - -c
+      - max_wal_size=${POSTGRES_MAX_WAL_SIZE:-1GB}
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - wal_compression=on
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      - -c
+      - synchronous_commit=on
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-40}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - hub_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    stop_grace_period: 2m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  soft:
+    build:
+      context: ./soft
+    restart: unless-stopped
+    environment:
+      PROXIMA_DISABLE_DOTENV: "true"
+      TELEGRAM_BOT_TOKEN: ${BOT_TOKEN:?set BOT_TOKEN in .env}
+      OWNER_ID: ${SOFT_OWNER_ID:?set SOFT_OWNER_ID in .env}
+      ADMIN_IDS: ${ADMIN_IDS:?set ADMIN_IDS in .env}
+      DATABASE_PATH: /app/data/proxima.sqlite3
+      PROXIMA_HUB_MODE: "true"
+      PROXIMA_HUB_HOST: 0.0.0.0
+      PROXIMA_HUB_PORT: "8081"
+      PROXIMA_HUB_INTERNAL_TOKEN: ${PROXIMA_HUB_INTERNAL_TOKEN:?set PROXIMA_HUB_INTERNAL_TOKEN in .env}
+      PROXIMA_HUB_TRAFFIC_URL: http://traffic:8082
+      ENABLE_TASK_DISPATCH: ${ENABLE_TASK_DISPATCH:-false}
+      TOKORA_BASE_URL: ${TOKORA_BASE_URL:-https://tokora.online}
+      TOKORA_API_KEY: ${TOKORA_API_KEY:-}
+      MAX_ACTIVE_TASKS: ${MAX_ACTIVE_TASKS:-5}
+      MAX_TASKS_PER_DAY: ${MAX_TASKS_PER_DAY:-100}
+      MAX_OPEN_TASKS: ${MAX_OPEN_TASKS:-5}
+      BOT_TIMEZONE: ${BOT_TIMEZONE:-Asia/Jerusalem}
+      POLL_SECONDS: ${POLL_SECONDS:-5}
+      UPSTREAM_TIMEOUT: ${UPSTREAM_TIMEOUT:-25}
+      XROCKET_API_TOKEN: ${XROCKET_API_TOKEN:-}
+      XROCKET_TESTNET: ${XROCKET_TESTNET:-false}
+      RESTRICTED_MODES: ${RESTRICTED_MODES:-}
+    expose:
+      - "8081"
+    volumes:
+      - soft_data:/app/data
+    networks:
+      - hub_internal
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=5)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    stop_grace_period: 1m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  traffic:
+    build:
+      context: ./traffic
+    restart: unless-stopped
+    environment:
+      PROXIMA_DISABLE_DOTENV: "true"
+      APP_ENV: production
+      ALLOW_SQLITE_IN_PRODUCTION: "false"
+      ALLOW_LEGACY_START_MARK_BOOTSTRAP: ${ALLOW_LEGACY_START_MARK_BOOTSTRAP:-false}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-proxima_traffic}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-proxima_traffic}
+      PROXIMA_HUB_SOFT_URL: http://soft:8081
+      PROXIMA_HUB_INTERNAL_TOKEN: ${PROXIMA_HUB_INTERNAL_TOKEN:?set PROXIMA_HUB_INTERNAL_TOKEN in .env}
+      PROXIMA_HUB_BRIDGE_TIMEOUT_SECONDS: ${PROXIMA_HUB_BRIDGE_TIMEOUT_SECONDS:-10}
+      PROXIMA_HUB_ACCESS_PORT: "8082"
+      BOT_TOKEN: ${BOT_TOKEN:?set BOT_TOKEN in .env}
+      BOT_USERNAME: ${BOT_USERNAME:-}
+      ADMIN_IDS: ${ADMIN_IDS:?set ADMIN_IDS in .env}
+      SOFT_OWNER_ID: ${SOFT_OWNER_ID:?set SOFT_OWNER_ID in .env}
+      RECRUITMENT_OWNER_ID: ${RECRUITMENT_OWNER_ID:-}
+      NOTIFIER_BOT_TOKEN: ${NOTIFIER_BOT_TOKEN:-}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-4}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-2}
+      DB_POOL_TIMEOUT_SECONDS: ${DB_POOL_TIMEOUT_SECONDS:-30}
+      LEAD_INGEST_WORKERS: ${LEAD_INGEST_WORKERS:-2}
+      LEAD_INGEST_RETENTION_DAYS: ${LEAD_INGEST_RETENTION_DAYS:-14}
+      LEAD_INGEST_SHUTDOWN_SECONDS: ${LEAD_INGEST_SHUTDOWN_SECONDS:-30}
+      LEAD_INGEST_DRAIN_SECONDS: ${LEAD_INGEST_DRAIN_SECONDS:-30}
+      LEAD_INGEST_HEALTH_MAX_AGE_SECONDS: ${LEAD_INGEST_HEALTH_MAX_AGE_SECONDS:-300}
+      LEAD_INGEST_MAX_ATTEMPTS: ${LEAD_INGEST_MAX_ATTEMPTS:-20}
+      LEAD_NOTIFIER_RETENTION_DAYS: ${LEAD_NOTIFIER_RETENTION_DAYS:-30}
+      LEAD_NOTIFIER_WAITING_RETENTION_HOURS: ${LEAD_NOTIFIER_WAITING_RETENTION_HOURS:-24}
+      LEAD_NOTIFIER_WAITING_MAX_PER_WORKER: ${LEAD_NOTIFIER_WAITING_MAX_PER_WORKER:-100}
+      LEAD_NOTIFIER_HEALTH_MAX_AGE_SECONDS: ${LEAD_NOTIFIER_HEALTH_MAX_AGE_SECONDS:-300}
+      LEAD_NOTIFIER_MESSAGES_PER_SECOND: ${LEAD_NOTIFIER_MESSAGES_PER_SECOND:-25}
+      LEAD_NOTIFIER_CHAT_INTERVAL_MS: ${LEAD_NOTIFIER_CHAT_INTERVAL_MS:-1100}
+      LEAD_NOTIFIER_SEND_WORKERS: ${LEAD_NOTIFIER_SEND_WORKERS:-4}
+      LEAD_NOTIFIER_BATCH_SIZE: ${LEAD_NOTIFIER_BATCH_SIZE:-500}
+      LEAD_NOTIFIER_REQUEST_TIMEOUT_SECONDS: ${LEAD_NOTIFIER_REQUEST_TIMEOUT_SECONDS:-10}
+      RUNTIME_HEARTBEAT_MAX_AGE_SECONDS: ${RUNTIME_HEARTBEAT_MAX_AGE_SECONDS:-120}
+      CHANNEL_ADMIN_SCAN_INTERVAL_SECONDS: ${CHANNEL_ADMIN_SCAN_INTERVAL_SECONDS:-900}
+      CHANNEL_ADMIN_REPORT_QUERY_TIMEOUT_SECONDS: ${CHANNEL_ADMIN_REPORT_QUERY_TIMEOUT_SECONDS:-15}
+      TRANSITION_TELEGRAM_DELAY_MS: ${TRANSITION_TELEGRAM_DELAY_MS:-1800}
+      TRANSITION_JOB_MAX_ATTEMPTS: ${TRANSITION_JOB_MAX_ATTEMPTS:-8}
+      TRANSITION_JOB_BATCH_SIZE: ${TRANSITION_JOB_BATCH_SIZE:-10}
+      TRANSITION_ACCESS_CHECK_INTERVAL_MINUTES: ${TRANSITION_ACCESS_CHECK_INTERVAL_MINUTES:-360}
+      TRANSITION_ACCESS_RETRY_MINUTES: ${TRANSITION_ACCESS_RETRY_MINUTES:-60}
+      TRAFFIC_QUALITY_WINDOW_MINUTES: ${TRAFFIC_QUALITY_WINDOW_MINUTES:-60}
+      TRAFFIC_QUALITY_MIN_KNOWN: ${TRAFFIC_QUALITY_MIN_KNOWN:-20}
+      TRAFFIC_QUALITY_MIN_NONSTANDARD: ${TRAFFIC_QUALITY_MIN_NONSTANDARD:-8}
+      TRAFFIC_QUALITY_ALERT_PERCENT: ${TRAFFIC_QUALITY_ALERT_PERCENT:-35}
+      TRAFFIC_QUALITY_PEER_GAP_PERCENT: ${TRAFFIC_QUALITY_PEER_GAP_PERCENT:-15}
+      TRAFFIC_QUALITY_MIN_TOTAL: ${TRAFFIC_QUALITY_MIN_TOTAL:-30}
+      TRAFFIC_QUALITY_MIN_UNKNOWN: ${TRAFFIC_QUALITY_MIN_UNKNOWN:-20}
+      TRAFFIC_QUALITY_UNKNOWN_ALERT_PERCENT: ${TRAFFIC_QUALITY_UNKNOWN_ALERT_PERCENT:-80}
+      TRAFFIC_QUALITY_UNKNOWN_PEER_GAP_PERCENT: ${TRAFFIC_QUALITY_UNKNOWN_PEER_GAP_PERCENT:-30}
+      TRAFFIC_QUALITY_ALERT_COOLDOWN_MINUTES: ${TRAFFIC_QUALITY_ALERT_COOLDOWN_MINUTES:-360}
+      TRAFFIC_QUALITY_ESCALATION_MIN_MINUTES: ${TRAFFIC_QUALITY_ESCALATION_MIN_MINUTES:-30}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    expose:
+      - "8082"
+    volumes:
+      - traffic_runtime:/app/.runtime
+    networks:
+      - hub_internal
+    stop_grace_period: 2m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+networks:
+  hub_internal:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  traffic_runtime:
+  soft_data:

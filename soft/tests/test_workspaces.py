@@ -60,6 +60,44 @@ def query(uid, message_id, data):
             'message': {'message_id': message_id, 'chat': {'type': 'private', 'id': uid}}}}
 
 
+def test_template_notification_opens_originating_pool_while_another_pool_is_selected(tmp_path):
+    async def run():
+        app=make_app(str(tmp_path/'notice.sqlite3'))
+        try:
+            source=app.registry.create_workspace('Источник уведомления')
+            cabinet=app.open_cabinet(app.registry.workspace(source)).app
+            cabinet.db.register(7)
+            tid=cabinet.db.save_template(7,'Тестовый шаблон','publish',{})
+            revision=cabinet.db.template_review(7,tid)['revision']
+            cabinet.template_review_action=AsyncMock()
+
+            assert app.registry.selected(99,99)=='main'
+            await cabinet.notify_template_review(7,tid)
+            method,payload=app.tg.calls[-1]
+            assert method=='sendMessage' and payload['chat_id']==99
+            assert 'TikTok · Proxima Soft' in payload['text']
+            button=payload['reply_markup']['inline_keyboard'][0][0]['callback_data']
+            assert button.startswith('wc:')
+            await app.handle_chat_update(query(99,1,button))
+            assert app.registry.selected(99,99)==source
+            cabinet.template_review_action.assert_awaited_once_with(99,'tr:view:'+revision)
+
+            app.registry.select(99,'main')
+            legacy_button=app.registry.pack_callback(source,'tr:view:'+revision)
+            await app.handle_chat_update(query(99,2,legacy_button))
+            assert app.registry.selected(99,99)==source
+            assert cabinet.template_review_action.await_count==2
+
+            old_action=app.registry.pack_callback('main','admin')
+            await app.handle_chat_update(query(99,3,old_action))
+            assert app.registry.selected(99,99)==source
+            assert app.tg.calls[-1][0]=='answerCallbackQuery'
+        finally:
+            await app.close()
+            app.db.close()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('kind',['photo','video','animation'])
 def test_home_cover_is_shared_across_cabinets_and_survives_restart(tmp_path,kind):
     async def run():

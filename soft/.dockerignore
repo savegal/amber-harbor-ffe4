@@ -1,5 +1,8 @@
 .env*
 data/
+private/
+.runtime/
+*.keys
 *.sqlite3*
 .git/
 .venv/

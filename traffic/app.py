@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict, deque
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from contextlib import contextmanager
 from datetime import datetime, timedelta, date, timezone
 from time import monotonic
 from types import SimpleNamespace
+from weakref import WeakValueDictionary
 from typing import Any, Iterable
 from pathlib import Path
 from visual_media import has_visual, split_reference, upload_reference
@@ -367,31 +368,30 @@ class _AccessGuardMiddleware(_BaseMiddleware):
 
         # Greeting recipients are external contacts. The legacy access guard
         # must not create a pending Worker before the greeting route sees them.
-        private_chat = getattr(event, "chat", None) or getattr(getattr(event, "message", None), "chat", None)
-        private_type = getattr(private_chat, "type", "")
-        if str(getattr(private_type, "value", private_type)) == "private":
-            try:
-                external = data.get("_greeting_external")
-                if external is None:
-                    external = await asyncio.to_thread(_greetings.is_external_recipient, int(from_user.id))
-                    data["_greeting_external"] = external
-                if external:
-                    return await handler(event, data)
-            except Exception:
-                logging.exception("[greeting] External access lookup failed")
+        if HUB_FEATURES.greetings:
+            private_chat = getattr(event, "chat", None) or getattr(getattr(event, "message", None), "chat", None)
+            private_type = getattr(private_chat, "type", "")
+            if str(getattr(private_type, "value", private_type)) == "private":
+                try:
+                    external = data.get("_greeting_external")
+                    if external is None:
+                        external = await asyncio.to_thread(_greetings.is_external_recipient, int(from_user.id))
+                        data["_greeting_external"] = external
+                    if external:
+                        return await handler(event, data)
+                except Exception:
+                    logging.exception("[greeting] External access lookup failed")
 
         # Only access lookup failures are fail-open. Business-handler
         # exceptions must propagate to Aiogram's error pipeline and must never
         # cause the same side effects to run a second time.
+        worker = data.get("worker")
+        if worker is None and isinstance(event, Message):
+            command = (event.text or "").strip().split(maxsplit=1)
+            if command and command[0].split("@", 1)[0].lower() == "/start":
+                return await handler(event, data)
         try:
-            worker = data.get("worker")
             if worker is None:
-                # Для /start не создаём Worker заранее: обработчик регистрации
-                # должен получить исходное состояние пользователя.
-                if isinstance(event, Message):
-                    start_text = (getattr(event, "text", None) or "").strip()
-                    if start_text.startswith("/start"):
-                        return await handler(event, data)
                 # Use async version to avoid blocking event loop
                 # ИСПРАВЛЕНИЕ: Используем импорт из db.py напрямую (уже импортирован глобально)
                 worker = await async_get_or_create_worker(
@@ -450,6 +450,8 @@ class _TeamLeadPermissionMiddleware(_BaseMiddleware):
     """
 
     async def __call__(self, handler, event, data):
+        if not HUB_FEATURES.teamleads:
+            return await handler(event, data)
         if isinstance(event, Message) and str(getattr(event.chat.type, "value", event.chat.type)) in {"group", "supergroup"}:
             return await handler(event, data)
         from_user = getattr(event, "from_user", None)
@@ -709,6 +711,30 @@ from greeting_runtime import (
 )
 import greeting_service as _greetings
 import greeting_campaigns as _greeting_campaigns
+from hub_bridge import (
+    build_hub_access_claim as _build_hub_access_claim,
+    close_bridge_session,
+    start_access_server,
+    start_bridge_session,
+    validate_hub_config,
+    dispatch_soft_action as _dispatch_soft_action,
+    fetch_soft_member_summary as _fetch_soft_member_summary,
+    forward_update_to_soft as _forward_update_to_soft,
+)
+from hub_features import (
+    HUB_FEATURES,
+    disabled_action as _disabled_hub_action,
+    disabled_action_message as _disabled_hub_action_message,
+    disabled_feature_for_state as _disabled_hub_feature_for_state,
+    resolve_worker_section as _resolve_saved_worker_section,
+    worker_can_enter as _hub_worker_can_enter,
+)
+from blacklist_ui import (
+    router as _owner_blacklist_router,
+    cancel_exports as _cancel_blacklist_exports,
+    cleanup_old_exports as _cleanup_old_blacklist_exports,
+)
+from hub_forward_store import drop_forward, load_forwards, store_forward
 from subscriber_stats import (
     export_project_subscriber_csv as _export_project_subscriber_csv,
     get_project_subscriber_stats as _get_project_subscriber_stats,
@@ -839,6 +865,30 @@ bot = (
     if CFG.BOT_TOKEN
     else None
 )
+
+
+def _telegram_connect_failed(exc: BaseException) -> bool:
+    from aiohttp import ClientConnectorError, ConnectionTimeoutError
+
+    return isinstance(exc, TelegramNetworkError) and isinstance(
+        exc.__cause__, (ClientConnectorError, ConnectionTimeoutError)
+    )
+
+
+async def _retry_bot_connection(make_request, bot_obj, method):
+    try:
+        return await make_request(bot_obj, method)
+    except TelegramNetworkError as exc:
+        # Polling has its own backoff. Retry other calls only if the client
+        # failed to connect, before a request could have reached Telegram.
+        if method.__api_method__ == "getUpdates" or not _telegram_connect_failed(exc):
+            raise
+        await asyncio.sleep(0.5)
+        return await make_request(bot_obj, method)
+
+
+if bot is not None:
+    bot.session.middleware(_retry_bot_connection)
 dp = Dispatcher()
 import autoresponder_ui as _autoresponder
 from rich_ui import markdown_card, disabled_button, panel_text
@@ -850,6 +900,24 @@ import autoresponder_request_ui as _autoresponder_requests
 from recruitment_service import RECRUITMENT as _RECRUITMENT, owner_id as _recruitment_owner_id
 import recruitment_funnel as _recruitment_funnel
 from recruitment_ui import router as _recruitment_router
+class _CaptureRawUpdateMiddleware(_BaseMiddleware):
+    """Capture the incoming Aiogram Update for single-inbox Hub forwarding."""
+
+    async def __call__(self, handler, event, data):
+        if isinstance(event, types.Update) and isinstance(data, dict):
+            data["hub_update"] = event
+            chat_event = (event.message or (event.callback_query.message if event.callback_query else None)
+                          or event.chat_join_request or event.chat_member or event.my_chat_member or event.edited_message)
+            if chat_event is not None:
+                chat = chat_event.chat
+                async with _HUB_INGRESS_LOCKS.setdefault(chat.id, asyncio.Lock()):
+                    if chat.type == "private" and await _route_hub_input(event, data.get("state")):
+                        return None
+                    return await handler(event, data)
+        return await handler(event, data)
+
+
+dp.update.outer_middleware(_CaptureRawUpdateMiddleware())
 dp.update.outer_middleware(_autoresponder.AutomationIngressMiddleware())
 # Constructed by the isolated supervisor after reading encrypted SQL settings.
 notifier_bot = None
@@ -891,6 +959,8 @@ class _GreetingPrivateInteractionMiddleware(_BaseMiddleware):
     """Observe private replies without registering external recipients as workers."""
 
     async def __call__(self, handler, event, data):
+        if not HUB_FEATURES.greetings:
+            return await handler(event, data)
         chat = getattr(event, "chat", None)
         if chat is None:
             chat = getattr(getattr(event, "message", None), "chat", None)
@@ -934,8 +1004,9 @@ class _GreetingPrivateInteractionMiddleware(_BaseMiddleware):
         return await handler(event, data)
 
 
-dp.message.outer_middleware(_GreetingPrivateInteractionMiddleware())
-dp.callback_query.outer_middleware(_GreetingPrivateInteractionMiddleware())
+if HUB_FEATURES.greetings:
+    dp.message.outer_middleware(_GreetingPrivateInteractionMiddleware())
+    dp.callback_query.outer_middleware(_GreetingPrivateInteractionMiddleware())
 _NOTIFIER_CONTROL_WAKE: asyncio.Event | None = None
 _NOTIFIER_CONTROL_CACHE: dict | None = None
 _NOTIFIER_RUNTIME_ERROR = ""
@@ -1465,7 +1536,43 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.filters import StateFilter
 from addons import safe_edit as _safe_edit
 
-for _mw in (_AccessGuardMiddleware(), _TeamLeadPermissionMiddleware()):
+class _HubFeaturePolicyMiddleware(_BaseMiddleware):
+    """Reject disabled standalone Traffic actions before business handlers run."""
+
+    async def __call__(self, handler, event, data):
+        if isinstance(event, CallbackQuery):
+            disabled_text = _disabled_hub_action(event.data, HUB_FEATURES)
+            if disabled_text is not None:
+                try:
+                    await event.answer(disabled_text, show_alert=True)
+                except Exception:
+                    pass
+                return None
+        elif isinstance(event, Message):
+            chat = getattr(event, "chat", None)
+            chat_type = str(getattr(getattr(chat, "type", ""), "value", getattr(chat, "type", "")))
+            if chat_type == "private":
+                state = data.get("state") if isinstance(data, dict) else None
+                raw_state = await state.get_state() if state is not None else None
+                disabled_feature = _disabled_hub_feature_for_state(raw_state, HUB_FEATURES)
+                if disabled_feature is not None:
+                    if state is not None:
+                        try:
+                            await state.clear()
+                        except Exception:
+                            pass
+                    try:
+                        await event.answer(_disabled_hub_action_message(disabled_feature))
+                    except Exception:
+                        pass
+                    return None
+        return await handler(event, data)
+
+
+_active_middlewares = [_HubFeaturePolicyMiddleware(), _AccessGuardMiddleware()]
+if HUB_FEATURES.teamleads:
+    _active_middlewares.append(_TeamLeadPermissionMiddleware())
+for _mw in _active_middlewares:
     try:
         dp.update.middleware(_mw)  # aiogram 3
     except Exception:
@@ -1479,6 +1586,14 @@ for _mw in (_AccessGuardMiddleware(), _TeamLeadPermissionMiddleware()):
 # надсилають сами обработчики: так уведомление и show_alert не перехватываются
 # пустым преждевременным ответом middleware.
 try:
+    dp.message.middleware(_HubFeaturePolicyMiddleware())
+except Exception:
+    pass
+try:
+    dp.callback_query.middleware(_HubFeaturePolicyMiddleware())
+except Exception:
+    pass
+try:
     dp.message.middleware(_AccessGuardMiddleware())
 except Exception:
     pass
@@ -1486,14 +1601,15 @@ try:
     dp.callback_query.middleware(_AccessGuardMiddleware())
 except Exception:
     pass
-try:
-    dp.message.middleware(_TeamLeadPermissionMiddleware())
-except Exception:
-    pass
-try:
-    dp.callback_query.middleware(_TeamLeadPermissionMiddleware())
-except Exception:
-    pass
+if HUB_FEATURES.teamleads:
+    try:
+        dp.message.middleware(_TeamLeadPermissionMiddleware())
+    except Exception:
+        pass
+    try:
+        dp.callback_query.middleware(_TeamLeadPermissionMiddleware())
+    except Exception:
+        pass
 class AdminLinkSearchFlow(StatesGroup):
     waiting_link = State()
 
@@ -6058,6 +6174,11 @@ def _render_offer_links(
                 text="≋ Настроить переходник",
                 callback_data="transition:menu",
             ))
+        if _worker_can_enter(worker, "soft"):
+            kb.row(InlineKeyboardButton(
+                text="◆ Открыть Proxima Soft",
+                callback_data="hub:soft",
+            ))
         kb.row(InlineKeyboardButton(
             text="‹ К офферу",
             callback_data=f"offer_open:{offer_id}:page:{offer_page}",
@@ -6078,11 +6199,581 @@ def _render_offer_links(
         'photo': _offer_photo_file_id(ofr),
     }
 
-def is_admin(uid: int) -> bool:
-    """Return whether a user may enter delegated administration screens.
+def _soft_section_enabled() -> bool:
+    return os.getenv("PROXIMA_HUB_TRAFFIC_ONLY") != "1"
 
-    Owner-only and accounting decisions must use ``is_owner`` explicitly.
-    """
+
+def _worker_can_enter(worker: Worker | None, section: str = "traffic") -> bool:
+    """Enforce Proxima Hub entry rules fail-closed against Worker + owner IDs."""
+    if section == "soft" and not _soft_section_enabled():
+        return False
+    return _hub_worker_can_enter(worker, section, owner_ids=CFG.ADMIN_IDS)
+
+
+def _resolve_hub_worker_section(worker: Worker | None, *, owner_ids) -> str:
+    section = _resolve_saved_worker_section(worker, owner_ids=owner_ids)
+    return "traffic" if section == "soft" and not _soft_section_enabled() else section
+
+
+_HUB_USER_LOCKS: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+_HUB_INGRESS_LOCKS: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+_HUB_ALBUM_ROUTES: OrderedDict[tuple[int, str], tuple[str, float]] = OrderedDict()
+_HUB_FORWARD_PENDING: dict[int, deque] = {}
+_HUB_FORWARD_TASKS: set[asyncio.Task] = set()
+_HUB_MAIN_MENU_ALIASES = {BTN_MAIN_MENU, "🏠 Главное меню", "⌂ Главное меню", "Главное меню"}
+_HUB_SWITCH_TO_SOFT_TEXTS = {"◆ TikTok", "◆ TikTok · Proxima Soft"}
+_HUB_SWITCH_TO_TRAFFIC_TEXTS = {"◆ Офферы", "◆ Офферы и статистика"}
+_HUB_SOFT_EXACT_CALLBACKS = frozenset({
+    "home", "create", "wiz_continue", "wiz_skip", "wiz_saved_videos",
+    "save_draft_template", "submit", "tasks", "accounts", "proxies",
+    "templates", "images", "settings", "tools", "stats", "traffic",
+    "schedules", "access", "analysis", "materials", "posts", "order_help",
+    "promo_create", "pay", "defaults", "subscribe", "account", "acc_delete",
+    "accounts_check_stop", "accounts_summary", "addkey", "admin_health",
+    "folder_accounts", "folder_cancel", "folder_new", "folders",
+    "posts_summary", "post_retry", "tpl_find", "tpl_find_cancel", "tpl_new",
+    "tpl_reset", "warm_json", "personal_proxy_replacement", "photo_delete",
+    "clear_search", "export", "export_menu", "noop",
+})
+_HUB_SOFT_PREFIX_CALLBACKS = (
+    "ws:", "wc:", "entry:", "wiz:", "new:", "task:", "acc:", "pp:", "px:",
+    "flash:", "adm:", "acctimp:", "owner_show:", "local_orders:", "tr:",
+    "tpl:", "img:", "images:", "promo:", "mo:", "wt:", "bill:", "pay:",
+    "defaults:", "analysis:", "order_materials:", "materials_text:",
+    "ordercheck:", "retryreplace:", "bot_tasks:", "tasks_active:",
+    "cabinet_task:", "cabinet_report:", "tokora_task:", "tokora_report:",
+    "task_accounts:", "home_cover:", "ac:", "acc_delete_confirm:", "acc_go:",
+    "account:", "accounts:", "accounts_filter:", "caption_apply:",
+    "caption_pick:", "check_pool:", "collected:", "cookie:", "draft:",
+    "draft_delete_confirm:", "draft_plan:", "entries:", "export_csv:",
+    "export_links:", "export_texts:", "exports:", "folder:", "generate_texts:",
+    "hide_confirm:", "hide_task:", "likeinfo:", "lt:", "materials:", "mtpl:",
+    "op_confirm:", "orderpool:", "ordq:", "owner_cancel:", "owner_confirm:",
+    "owner_do:", "owner_edit:", "owner_go:", "pause:", "pc:", "photo:",
+    "photo_delete_confirm:", "plan:", "plan_confirm:", "plan_delete_confirm:",
+    "post:", "post_go:", "post_retry_confirm:", "posts:", "posttpl:",
+    "posttpl_delete:", "posttpl_delete_confirm:", "preset:", "preset_apply:",
+    "preset_delete:", "preset_delete_confirm:", "proxies:", "refresh:",
+    "repeat:", "replyinfo:", "report:", "resume:", "route:", "settings:",
+    "source:", "source_reply:", "source_tpl_page:", "source_tpl_use:",
+    "stop:", "stopconfirm:", "template_task:", "templates_page:", "threads:",
+    "topup:", "tpl_", "tplpage_", "tplpeek_", "tplpick_", "tpltext_",
+    "traffic:", "upload:", "verify:", "videos:",
+)
+_HUB_SOFT_COMMANDS = frozenset({
+    "/workspaces", "/cabinet_create", "/cabinet_member", "/cabinet_key",
+    "/tokora_key", "/tokora_workspace", "/tokora_member",
+    "/traffer", "/traffers", "/adminsearch", "/myid", "/admin_tasks",
+    "/promo", "/rocketkey", "/tasks", "/access", "/op", "/pool",
+    "/paysupport", "/home", "/accounts", "/proxies", "/posts",
+    "/materials", "/templates", "/schedules",
+})
+
+
+def _hub_user_lock(tg_id: int) -> asyncio.Lock:
+    return _HUB_USER_LOCKS.setdefault(int(tg_id), asyncio.Lock())
+
+
+def _is_soft_callback_data(callback_data: str | None) -> bool:
+    data = str(callback_data or "").strip()
+    if not data:
+        return False
+    return data in _HUB_SOFT_EXACT_CALLBACKS or data.startswith(_HUB_SOFT_PREFIX_CALLBACKS)
+
+
+def _is_soft_command(text: str | None) -> bool:
+    raw = str(text or "").strip()
+    if not raw.startswith("/"):
+        return False
+    cmd = raw.split(maxsplit=1)[0].split("@", 1)[0].lower()
+    return cmd in _HUB_SOFT_COMMANDS
+
+
+def _load_hub_worker(tg_id: int) -> Worker | None:
+    with session() as s:
+        return s.scalar(select(Worker).where(Worker.tg_id == tg_id))
+
+
+async def _route_hub_input(update: types.Update, state: FSMContext | None) -> bool:
+    if not _soft_section_enabled():
+        return False
+    event = update.message or update.callback_query
+    if event is None or event.from_user is None:
+        return False
+    uid = int(event.from_user.id)
+    traffic_form = False
+    if update.callback_query:
+        if not str(event.data or "").startswith("wc:"):
+            return False
+        callback = True
+    else:
+        callback = False
+        text = (event.text or "").strip()
+        if text in (_HUB_MAIN_MENU_ALIASES | _HUB_SWITCH_TO_SOFT_TEXTS | _HUB_SWITCH_TO_TRAFFIC_TEXTS):
+            return False
+        parts = text.lower().split(maxsplit=1)
+        command = parts[0].split("@", 1)[0] if parts and text.startswith("/") else ""
+        if command in {"/start", "/menu", "/help"}:
+            return False
+        # Traffic buttons in notification messages can open a form while the
+        # selected section is still Soft. Route that form's input to Traffic.
+        traffic_form = state is not None and command in {"", "/cancel"} and bool(await state.get_state())
+
+    while True:
+        try:
+            worker = await asyncio.to_thread(_load_hub_worker, uid)
+            break
+        except SQLAlchemyError:
+            logging.warning("Waiting for the database before routing a private Hub update")
+            await asyncio.sleep(2)
+    section = _resolve_hub_worker_section(worker, owner_ids=CFG.ADMIN_IDS)
+    if not callback and event.media_group_id:
+        expires = monotonic()
+        while _HUB_ALBUM_ROUTES and (len(_HUB_ALBUM_ROUTES) >= 2048
+                or next(iter(_HUB_ALBUM_ROUTES.values()))[1] <= expires):
+            _HUB_ALBUM_ROUTES.popitem(last=False)
+        key = (uid, event.media_group_id)
+        origin, _ = _HUB_ALBUM_ROUTES.setdefault(key, ("traffic" if traffic_form else section, expires+3600))
+        if origin != "soft":
+            return False
+        await _forward_hub_event_to_soft(event, worker, hub_update=update)
+        return True
+
+    if traffic_form:
+        return False
+    if callback or _is_soft_command(text) or (section == "soft" and command in {"", "/cancel", "/admin", "/health"}):
+        await _forward_hub_event_to_soft(event, worker, hub_update=update, state=state, switch_section=True)
+        return True
+    return False
+
+
+def _kb_soft_retry(*, admin: bool = False) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="↻ Повторить вход в Soft",
+            callback_data="hub:soft_admin" if admin else "hub:soft",
+        )],
+        [InlineKeyboardButton(
+            text="◆ Вернуться в Traffic",
+            callback_data="hub:traffic_admin" if admin else "hub:traffic",
+        )],
+    ])
+
+
+def _set_worker_last_section_sync(
+    tg_id: int,
+    section: str,
+    *,
+    username: str | None = None,
+    full_name: str | None = None,
+) -> Worker | None:
+    normalized = "soft" if str(section or "").strip().lower() == "soft" else "traffic"
+    with session() as s:
+        with safe_begin(s):
+            worker = s.scalar(select(Worker).where(Worker.tg_id == int(tg_id)).with_for_update())
+            if worker is None:
+                if not is_owner(tg_id):
+                    return None
+                worker = Worker(
+                    tg_id=int(tg_id),
+                    username=(username or "").lstrip("@")[:64] or None,
+                    display_name=(full_name or "")[:160] or None,
+                    is_approved=True,
+                    is_blocked=False,
+                    soft_access=True,
+                    last_section=normalized,
+                )
+                s.add(worker)
+            else:
+                worker.last_section = normalized
+                if is_owner(tg_id):
+                    worker.is_approved = True
+                    worker.is_blocked = False
+                    worker.soft_access = True
+                s.add(worker)
+            s.flush()
+            s.refresh(worker)
+            return worker
+
+
+def _is_callback_event(obj: object) -> bool:
+    return isinstance(obj, CallbackQuery) or (
+        hasattr(obj, "data") and hasattr(obj, "message")
+    )
+
+
+def _serialize_hub_update(
+    event: CallbackQuery | Message,
+    hub_update: types.Update | None = None,
+) -> dict[str, object]:
+    if isinstance(hub_update, types.Update):
+        return hub_update.model_dump(mode="json", by_alias=True, exclude_none=True)
+    fallback_uid = int(getattr(getattr(event, "from_user", None), "id", 0) or 0)
+    raw_id = getattr(event, "update_id", None)
+    if not isinstance(raw_id, int) or raw_id <= 0:
+        msg_id = int(getattr(getattr(event, "message", None) if _is_callback_event(event) else event, "message_id", 0) or 0)
+        raw_id = max(1, (fallback_uid % 100_000) * 1000 + msg_id)
+    if _is_callback_event(event):
+        dumped = event.model_dump(mode="json", by_alias=True, exclude_none=True) if hasattr(event, "model_dump") else {
+            "id": str(getattr(event, "id", "cb") or "cb"),
+            "from": {"id": fallback_uid, "is_bot": False, "first_name": getattr(event.from_user, "full_name", "") or "User"},
+            "data": str(getattr(event, "data", "") or ""),
+            "message": {
+                "message_id": int(getattr(getattr(event, "message", None), "message_id", 1) or 1),
+                "chat": {"id": int(getattr(getattr(getattr(event, "message", None), "chat", None), "id", fallback_uid) or fallback_uid), "type": "private"},
+            },
+        }
+        return {"update_id": int(raw_id), "callback_query": dumped}
+    dumped = event.model_dump(mode="json", by_alias=True, exclude_none=True) if hasattr(event, "model_dump") else {
+        "message_id": int(getattr(event, "message_id", 1) or 1),
+        "chat": {"id": int(getattr(getattr(event, "chat", None), "id", fallback_uid) or fallback_uid), "type": "private"},
+        "from": {"id": fallback_uid, "is_bot": False, "first_name": getattr(event.from_user, "full_name", "") or "User"},
+        "text": str(getattr(event, "text", "") or ""),
+    }
+    return {"update_id": int(raw_id), "message": dumped}
+
+
+async def _send_soft_unavailable(target: CallbackQuery | Message, *, admin: bool = False) -> None:
+    text = (
+        "⊘ *Раздел TikTok · Proxima Soft сейчас недоступен*\n\n"
+        "Попробуй повторить чуть позже или переключись в Traffic."
+    )
+    markup = _kb_soft_retry(admin=admin)
+    if _is_callback_event(target):
+        try:
+            await target.answer("⊘ Раздел Proxima Soft сейчас недоступен.", show_alert=True)
+        except Exception:
+            pass
+        msg = getattr(target, "message", None)
+        if msg is not None:
+            try:
+                await msg.answer(text, reply_markup=markup, parse_mode="Markdown")
+            except Exception:
+                pass
+    else:
+        try:
+            await target.answer(text, reply_markup=markup, parse_mode="Markdown")
+        except Exception:
+            pass
+
+
+async def _hub_open_soft(
+    target: CallbackQuery | Message,
+    *,
+    state: FSMContext | None,
+    admin: bool = False,
+    answer_on_success: bool = True,
+    report_unavailable: bool = True,
+    quick: bool = False,
+) -> bool:
+    from_user = getattr(target, "from_user", None)
+    if from_user is None:
+        return False
+    tg_id = int(from_user.id)
+    async with _hub_user_lock(tg_id):
+        worker = await asyncio.to_thread(_load_hub_worker, tg_id)
+        if not _soft_section_enabled() or not (is_owner(tg_id) or _worker_can_enter(worker, "soft")):
+            msg = "⊘ Доступ к разделу TikTok · Proxima Soft закрыт."
+            if _is_callback_event(target):
+                await target.answer(msg, show_alert=True)
+            else:
+                await target.answer(msg)
+            return False
+        if admin and not is_owner(tg_id):
+            msg = "× Раздел доступен только владельцу."
+            if _is_callback_event(target):
+                await target.answer(msg, show_alert=True)
+            else:
+                await target.answer(msg)
+            return False
+        if _HUB_FORWARD_PENDING.get(tg_id):
+            if report_unavailable:
+                await _send_soft_unavailable(target, admin=admin)
+            return False
+        claim = _build_hub_access_claim(worker, tg_id=tg_id, owner_ids=CFG.ADMIN_IDS)
+        profile = {
+            "first_name": str(getattr(from_user, "first_name", "") or getattr(from_user, "full_name", "") or ""),
+            "last_name": str(getattr(from_user, "last_name", "") or ""),
+            "username": str(getattr(from_user, "username", "") or ""),
+        }
+        payload = (
+            {"tg_id": tg_id, "install_bottom_keyboard": True}
+            if admin
+            else {"tg_id": tg_id, "hub_access": claim, "profile": profile, "install_bottom_keyboard": True}
+        )
+        if quick and not admin:
+            payload["quick"] = True
+            ok, _err = await _dispatch_soft_action("open_home", payload, timeout_seconds=9)
+        else:
+            ok, _err = await _dispatch_soft_action("open_admin" if admin else "open_home", payload)
+        if not ok:
+            if report_unavailable:
+                await _send_soft_unavailable(target, admin=admin)
+            return False
+        await asyncio.to_thread(
+            _set_worker_last_section_sync,
+            tg_id,
+            "soft",
+            username=getattr(from_user, "username", None),
+            full_name=getattr(from_user, "full_name", None),
+        )
+        if state is not None:
+            await state.clear()
+        message = target.message if _is_callback_event(target) else target
+        if quick and message is not None:
+            try:
+                await message.answer(
+                    "◆ Раздел TikTok · Proxima Soft.",
+                    reply_markup=kb_bottom_main_menu(show_soft=True, in_soft=True),
+                    disable_notification=True,
+                    request_timeout=2,
+                )
+            except (TelegramNetworkError, TelegramServerError, TelegramBadRequest,
+                    TelegramForbiddenError, TelegramRetryAfter):
+                logging.debug("[hub] Soft home delivered without a bottom keyboard for chat %s", tg_id)
+        if answer_on_success and _is_callback_event(target):
+            try:
+                await target.answer()
+            except Exception:
+                pass
+        return True
+
+
+async def _hub_open_traffic(
+    target: CallbackQuery | Message,
+    *,
+    state: FSMContext | None,
+    admin: bool = False,
+    answer_on_success: bool = True,
+) -> bool:
+    from_user = getattr(target, "from_user", None)
+    if from_user is None:
+        return False
+    tg_id = int(from_user.id)
+    async with _hub_user_lock(tg_id):
+        worker = get_or_create_worker(tg_id, getattr(from_user, "username", None), getattr(from_user, "full_name", None))
+        if not _worker_can_enter(worker, "traffic"):
+            msg = ACCESS_DENIED if getattr(worker, "is_blocked", False) else PENDING
+            if _is_callback_event(target):
+                await target.answer(msg, show_alert=True)
+            else:
+                await target.answer(msg)
+            return False
+        if admin and not is_owner(tg_id):
+            if _is_callback_event(target):
+                await target.answer("× Нет доступа", show_alert=True)
+            else:
+                await target.answer("× Нет доступа")
+            return False
+
+        is_callback = _is_callback_event(target)
+        message = target.message if is_callback else target
+        if message is None:
+            return False
+        try:
+            if admin:
+                text, markup = _admin_menu_view(tg_id)
+                if is_callback:
+                    opened = await edit_panel(bot, worker, text, markup, message=message)
+                else:
+                    opened = await message.answer(text, reply_markup=markup, parse_mode="Markdown")
+            elif is_callback:
+                opened = await _edit_main_menu_panel(worker, message=message)
+            else:
+                opened = await _answer_main_menu(message, worker)
+        except (TelegramNetworkError, TelegramServerError):
+            logging.warning("[hub] Telegram unavailable while opening Traffic for chat %s", tg_id)
+            return False
+        if opened is False:
+            return False
+
+        if _resolve_hub_worker_section(worker, owner_ids=CFG.ADMIN_IDS) == "soft":
+            if _HUB_FORWARD_PENDING.get(tg_id):
+                _queue_hub_forward(tg_id, await _persist_hub_forward(tg_id, None), None)
+            else:
+                suspended, _ = await _dispatch_soft_action("suspend_draft", {"tg_id": tg_id}, timeout_seconds=1.5)
+                if not suspended:
+                    _queue_hub_forward(tg_id, await _persist_hub_forward(tg_id, None), None)
+        worker = await asyncio.to_thread(
+            _set_worker_last_section_sync,
+            tg_id,
+            "traffic",
+            username=getattr(from_user, "username", None),
+            full_name=getattr(from_user, "full_name", None),
+        ) or worker
+        if state is not None:
+            try:
+                await state.clear()
+            except Exception:
+                pass
+        try:
+            await message.answer("◆ Раздел «Офферы и статистика».",
+                                 reply_markup=kb_bottom_main_menu(show_soft=_worker_can_enter(worker, "soft")),
+                                 disable_notification=True)
+        except (TelegramNetworkError, TelegramServerError):
+            # Telegram already delivered the section. A lost keyboard update
+            # must not undo the switch or report it as an internal error.
+            logging.warning("[hub] Telegram unavailable while updating the Traffic keyboard for chat %s", tg_id)
+        if is_callback and answer_on_success:
+            try:
+                await target.answer()
+            except Exception:
+                pass
+        return True
+
+
+async def _persist_hub_forward(tg_id: int, update: dict | None) -> int:
+    while True:
+        try:
+            return await asyncio.to_thread(store_forward, tg_id, update)
+        except SQLAlchemyError:
+            # Keep polling on this update until its outbox transaction commits.
+            logging.warning("Waiting for the database to save a Soft delivery")
+            await asyncio.sleep(2)
+
+
+async def _acknowledge_hub_forward(row_id: int) -> bool:
+    try:
+        await asyncio.to_thread(drop_forward, row_id)
+    except SQLAlchemyError:
+        logging.warning("Could not acknowledge a queued Soft delivery")
+        return False
+    return True
+
+
+async def _recover_hub_forwards() -> None:
+    for row_id, actor, update, expires in await asyncio.to_thread(load_forwards):
+        remaining = (expires - datetime.now(timezone.utc)).total_seconds()
+        if update and remaining > 0 and (album := (update.get("message") or {}).get("media_group_id")):
+            _HUB_ALBUM_ROUTES[(actor, album)] = ("soft", monotonic()+3600)
+        _queue_hub_forward(actor, row_id, update, deadline=monotonic() + remaining)
+
+
+def _queue_hub_forward(
+    tg_id: int, row_id: int, update: dict | None, *, deadline: float | None = None,
+) -> None:
+    pending = _HUB_FORWARD_PENDING.get(tg_id)
+    if pending is None:
+        pending = _HUB_FORWARD_PENDING[tg_id] = deque()
+        task = asyncio.create_task(_retry_hub_forward(tg_id))
+        _HUB_FORWARD_TASKS.add(task)
+        task.add_done_callback(_HUB_FORWARD_TASKS.discard)
+    elif any(item[0] == row_id for item in pending):
+        return
+    pending.append((row_id, update, deadline if deadline is not None else monotonic()+300))
+
+
+_HUB_TERMINAL_FORWARD_ERRORS = {"http_400", "http_401", "http_403", "unconfigured"}
+
+
+async def _retry_hub_forward(tg_id: int) -> None:
+    pending = _HUB_FORWARD_PENDING[tg_id]
+    try:
+        while pending:
+            await asyncio.sleep(2)
+            async with _hub_user_lock(tg_id):
+                while pending:
+                    row_id, update, deadline = pending[0]
+                    if monotonic() > deadline:
+                        if not await _acknowledge_hub_forward(row_id):
+                            break
+                        pending.popleft()
+                        if update is not None and bot is not None:
+                            try:
+                                await bot.send_message(tg_id, "Не удалось доставить сообщение в Soft. Отправь его повторно.")
+                            except Exception:
+                                logging.warning("Could not notify user about expired Soft delivery")
+                        continue
+                    if update is None:
+                        ok, error = await _dispatch_soft_action("suspend_draft", {"tg_id": tg_id}, timeout_seconds=4)
+                    else:
+                        try:
+                            worker = await asyncio.to_thread(_load_hub_worker, tg_id)
+                        except SQLAlchemyError:
+                            logging.warning("Soft forwarding will retry after the database recovers")
+                            break
+                        if _worker_can_enter(worker, "soft"):
+                            claim = _build_hub_access_claim(worker, tg_id=tg_id, owner_ids=CFG.ADMIN_IDS)
+                            ok, error = await _forward_update_to_soft(update, claim)
+                        else:
+                            ok, error = False, "http_403"
+                    if not ok and error not in _HUB_TERMINAL_FORWARD_ERRORS:
+                        break
+                    if not await _acknowledge_hub_forward(row_id):
+                        break
+                    pending.popleft()
+    finally:
+        _HUB_FORWARD_PENDING.pop(tg_id, None)
+
+
+async def _activate_forwarded_soft(tg_id: int, worker: Worker | None, state: FSMContext | None = None) -> None:
+    if state is not None:
+        await state.clear()
+    if _resolve_hub_worker_section(worker, owner_ids=CFG.ADMIN_IDS) == "soft":
+        return
+    await asyncio.to_thread(_set_worker_last_section_sync, tg_id, "soft")
+    if bot is not None and CFG.HUB_SOFT_URL:
+        try:
+            await bot.send_message(tg_id, "◆ Раздел TikTok · Proxima Soft.",
+                                   reply_markup=kb_bottom_main_menu(show_soft=True, in_soft=True),
+                                   disable_notification=True)
+        except Exception:
+            logging.warning("Could not install Soft reply keyboard")
+
+
+async def _forward_hub_event_to_soft(
+    event: CallbackQuery | Message,
+    worker: Worker | None,
+    *,
+    hub_update: types.Update | None = None,
+    state: FSMContext | None = None,
+    switch_section: bool = False,
+) -> bool:
+    from_user = getattr(event, "from_user", None)
+    if from_user is None:
+        return False
+    tg_id = int(from_user.id)
+    if not _soft_section_enabled() or not (is_owner(tg_id) or _worker_can_enter(worker, "soft")):
+        msg = "⊘ Доступ к разделу TikTok · Proxima Soft закрыт."
+        if _is_callback_event(event):
+            await event.answer(msg, show_alert=True)
+        else:
+            await event.answer(msg)
+        return False
+    update_dict = _serialize_hub_update(event, hub_update)
+    claim = _build_hub_access_claim(worker, tg_id=tg_id, owner_ids=CFG.ADMIN_IDS)
+    async with _hub_user_lock(tg_id):
+        pending = _HUB_FORWARD_PENDING.get(tg_id)
+        if (pending and len(pending) >= 64) or (pending is None and len(_HUB_FORWARD_PENDING) >= 512):
+            await _send_soft_unavailable(event)
+            return False
+        row_id = await _persist_hub_forward(tg_id, update_dict)
+        if pending:
+            ok, error = False, "pending"
+        else:
+            ok, error = await _forward_update_to_soft(update_dict, claim, timeout_seconds=1.0)
+        if ok:
+            if not await _acknowledge_hub_forward(row_id):
+                _queue_hub_forward(tg_id, row_id, update_dict)
+        elif error not in _HUB_TERMINAL_FORWARD_ERRORS:
+            _queue_hub_forward(tg_id, row_id, update_dict)
+        else:
+            if not await _acknowledge_hub_forward(row_id):
+                _queue_hub_forward(tg_id, row_id, update_dict)
+            await _send_soft_unavailable(event)
+            return False
+        if switch_section:
+            await _activate_forwarded_soft(tg_id, worker, state)
+        if not ok and error != "pending":
+            reply = event.message.answer if _is_callback_event(event) and event.message else event.answer
+            await reply("Soft временно недоступен. Бот повторит доставку сообщения автоматически.")
+        return ok
+
+
+def is_admin(uid: int) -> bool:
+    """Return whether a user may enter administration screens."""
+    if not HUB_FEATURES.teamleads:
+        return is_owner(uid)
     context_tg_id, required_permission = current_teamlead_action_context()
     if required_permission == OWNER_ONLY:
         return is_owner(uid)
@@ -6427,7 +7118,7 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
     owner_account = is_owner(int(worker.tg_id))
     teamlead_access = (
         load_teamlead_access(int(worker.tg_id))
-        if not owner_account else None
+        if HUB_FEATURES.teamleads and not owner_account else None
     )
     raw_name = str(
         getattr(worker, "display_name", None)
@@ -6465,6 +7156,7 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
         active_offer_id=active_offer_id,
         show_recruitment=int(worker.tg_id) == _recruitment_owner_id(),
         show_request_waves=owner_account,
+        show_soft=_worker_can_enter(worker, "soft"),
         admin_label=(
             None
             if owner_account
@@ -6473,10 +7165,10 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
     )
 
 
-async def _edit_main_menu_panel(worker: Worker, *, message=None) -> None:
+async def _edit_main_menu_panel(worker: Worker, *, message=None) -> bool:
     """Open the worker home panel with its optional, failure-safe photo."""
     menu_text, menu_kb = _main_menu_view(worker)
-    await edit_panel(
+    result = await edit_panel(
         bot,
         worker,
         menu_text,
@@ -6484,6 +7176,8 @@ async def _edit_main_menu_panel(worker: Worker, *, message=None) -> None:
         message=message,
         photo=_main_menu_photo_file_id(),
     )
+    if result is False:
+        return False
     if message is not None:
         panels = _active_panels.get(int(getattr(worker, "tg_id", 0) or 0)) or {}
         previous = panels.get("my_stats")
@@ -6493,9 +7187,21 @@ async def _edit_main_menu_panel(worker: Worker, *, message=None) -> None:
             and int(previous.message_id) == int(message.message_id)
         ):
             panels.pop("my_stats", None)
+    return True
 
 
 async def _reset_main_menu_panel(chat_id: int, worker: Worker) -> None:
+    if _worker_can_enter(worker, "soft"):
+        async with _hub_user_lock(chat_id):
+            ok, _ = await _dispatch_soft_action("open_home", {
+                "tg_id": chat_id,
+                "hub_access": _build_hub_access_claim(worker, tg_id=chat_id, owner_ids=CFG.ADMIN_IDS),
+                "profile": {"first_name": worker.display_name or "", "username": worker.username or ""},
+                "install_bottom_keyboard": True,
+            })
+            if ok:
+                await asyncio.to_thread(_set_worker_last_section_sync, chat_id, "soft")
+                return
     menu_text, menu_kb = _main_menu_view(worker)
     await reset_panel(
         bot,
@@ -6512,7 +7218,7 @@ async def _answer_main_menu(
     worker: Worker,
     *,
     install_bottom_keyboard: bool = False,
-) -> None:
+) -> bool:
     """Show the persistent reply button and the inline home screen.
 
     Telegram allows only one keyboard type per message. Keep the short
@@ -6525,7 +7231,10 @@ async def _answer_main_menu(
         try:
             await message.answer(
                 "⌂ Кнопка «Главное меню» доступна под полем ввода.",
-                reply_markup=kb_bottom_main_menu(),
+                reply_markup=kb_bottom_main_menu(
+                    show_soft=_worker_can_enter(worker, "soft"),
+                    in_soft=False,
+                ),
                 disable_notification=True,
             )
         except Exception:
@@ -6546,6 +7255,8 @@ async def _answer_main_menu(
                 parse_mode="Markdown",
             )
             menu_sent = True
+        except (TelegramNetworkError, TelegramServerError):
+            raise
         except Exception:
             logging.warning(
                 "Could not send the configured main-menu photo; using text fallback",
@@ -6555,8 +7266,11 @@ async def _answer_main_menu(
         try:
             await message.answer(menu_text, reply_markup=inline_menu)
             menu_sent = True
+        except (TelegramNetworkError, TelegramServerError):
+            raise
         except Exception:
             logging.warning("Could not send the main menu", exc_info=True)
+    return menu_sent
 
 
 
@@ -6566,12 +7280,55 @@ async def _configure_main_bot_commands(bot_obj: Bot) -> None:
     for scope in (BotCommandScopeDefault(), BotCommandScopeAllPrivateChats()):
         try:
             await bot_obj.set_my_commands(commands, scope=scope)
+        except (TelegramNetworkError, TelegramServerError) as exc:
+            logging.warning("Could not update Telegram commands for %s: %s", scope.type, _redact_invite_link_error(exc))
         except Exception:
             logging.warning("Could not update Telegram command menu for %s", scope.type, exc_info=True)
     try:
         await bot_obj.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except (TelegramNetworkError, TelegramServerError) as exc:
+        logging.warning("Could not show Telegram command menu: %s", _redact_invite_link_error(exc))
     except Exception:
         logging.warning("Could not show Telegram command menu", exc_info=True)
+
+
+async def _run_main_bot_polling(bot_obj: Bot, dispatcher: Dispatcher, shutdown_event: asyncio.Event) -> None:
+    retry_delay = 3
+    logging.info("[telegram] Подключение к api.telegram.org:443…")
+    while not shutdown_event.is_set():
+        try:
+            identity = await asyncio.wait_for(bot_obj.me(), timeout=15)
+        except TelegramUnauthorizedError:
+            logging.error("[telegram] Telegram отклонил BOT_TOKEN. Проверь токен в .env.")
+            raise
+        except (TimeoutError, TelegramNetworkError, TelegramServerError) as exc:
+            detail = _redact_invite_link_error(exc) or "тайм-аут подключения"
+            logging.warning("[telegram] Bot API недоступен (%s). Повтор через %s сек.", detail, retry_delay)
+            try:
+                await asyncio.wait_for(shutdown_event.wait(), timeout=retry_delay)
+                return
+            except TimeoutError:
+                retry_delay = min(retry_delay * 2, 30)
+        else:
+            break
+    if shutdown_event.is_set():
+        return
+
+    logging.info("[telegram] Bot API ответил. Запускаю получение обновлений для @%s.", identity.username)
+    command_menu_task = asyncio.create_task(_configure_main_bot_commands(bot_obj), name="configure_main_bot_commands")
+    try:
+        await dispatcher.start_polling(
+            bot_obj,
+            handle_signals=False,
+            close_bot_session=False,
+            # Aiogram advances the getUpdates offset after the handler completes.
+            handle_as_tasks=False,
+            allowed_updates=_required_polling_update_types(dispatcher),
+        )
+    finally:
+        if not command_menu_task.done():
+            command_menu_task.cancel()
+        await asyncio.gather(command_menu_task, return_exceptions=True)
 
 
 def _ensure_configured_admin_accounts_active(
@@ -7394,72 +8151,25 @@ async def notify_admins(
     parse_mode: str | None = None,
     *,
     fallback_reply_markup=None,
+    recipients: Iterable[int] | None = None,
 ):
-    """Отправляет уведомление всем администраторам.
-    
-    КРИТИЧНО: Логирует все ошибки для отладки проблем с доставкой уведомлений.
-    Продолжает отправка остальным администраторам даже если один не получил сообщение.
-    """
-    
-    # Проверяем, что есть администраторы
+    """Persist the notice and its Telegram buttons before attempting delivery."""
     if not CFG.ADMIN_IDS:
-        logging.warning("notify_admins: CFG.ADMIN_IDS is empty, no admins to notify")
+        logging.warning("No administrators are configured for notification delivery")
         return 0
-    
-    logging.info(f"notify_admins: Sending notification to {len(CFG.ADMIN_IDS)} admin(s)")
-    
-    text = fit_telegram_text(text)
-    success_count = 0
-    failed_count = 0
-    
-    for aid in CFG.ADMIN_IDS:
-        try:
-            await bot.send_message(
-                aid, 
-                text, 
-                reply_markup=reply_markup, 
-                disable_web_page_preview=True, 
-                parse_mode=parse_mode
-            )
-            success_count += 1
-            logging.debug(f"notify_admins: Successfully sent to admin {aid}")
-        except Exception as e:
-            if fallback_reply_markup is not None and is_tg_user_button_error(e):
-                try:
-                    await bot.send_message(
-                        aid,
-                        text,
-                        reply_markup=fallback_reply_markup,
-                        disable_web_page_preview=True,
-                        parse_mode=parse_mode,
-                    )
-                    success_count += 1
-                    logging.info(
-                        "notify_admins: Sent to admin %s using chat-button fallback",
-                        aid,
-                    )
-                    continue
-                except Exception as fallback_exc:
-                    e = fallback_exc
-            failed_count += 1
-            # Логируем ошибку с деталями для отладки
-            error_type = type(e).__name__
-            error_msg = str(e)
-            logging.error(
-                f"notify_admins: Failed to send to admin {aid}: {error_type}: {error_msg}",
-                exc_info=True
-            )
-            # Продолжаем отправку остальным администраторам
-    
-    # Итоговая статистика
-    if failed_count > 0:
-        logging.warning(
-            f"notify_admins: Completed with {success_count} success, {failed_count} failed "
-            f"out of {len(CFG.ADMIN_IDS)} total admins"
+
+    buttons = {
+        key: markup.model_dump(mode="json", exclude_none=True)
+        for key, markup in (("primary", reply_markup), ("fallback", fallback_reply_markup))
+        if markup is not None
+    }
+    with session() as notice_session, safe_begin(notice_session):
+        notification_ids = _queue_admin_notifications_tx(
+            notice_session, text, category=f"direct:{secrets.token_hex(16)}", parse_mode=parse_mode,
+            buttons_json=json.dumps(buttons, ensure_ascii=False) if buttons else None,
+            recipients=recipients,
         )
-    else:
-        logging.info(f"notify_admins: Successfully sent to all {success_count} admin(s)")
-    return success_count
+    return await _deliver_admin_notification_ids(notification_ids)
 
 
 # Important worker-facing system messages are persisted before delivery.  A
@@ -7467,6 +8177,7 @@ async def notify_admins(
 # of payment status, access, or final offer amount.
 _WORKER_NOTIFICATION_DELIVERY_LOCK = asyncio.Lock()
 _WORKER_NOTIFICATION_BACKGROUND_TASKS: set[asyncio.Task] = set()
+_HUB_HOME_FALLBACK_CATEGORY = "hub_home_fallback"
 
 
 def _queue_worker_notification_tx(
@@ -7678,6 +8389,29 @@ async def _deliver_worker_notification(
                 return bool(notification and notification.status == "sent")
             category_parts = str(notification.category or "").split(":")
             category_name = str(notification.category or "")
+            broadcast_retry = category_parts[0] == "broadcast_retry"
+            if category_name == _HUB_HOME_FALLBACK_CATEGORY:
+                worker = s.get(Worker, int(notification.worker_id))
+                created_at = _utc_aware_datetime(notification.created_at)
+                if (not _worker_can_enter(worker, "soft") or not created_at
+                        or datetime.now(timezone.utc) - created_at >= timedelta(minutes=5)):
+                    notification.status = "superseded"
+                    s.commit()
+                    return False
+                reply_markup = InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="TikTok · Proxima Soft", callback_data="hub:soft")],
+                    [InlineKeyboardButton(text="Офферы и статистика", callback_data="hub:traffic")],
+                ])
+            if broadcast_retry:
+                worker = s.get(Worker, int(notification.worker_id))
+                broadcaster = int(category_parts[1]) if len(category_parts) == 2 and category_parts[1].isdigit() else 0
+                can_broadcast = broadcaster > 0 and (
+                    is_owner(broadcaster) or has_permission(broadcaster, "broadcast.send")
+                )
+                if not can_broadcast or not _worker_can_enter(worker) or worker.is_blocked:
+                    notification.status = "superseded"
+                    s.commit()
+                    return False
             if len(category_parts) == 3 and category_parts[0] == "transition_ready":
                 try:
                     transition_id = int(category_parts[1])
@@ -7695,6 +8429,17 @@ async def _deliver_worker_notification(
                     notification.next_attempt_at = None
                     notification.last_error = "Привязка изменилась до отправки подтверждения."
                     s.add(notification)
+                    s.commit()
+                    return False
+            if category_parts[0] == "soft_access":
+                worker = s.get(Worker, int(notification.worker_id))
+                if (len(category_parts) != 3 or category_parts[1] not in {"0", "1"}
+                        or worker is None or category_parts[2] != str(worker.soft_access_revision)
+                        or bool(worker.soft_access) != (category_parts[1] == "1")
+                        or (category_parts[1] == "1" and not _worker_can_enter(worker, "soft"))):
+                    notification.status = "superseded"
+                    notification.next_attempt_at = None
+                    notification.last_error = "Изменился доступ к Soft."
                     s.commit()
                     return False
             if category_name in {
@@ -8012,15 +8757,22 @@ async def _deliver_worker_notification(
                 return False
             tg_id = int(notification.tg_id)
             text = fit_telegram_text(notification.text)
+            if category_name != _HUB_HOME_FALLBACK_CATEGORY:
+                text = traffic_notice(text)
             parse_mode = notification.parse_mode
             if reply_markup is None and str(notification.category or "") in {
                 "access_approved",
                 "access_unblocked",
             }:
-                reply_markup = kb_bottom_main_menu()
+                notif_worker = s.scalar(select(Worker).where(Worker.tg_id == tg_id))
+                reply_markup = kb_bottom_main_menu(
+                    show_soft=_worker_can_enter(notif_worker, "soft"),
+                    in_soft=False,
+                )
 
         try:
-            await bot.send_message(tg_id, text, parse_mode=parse_mode, reply_markup=reply_markup)
+            timeout = {"request_timeout": 10} if category_name == _HUB_HOME_FALLBACK_CATEGORY else {}
+            await bot.send_message(tg_id, text, parse_mode=parse_mode, reply_markup=reply_markup, **timeout)
         except TelegramRetryAfter as exc:
             failure_kind = "retry"
             retry_at = _worker_notification_retry_at(1, retry_after=getattr(exc, "retry_after", None))
@@ -8039,7 +8791,9 @@ async def _deliver_worker_notification(
                 failure_kind = "retry"
                 retry_at = None
         except TelegramNetworkError as exc:
-            failure_kind = "retry"
+            failure_kind = (
+                "undeliverable" if broadcast_retry and not _telegram_connect_failed(exc) else "retry"
+            )
             retry_at = None
             error_text = str(exc)
         except Exception as exc:
@@ -8130,6 +8884,40 @@ def _schedule_worker_notification_delivery(
             logging.exception("Background worker-notification delivery failed")
 
     task.add_done_callback(_done)
+
+
+def _queue_hub_home_fallback(worker_id: int) -> int | None:
+    with session() as s:
+        with safe_begin(s):
+            recent = s.scalar(select(WorkerNotification.id).where(
+                WorkerNotification.worker_id == worker_id,
+                WorkerNotification.category == _HUB_HOME_FALLBACK_CATEGORY,
+                WorkerNotification.status.in_(("pending", "retry")),
+                WorkerNotification.created_at >= datetime.now(timezone.utc) - timedelta(minutes=5),
+            ).limit(1))
+            if recent is not None:
+                return None
+            return _queue_worker_notification_id_tx(
+                s, worker_id, "Выбери раздел Proxima Hub. Основной раздел — TikTok · Proxima Soft.",
+                category=_HUB_HOME_FALLBACK_CATEGORY,
+            )
+
+
+async def _open_hub_main_menu(message: Message, worker: Worker, state: FSMContext) -> None:
+    if _resolve_hub_worker_section(worker, owner_ids=CFG.ADMIN_IDS) != "soft":
+        await _hub_open_traffic(message, state=state)
+        return
+    if await _hub_open_soft(message, state=state, report_unavailable=False, quick=True):
+        with session() as s, safe_begin(s):
+            s.execute(update(WorkerNotification).where(
+                WorkerNotification.worker_id == worker.id,
+                WorkerNotification.category == _HUB_HOME_FALLBACK_CATEGORY,
+                WorkerNotification.status.in_(("pending", "retry")),
+            ).values(status="superseded", next_attempt_at=None))
+        return
+    notification_id = await asyncio.to_thread(_queue_hub_home_fallback, worker.id)
+    if notification_id is not None:
+        _schedule_worker_notification_delivery([notification_id], task_name=f"hub-home-fallback-{worker.id}")
 
 
 def _payment_projects_line_tx(s, payment_id: int) -> str:
@@ -9287,11 +10075,14 @@ def _queue_admin_notifications_tx(
     *,
     category: str,
     parse_mode: str | None = "Markdown",
+    buttons_json: str | None = None,
+    recipients: Iterable[int] | None = None,
 ) -> list[int]:
     """Upsert one durable administrator message per configured recipient."""
     notification_ids: list[int] = []
     normalized_category = str(category or "system")[:160]
-    for admin_id in sorted({int(value) for value in CFG.ADMIN_IDS}):
+    configured = {int(value) for value in CFG.ADMIN_IDS}
+    for admin_id in sorted(configured if recipients is None else configured.intersection(recipients)):
         notification = s.scalar(
             select(AdminNotification)
             .where(AdminNotification.tg_id == int(admin_id))
@@ -9304,6 +10095,7 @@ def _queue_admin_notifications_tx(
                 category=normalized_category,
                 text=str(text or ""),
                 parse_mode=parse_mode,
+                buttons_json=buttons_json,
                 status="pending",
                 attempts=0,
             )
@@ -9312,6 +10104,7 @@ def _queue_admin_notifications_tx(
         elif str(notification.status or "") not in {"sent", "undeliverable"}:
             notification.text = str(text or "")
             notification.parse_mode = parse_mode
+            notification.buttons_json = buttons_json
             if str(notification.status or "") == "superseded":
                 notification.status = "pending"
                 notification.next_attempt_at = None
@@ -9337,6 +10130,20 @@ async def _deliver_admin_notification(notification_id: int) -> bool:
             text = fit_telegram_text(notification.text)
             parse_mode = notification.parse_mode
             category = str(notification.category or "")
+            buttons_json = notification.buttons_json
+            if category.startswith("direct:") and tg_id not in CFG.ADMIN_IDS:
+                notification.status = "superseded"
+                s.commit()
+                return False
+            approval_worker_id = None
+            if category.startswith("worker_approval:"):
+                worker_tg_id = int(category.split(":")[1])
+                worker = s.scalar(select(Worker).where(Worker.tg_id == worker_tg_id))
+                if worker is None or worker.is_approved or worker.is_blocked:
+                    notification.status = "superseded"
+                    s.commit()
+                    return False
+                approval_worker_id = worker.id
 
         failure_kind = "retry"
         retry_at = None
@@ -9356,6 +10163,10 @@ async def _deliver_admin_notification(notification_id: int) -> bool:
                     return False
                 markup = await asyncio.to_thread(outbox_keyboard, category)
                 await send_group_notice(bot, tg_id, text, parse_mode=parse_mode, reply_markup=markup)
+            elif approval_worker_id is not None:
+                await bot.send_message(tg_id, traffic_notice(text), parse_mode=parse_mode,
+                                       reply_markup=kb_approval(worker_tg_id, show_soft=_soft_section_enabled()),
+                                       disable_web_page_preview=True)
             elif category.startswith(_channel_admin_waves.CATEGORY_PREFIX):
                 from channel_admin_ui import send_wave_notice
 
@@ -9369,6 +10180,14 @@ async def _deliver_admin_notification(notification_id: int) -> bool:
                 await send_wave_notice(bot, tg_id, text, markup)
             else:
                 send_kwargs = {}
+                fallback = None
+                if category.startswith("direct:"):
+                    buttons = json.loads(buttons_json) if buttons_json else {}
+                    if "primary" in buttons:
+                        send_kwargs["reply_markup"] = InlineKeyboardMarkup.model_validate(buttons["primary"])
+                    if "fallback" in buttons:
+                        fallback = InlineKeyboardMarkup.model_validate(buttons["fallback"])
+                    send_kwargs["disable_web_page_preview"] = True
                 if category.startswith("team_group_stopword:"):
                     from aiogram.types import LinkPreviewOptions
                     from group_stopwords import outbox_payload
@@ -9376,7 +10195,13 @@ async def _deliver_admin_notification(notification_id: int) -> bool:
                     if payload is not None:
                         text, send_kwargs["reply_markup"] = payload
                     send_kwargs["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
-                await bot.send_message(tg_id, text, parse_mode=parse_mode, **send_kwargs)
+                try:
+                    await bot.send_message(tg_id, traffic_notice(text), parse_mode=parse_mode, **send_kwargs)
+                except TelegramBadRequest as exc:
+                    if fallback is None or not is_tg_user_button_error(exc):
+                        raise
+                    send_kwargs["reply_markup"] = fallback
+                    await bot.send_message(tg_id, traffic_notice(text), parse_mode=parse_mode, **send_kwargs)
         except TelegramRetryAfter as exc:
             retry_at = _worker_notification_retry_at(
                 1, retry_after=getattr(exc, "retry_after", None)
@@ -9403,6 +10228,10 @@ async def _deliver_admin_notification(notification_id: int) -> bool:
                     notification.next_attempt_at = None
                     notification.last_error = ""
                     s.add(notification)
+                    if approval_worker_id is not None:
+                        worker = s.get(Worker, approval_worker_id)
+                        if worker is not None and not worker.is_approved and not worker.is_blocked:
+                            worker.approval_notified_at = notification.sent_at
                     s.commit()
             return True
 
@@ -9473,6 +10302,8 @@ async def _retry_queued_admin_notifications(*, limit: int = 30) -> None:
 
 async def _schedule_pending_teamlead_owner_notifications(*, limit: int = 30) -> None:
     """Start immediate delivery for newly committed team-lead audit notices."""
+    if not HUB_FEATURES.teamleads:
+        return
     with session() as s:
         notification_ids = [
             int(notification_id)
@@ -9715,6 +10546,9 @@ async def _refresh_all_panels():
 @dp.errors()
 async def errors_handler(event):
     exc = getattr(event, "exception", None)
+    if isinstance(exc, (TelegramNetworkError, TelegramServerError)):
+        logging.warning("[telegram] Update response unavailable: %s", _redact_invite_link_error(exc))
+        return True
     if isinstance(exc, TelegramBadRequest):
         text = str(exc).lower()
         if "message is not modified" in text:
@@ -9843,6 +10677,7 @@ async def on_start(m: Message, state: FSMContext):
             logging.info(f"[on_start] Worker {w.tg_id} ({m.from_user.full_name}) is not approved, sending notification to admins")
 
             notify_allowed = True
+            last = None
             try:
                 with session() as s_check:
                     w_db = s_check.get(Worker, w.id)
@@ -9875,30 +10710,18 @@ async def on_start(m: Message, state: FSMContext):
                     f"{group_note}\n\n"
                     "ⓘ <b>Что делают кнопки</b>\n"
                     f"<b>«Одобрить»</b> — {html.escape(APPROVAL_ACTION_APPROVE)}\n\n"
+                    "<b>«Одобрить с доступом к Soft»</b> — сразу открывает также раздел TikTok · Proxima Soft.\n\n"
                     f"<b>«Задать ставку и одобрить»</b> — {html.escape(APPROVAL_ACTION_RATE)}\n\n"
                     f"<b>«Отклонить»</b> — {html.escape(APPROVAL_ACTION_REJECT)}"
                 )
-                delivered_admins = await notify_admins(
-                    approval_text,
-                    reply_markup=kb_approval(m.from_user.id),
-                    parse_mode="HTML"
-                )
-                if delivered_admins > 0:
-                    # Cooldown suppresses only a request that reached at least
-                    # one administrator. A total Telegram/configuration failure
-                    # remains immediately eligible for the next /start retry.
-                    with session() as s_mark:
-                        with safe_begin(s_mark):
-                            w_mark = s_mark.get(Worker, int(w.id))
-                            if w_mark and not bool(w_mark.is_approved):
-                                w_mark.approval_notified_at = datetime.now(timezone.utc)
-                                s_mark.add(w_mark)
-                    logging.info(f"[on_start] Notification delivered for worker {w.tg_id}")
-                else:
-                    logging.warning(
-                        "[on_start] Approval request for worker %s reached no administrators; cooldown was not started",
-                        w.tg_id,
-                    )
+                with session() as notice_session:
+                    with safe_begin(notice_session):
+                        notification_ids = _queue_admin_notifications_tx(
+                            notice_session, approval_text,
+                            category=f"worker_approval:{w.tg_id}:{int(last.timestamp()) if last else 0}",
+                            parse_mode="HTML",
+                        )
+                _schedule_admin_notification_delivery(notification_ids, task_name=f"worker-approval-{w.tg_id}")
             except Exception as e:
                 # КРИТИЧНО: Логируем ошибку, но не падаем - трафферу все равно показываем PENDING
                 logging.error(f"[on_start] Failed to send admin notification for worker {w.tg_id}: {e}", exc_info=True)
@@ -9906,6 +10729,10 @@ async def on_start(m: Message, state: FSMContext):
             return await m.answer(PENDING)
 
         await state.clear()
+        start_parts = str(getattr(m, "text", None) or "").strip().split(maxsplit=1)
+        start_arg = start_parts[1].strip() if len(start_parts) > 1 else ""
+        if not start_arg and _resolve_hub_worker_section(w, owner_ids=CFG.ADMIN_IDS) == "soft":
+            return await _open_hub_main_menu(m, w, state)
         try:
             await _answer_main_menu(m, w, install_bottom_keyboard=True)
         except Exception as fallback_error:
@@ -10336,17 +11163,40 @@ async def notifier_status_callback(c: CallbackQuery):
 
 @dp.message(Command("menu"))
 async def cmd_menu(m: Message, state: FSMContext):
-    """Команда /menu - открывает главное меню."""
-    await state.clear()
+    """Открывает главное меню Hub."""
     w = get_or_create_worker(m.from_user.id, m.from_user.username, m.from_user.full_name)
-    if not w.is_approved:
-        return await m.answer(PENDING)
-    if w.is_blocked:
-        return await m.answer(ACCESS_DENIED)
-    await _answer_main_menu(m, w, install_bottom_keyboard=True)
+    await _open_hub_main_menu(m, w, state)
 
 
-@dp.message(F.text == BTN_MAIN_MENU)
+@dp.callback_query(F.data.in_({"hub:soft", "hub:soft_admin", "hub:traffic", "hub:traffic_admin"}))
+async def cb_hub_switch(c: CallbackQuery, state: FSMContext):
+    data = str(c.data or "")
+    if data in {"hub:soft", "hub:soft_admin"}:
+        ok = await _hub_open_soft(
+            c, state=state, admin=(data == "hub:soft_admin"), answer_on_success=False, quick=(data == "hub:soft"),
+        )
+    else:
+        ok = await _hub_open_traffic(
+            c, state=state, admin=(data == "hub:traffic_admin"), answer_on_success=False,
+        )
+    if ok:
+        try:
+            await c.answer()
+        except Exception:
+            pass
+
+
+@dp.message(F.chat.type == "private", F.text.in_(_HUB_SWITCH_TO_SOFT_TEXTS))
+async def msg_hub_switch_soft(m: Message, state: FSMContext):
+    await _hub_open_soft(m, state=state, admin=False)
+
+
+@dp.message(F.chat.type == "private", F.text.in_(_HUB_SWITCH_TO_TRAFFIC_TEXTS))
+async def msg_hub_switch_traffic(m: Message, state: FSMContext):
+    await _hub_open_traffic(m, state=state, admin=False)
+
+
+@dp.message(F.text.in_(_HUB_MAIN_MENU_ALIASES))
 async def bottom_main_menu(m: Message, state: FSMContext):
     """Open a fresh main menu from the persistent Telegram reply keyboard."""
     await state.clear()
@@ -10355,6 +11205,8 @@ async def bottom_main_menu(m: Message, state: FSMContext):
         return await m.answer(PENDING)
     if w.is_blocked:
         return await m.answer(ACCESS_DENIED)
+    if _resolve_hub_worker_section(w, owner_ids=CFG.ADMIN_IDS) == "soft":
+        return await _open_hub_main_menu(m, w, state)
     await _answer_main_menu(m, w)
 
 
@@ -10387,18 +11239,21 @@ async def cmd_stats(m: Message, state: FSMContext):
 
 @dp.message(Command("approve"))
 async def cmd_approve(m: Message):
-    """Команда /approve <tg_id> - одобряет траффера (только для администраторов)."""
+    """Команда /approve <tg_id> [soft] - одобряет траффера (только для администраторов)."""
     if not is_admin(m.from_user.id):
         return await m.answer("× Только для администраторов")
     
     parts = m.text.split()
     if len(parts) < 2:
-        return await m.answer("× Использование: /approve <telegram_id>\n\nПример: /approve 123456789")
+        return await m.answer("× Использование: /approve <telegram_id> [soft]\n\nПример: /approve 123456789")
     
     try:
         tg_id = int(parts[1])
     except ValueError:
         return await m.answer("× Неправильный формат ID. Используй число.\n\nПример: /approve 123456789")
+    grant_soft = len(parts) >= 3 and parts[2].strip().lower() in {"soft", "+soft"}
+    if grant_soft and not is_owner(m.from_user.id):
+        return await m.answer("× Выдавать доступ к Soft может только владелец.")
     
     # Одобряем траффера
     notification_id: int | None = None
@@ -10416,49 +11271,69 @@ async def cmd_approve(m: Message):
                 from datetime import datetime, timezone
                 w_refreshed.is_approved = True
                 w_refreshed.is_blocked = False
+                w_refreshed.soft_access = bool(grant_soft)
                 # Обычное одобрение всегда означает общую цену офферов.
                 _set_worker_request_rate_tx(s, w_refreshed, None)
                 if w_refreshed.approved_at is None:
                     w_refreshed.approved_at = datetime.now(timezone.utc)
                 s.add(w_refreshed)
+                approved_notice = APPROVED + (
+                    "\n\n✓ Также открыт доступ к разделу *TikTok · Proxima Soft*."
+                    if grant_soft else ""
+                )
                 notification_id = _queue_worker_notification_id_tx(
-                    s, int(w_refreshed.id), APPROVED, category="access_approved"
+                    s, int(w_refreshed.id), approved_notice, category="access_approved"
                 )
                 add_admin_audit_tx(
                     s,
                     m.from_user,
                     category="workers",
                     action_key="worker_approved",
-                    summary=f"Одобрил траффера «{_get_worker_telegram_name(w_refreshed)}» командой",
+                    summary=(
+                        f"Одобрил траффера «{_get_worker_telegram_name(w_refreshed)}» с доступом к Soft командой"
+                        if grant_soft
+                        else f"Одобрил траффера «{_get_worker_telegram_name(w_refreshed)}» командой"
+                    ),
                     target_type="Траффер",
                     target_id=int(w_refreshed.tg_id),
                     target_label=_get_worker_telegram_name(w_refreshed),
-                    details={"status": "Одобрено", "price": "Базовая ставка оффера"},
+                    details={
+                        "status": "Одобрено",
+                        "price": "Базовая ставка оффера",
+                        "soft_access": "Выдан" if grant_soft else "Только Traffic",
+                    },
                 )
 
         # Отправляем уведомление трафферу
         try:
+            ww = get_or_create_worker(tg_id, None, None)
             if notification_id is not None:
                 await _deliver_worker_notification(
-                    int(notification_id), reply_markup=kb_bottom_main_menu()
+                    int(notification_id),
+                    reply_markup=kb_bottom_main_menu(
+                        show_soft=_worker_can_enter(ww, "soft"),
+                        in_soft=False,
+                    ),
                 )
-            ww = get_or_create_worker(tg_id, None, None)
             await _reset_main_menu_panel(tg_id, ww)
         except Exception as e:
             logging.warning(f"Could not send approval message to {tg_id}: {e}")
         
         worker_name = _get_worker_telegram_name(w_refreshed)
-        await m.answer(f"✓ Траффер {worker_name} (ID: {tg_id}) успешно одобрен!")
+        soft_suffix = " (с доступом к Soft)" if grant_soft else ""
+        await m.answer(f"✓ Траффер {worker_name} (ID: {tg_id}) успешно одобрен{soft_suffix}!")
         
     except Exception as e:
         logging.error(f"Error approving worker {tg_id}: {e}")
         return await m.answer(f"× Ошибка при одобрении траффера: {e}")
 
 @dp.message(Command("help"))
-async def cmd_help(m: Message, state: FSMContext):
+async def cmd_help(m: Message, state: FSMContext, hub_update: types.Update | None = None):
     """Команда /help - показывает список команд."""
-    await state.clear()
     w = get_or_create_worker(m.from_user.id, m.from_user.username, m.from_user.full_name)
+    if _resolve_hub_worker_section(w, owner_ids=CFG.ADMIN_IDS) == "soft":
+        return await _forward_hub_event_to_soft(m, w, hub_update=hub_update)
+    await state.clear()
     if not w.is_approved:
         return await m.answer(PENDING)
     if w.is_blocked:
@@ -10499,14 +11374,7 @@ async def help_post_open(c: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data=="menu")
 async def cb_menu(c: CallbackQuery, state: FSMContext):
-    await state.clear()
-    w = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
-    # Проверка одобрения
-    if not w.is_approved:
-        return await c.answer(PENDING, show_alert=True)
-    if w.is_blocked:
-        return await c.answer(ACCESS_DENIED, show_alert=True)
-    await _edit_main_menu_panel(w, message=c.message); await c.answer()
+    await _hub_open_traffic(c, state=state)
 
 def _worker_approval_state(worker: Worker) -> str:
     if bool(worker.is_approved):
@@ -10532,9 +11400,12 @@ def _approval_expected_state(callback_data: str | None) -> str | None:
     )
 
 
-@dp.callback_query(F.data.startswith("approve:"))
+@dp.callback_query(F.data.startswith("approve:") | F.data.startswith("approve_soft:"))
 async def cb_approve(c: CallbackQuery):
     if not is_admin(c.from_user.id): return await c.answer("× Только для администраторов", show_alert=True)
+    grant_soft = str(c.data or "").startswith("approve_soft:")
+    if grant_soft and not is_owner(c.from_user.id):
+        return await c.answer("× Выдавать доступ к Soft может только владелец.", show_alert=True)
     tg_id = parse_callback_int(c.data, 1)
     if tg_id is None:
         return await c.answer("× Ошибка: неправильный формат данных", show_alert=True)
@@ -10608,16 +11479,21 @@ async def cb_approve(c: CallbackQuery):
                     # Изменяем статус траффера
                     w_refreshed.is_approved = True
                     w_refreshed.is_blocked = False
+                    w_refreshed.soft_access = bool(grant_soft)
                     # Кнопка «Одобрить» всегда выбирает общую цену оффера.
                     _set_worker_request_rate_tx(s, w_refreshed, None)
                     # КРИТИЧНО: Используем datetime.now(timezone.utc) для получения правильного UTC времени
                     if w_refreshed.approved_at is None:
                         w_refreshed.approved_at = datetime.now(timezone.utc)
                     s.add(w_refreshed)
+                    approved_notice = APPROVED + (
+                        "\n\n✓ Также открыт доступ к разделу *TikTok · Proxima Soft*."
+                        if grant_soft else ""
+                    )
                     notification_id = _queue_worker_notification_id_tx(
                         s,
                         int(w_refreshed.id),
-                        APPROVED,
+                        approved_notice,
                         category="access_approved",
                     )
                     add_admin_audit_tx(
@@ -10625,11 +11501,19 @@ async def cb_approve(c: CallbackQuery):
                         c.from_user,
                         category="workers",
                         action_key="worker_approved",
-                        summary=f"Одобрил траффера «{_get_worker_telegram_name(w_refreshed)}»",
+                        summary=(
+                            f"Одобрил траффера «{_get_worker_telegram_name(w_refreshed)}» с доступом к Soft"
+                            if grant_soft
+                            else f"Одобрил траффера «{_get_worker_telegram_name(w_refreshed)}»"
+                        ),
                         target_type="Траффер",
                         target_id=int(w_refreshed.tg_id),
                         target_label=_get_worker_telegram_name(w_refreshed),
-                        details={"status": "Одобрено", "price": "Базовая ставка оффера"},
+                        details={
+                            "status": "Одобрено",
+                            "price": "Базовая ставка оффера",
+                            "soft_access": "Выдан" if grant_soft else "Только Traffic",
+                        },
                     )
                     # Транзакция закоммитится автоматически при выходе из with s.begin()
 
@@ -10647,7 +11531,10 @@ async def cb_approve(c: CallbackQuery):
                         if notification_id is not None:
                             await _deliver_worker_notification(
                                 int(notification_id),
-                                reply_markup=kb_bottom_main_menu(),
+                                reply_markup=kb_bottom_main_menu(
+                                    show_soft=_worker_can_enter(w_notify, "soft"),
+                                    in_soft=False,
+                                ),
                             )
                         # Создаем панель для траффера
                         await _reset_main_menu_panel(tg_id, w_notify)
@@ -10808,7 +11695,7 @@ async def cb_approve_with_rate_cancel(c: CallbackQuery, state: FSMContext):
         try:
             await c.message.edit_text(
                 "← *Выбери действие для заявки траффера.*",
-                reply_markup=kb_approval(int(tg_id)),
+                reply_markup=kb_approval(int(tg_id), show_soft=_soft_section_enabled()),
                 parse_mode="Markdown",
             )
         except Exception:
@@ -10881,13 +11768,17 @@ async def approve_with_rate_save(m: Message, state: FSMContext):
 
     _invalidate_worker_rate_views(worker_id, rate_result["offer_ids"])
     await state.clear()
+    with session() as s:
+        worker_for_menu = s.get(Worker, int(worker_id))
     if notification_id is not None:
         await _deliver_worker_notification(
-            int(notification_id), reply_markup=kb_bottom_main_menu()
+            int(notification_id),
+            reply_markup=kb_bottom_main_menu(
+                show_soft=_worker_can_enter(worker_for_menu, "soft"),
+                in_soft=False,
+            ),
         )
     try:
-        with session() as s:
-            worker_for_menu = s.get(Worker, int(worker_id))
         if worker_for_menu:
             await _reset_main_menu_panel(int(tg_id), worker_for_menu)
     except Exception:
@@ -16596,8 +17487,7 @@ async def payout_send(c: CallbackQuery, state: FSMContext):
         await edit_panel(
             bot,
             w,
-            f"! Чек #{pay_id} создан, но уведомление администраторам временно не доставлено.\n"
-            "Напиши администратору и сообщи номер чека.",
+            f"✓ Чек #{pay_id} создан. Уведомление администраторам в очереди на отправку.",
             kb_back(return_callback, home=return_callback != "menu", muted=True),
             message=c.message,
         )
@@ -17137,6 +18027,12 @@ def _admin_menu_view(viewer_tg_id: int | None = None) -> tuple[str, InlineKeyboa
     def can(permission: str) -> bool:
         return delegated_permissions is None or permission in delegated_permissions
 
+    if delegated_permissions is not None and not delegated_permissions:
+        return "⊘ *Нет доступа к админ-панели*", kb_admin(
+            permissions=delegated_permissions,
+            features=HUB_FEATURES,
+        )
+
     lines = [
         BRAND_HEADER,
         "",
@@ -17156,7 +18052,11 @@ def _admin_menu_view(viewer_tg_id: int | None = None) -> tuple[str, InlineKeyboa
             "",
             "Выбери раздел ниже.",
         ])
-        return "\n".join(lines), kb_admin(permissions=delegated_permissions)
+        return "\n".join(lines), kb_admin(
+            permissions=delegated_permissions,
+            features=HUB_FEATURES,
+            show_soft_admin=(_soft_section_enabled() and delegated_permissions is None),
+        )
 
     if can("offers.view"):
         lines.extend([
@@ -17182,6 +18082,8 @@ def _admin_menu_view(viewer_tg_id: int | None = None) -> tuple[str, InlineKeyboa
         pending_link_requests_count=counts["pending_link_requests"],
         pending_payments_count=counts["pending_payments"],
         permissions=delegated_permissions,
+        features=HUB_FEATURES,
+        show_soft_admin=(_soft_section_enabled() and delegated_permissions is None),
     )
 
 
@@ -17339,12 +18241,14 @@ async def adm_audit_log_detail(c: CallbackQuery):
 
 @dp.callback_query(F.data=="admin")
 @dp.callback_query(F.data=="admin:refresh")
-async def cb_admin(c: CallbackQuery, state: FSMContext | None = None):
+async def cb_admin(c: CallbackQuery, state: FSMContext | None = None, hub_update: types.Update | None = None):
+    w = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
     if not is_admin(c.from_user.id):
         return await c.answer("× Нет доступа", show_alert=True)
     if state is not None:
         await state.clear()
-    w = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
+    if _resolve_hub_worker_section(w, owner_ids=CFG.ADMIN_IDS) == "soft":
+        return await _hub_open_traffic(c, state=state, admin=True)
     text, markup = _admin_menu_view(int(c.from_user.id))
     await edit_panel(bot, w, text, markup, message=c.message)
     await c.answer("Данные обновлены" if c.data == "admin:refresh" else None)
@@ -17533,6 +18437,8 @@ async def _run_audience_export(
 
 @dp.callback_query(F.data.startswith("adm_audience"))
 async def adm_audience(c: CallbackQuery):
+    if not HUB_FEATURES.audience_collection:
+        return await c.answer(_disabled_hub_action_message("audience_collection"), show_alert=True)
     if not is_owner(c.from_user.id):
         return await c.answer("× Нет доступа", show_alert=True)
     action = str(c.data or "").split(":")
@@ -18660,6 +19566,7 @@ async def adm_approval_worker_card(c: CallbackQuery):
             "",
             f"*Telegram-имя:* {_md_escape(_get_worker_telegram_name(worker).strip())}",
             f"*Статус:* {_adm_approval_status_label(worker)}",
+            f"*Доступ к Soft:* {'✓ выдан' if bool(getattr(worker, 'soft_access', False)) else '○ только Traffic'}",
             f"*Telegram ID:* `{worker.tg_id}`",
             f"*Username:* {'@' + _md_escape(username_raw) if username_raw else '—'}",
         ]
@@ -18680,6 +19587,8 @@ async def adm_approval_worker_card(c: CallbackQuery):
                 "ⓘ *Что делают кнопки*",
                 f"*«Одобрить»* — {APPROVAL_ACTION_APPROVE}",
                 "",
+                "*«Одобрить с доступом к Soft»* — сразу открывает также раздел TikTok · Proxima Soft.",
+                "",
                 f"*«Задать ставку и одобрить»* — {APPROVAL_ACTION_RATE}",
                 "",
                 f"*«Отклонить»* — {APPROVAL_ACTION_REJECT}",
@@ -18699,6 +19608,9 @@ async def adm_approval_worker_card(c: CallbackQuery):
                     callback_data=f"approve_rate:{worker.tg_id}:approval:{filter_key}:{page}:e:p",
                 ),
             )
+            if _soft_section_enabled():
+                kb.row(InlineKeyboardButton(text="✓ Одобрить с доступом к Soft",
+                    callback_data=f"approve_soft:{worker.tg_id}:approval:{filter_key}:{page}:e:p"))
             kb.row(
                 InlineKeyboardButton(
                     text="× Отклонить",
@@ -18716,6 +19628,9 @@ async def adm_approval_worker_card(c: CallbackQuery):
                     callback_data=f"approve_rate:{worker.tg_id}:approval:{filter_key}:{page}:e:r",
                 ),
             )
+            if _soft_section_enabled():
+                kb.row(InlineKeyboardButton(text="✓ Одобрить с доступом к Soft",
+                    callback_data=f"approve_soft:{worker.tg_id}:approval:{filter_key}:{page}:e:r"))
         kb.row(InlineKeyboardButton(text="← К списку", callback_data=f"adm_approvals:{filter_key}:{page}"))
 
         w = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
@@ -21665,11 +22580,11 @@ async def _replace_with_offer_channel_choice(
 async def _cancel_offer_creation_from_message(message: Message, state: FSMContext) -> None:
     """Cancel the wizard from its temporary reply keyboard and restore navigation."""
     await state.clear()
+    user_id = int(message.from_user.id) if message.from_user else 0
     await message.answer(
         "× Создание оффера отменено.",
-        reply_markup=kb_bottom_main_menu(),
+        reply_markup=kb_bottom_main_menu(show_soft=_soft_section_enabled() and is_owner(user_id), in_soft=False),
     )
-    user_id = int(message.from_user.id) if message.from_user else 0
     if user_id:
         text, markup = _admin_menu_view(user_id)
         await message.answer(text, reply_markup=markup, parse_mode="Markdown")
@@ -21744,7 +22659,7 @@ async def adm_set_channel(m: Message, state: FSMContext):
     basis_kb.adjust(1)
     await m.answer(
         f"✓ Канал подтверждён: *{_md_escape(chat_title)}*",
-        reply_markup=kb_bottom_main_menu(),
+        reply_markup=kb_bottom_main_menu(show_soft=_soft_section_enabled() and is_owner(m.from_user.id), in_soft=False),
         parse_mode="Markdown",
     )
     await m.answer(
@@ -27945,25 +28860,30 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         autoresponder_denied = bool(autoresponder_access and autoresponder_access.denied)
         autoresponder_access_revision = autoresponder_access.revision if autoresponder_access else 0
 
-        teamlead_role = s.get(TeamLeadRole, int(wid))
-        teamlead_is_active = bool(
-            teamlead_role
-            and teamlead_role.is_active
-            and w.is_approved
-            and not w.is_blocked
-            and not is_owner(w.tg_id)
-        )
-        teamlead_permission_count = (
-            int(s.scalar(
-                select(func.count())
-                .select_from(TeamLeadPermission)
-                .where(TeamLeadPermission.worker_id == int(wid))
-            ) or 0)
-            if teamlead_is_active else 0
-        )
-        teamlead_appointed_at = (
-            teamlead_role.appointed_at if teamlead_is_active else None
-        )
+        if HUB_FEATURES.teamleads:
+            teamlead_role = s.get(TeamLeadRole, int(wid))
+            teamlead_is_active = bool(
+                teamlead_role
+                and teamlead_role.is_active
+                and w.is_approved
+                and not w.is_blocked
+                and not is_owner(w.tg_id)
+            )
+            teamlead_permission_count = (
+                int(s.scalar(
+                    select(func.count())
+                    .select_from(TeamLeadPermission)
+                    .where(TeamLeadPermission.worker_id == int(wid))
+                ) or 0)
+                if teamlead_is_active else 0
+            )
+            teamlead_appointed_at = (
+                teamlead_role.appointed_at if teamlead_is_active else None
+            )
+        else:
+            teamlead_is_active = False
+            teamlead_permission_count = 0
+            teamlead_appointed_at = None
 
         # Closed offers may use a frozen exact total.  The worker card must
         # use the same effective ledger as the detailed Projects section.
@@ -28221,7 +29141,20 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         "├ Статус: *активна*\n"
         f"├ Доступ: *{fmt_count(teamlead_permission_count)}/{len(TEAMLEAD_ALL_PERMISSIONS)}* функций\n"
         f"└ Назначено: {fmt_dt_short(teamlead_appointed_at)}\n\n"
-        if teamlead_is_active else ""
+        if HUB_FEATURES.teamleads and teamlead_is_active else ""
+    )
+
+    worker_soft_access = bool(getattr(w, "soft_access", False))
+    soft_info = await _fetch_soft_member_summary(int(w.tg_id)) if _soft_section_enabled() else None
+    soft_sub_label = (
+        _md_escape(str(soft_info.get("subscription_label") or "нет данных"))
+        if isinstance(soft_info, dict)
+        else "данные Soft недоступны"
+    )
+    soft_ws_label = (
+        _md_escape(str(soft_info.get("workspace_label") or "—"))
+        if isinstance(soft_info, dict)
+        else "—"
     )
 
     text = (
@@ -28231,6 +29164,9 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         f"Username: {username_text}\n"
         f"Внутренний ID: `{w.id}`\n"
         f"Статус: {status_approval}\n"
+        f"Доступ к Soft: *{'выдан' if _worker_can_enter(w, 'soft') else 'закрыт'}*\n"
+        f"Подписка Soft: *{soft_sub_label}*\n"
+        f"Рабочий пул Soft: *{soft_ws_label}*\n"
         + f"Автоответчик: *{'запрещён администратором' if autoresponder_denied else 'разрешён'}*\n"
         f"Команда: *{team_group_label}*\n"
         + f"Регистрация: {created_text}\n"
@@ -28271,6 +29207,21 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
             ),
             style=INLINE_BUTTON_STYLE_SUCCESS if autoresponder_denied else INLINE_BUTTON_STYLE_DANGER,
         )
+        if _soft_section_enabled() and (worker_soft_access or _worker_can_enter(w, "traffic")):
+            kb.button(
+                text="⊘ Забрать доступ к Soft" if worker_soft_access else "✓ Выдать доступ к Soft",
+                callback_data=_append_source_page(
+                    f"adm_soft_toggle:{wid}:{int(not worker_soft_access)}:{w.soft_access_revision}",
+                    source_page,
+                ),
+                style=INLINE_BUTTON_STYLE_DANGER if worker_soft_access else INLINE_BUTTON_STYLE_SUCCESS,
+            )
+        if _soft_section_enabled():
+            kb.button(
+                text="◈ Открыть профиль Soft",
+                callback_data=_append_source_page(f"adm_soft_profile:{wid}", source_page),
+                style=INLINE_BUTTON_STYLE_PRIMARY,
+            )
     if can_view("workers.block"):
         if w.is_blocked and w.is_approved:
             kb.button(
@@ -28371,7 +29322,7 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
                 f"page:{int(source_page or 0)}"
             ),
         )
-    if is_owner(c.from_user.id) and not is_owner(w.tg_id):
+    if HUB_FEATURES.teamleads and is_owner(c.from_user.id) and not is_owner(w.tg_id):
         kb.button(
             text=(
                 f"◇ Права тимлида · {teamlead_permission_count}/{len(TEAMLEAD_ALL_PERMISSIONS)}"
@@ -28400,7 +29351,10 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         },
         actions={
             "main": {"adm_war"},
-            "Профиль и доступ": {"adm_worker_profile", "adm_block", "adm_unblock", "adm_transition"},
+            "Профиль и доступ": {
+                "adm_worker_profile", "adm_soft_toggle", "adm_soft_profile",
+                "adm_block", "adm_unblock", "adm_transition",
+            },
             "Ставки": {"adm_worker_rate", "adm_worker_rate_reset", "adm_worker_sub_rate", "adm_worker_sub_rate_reset"},
             "Уведомления": {"adm_wln"},
             "Лимиты": {"adm_wll", "adm_worker_sub_limit", "adm_worker_sub_limit_reset"},
@@ -28411,6 +29365,7 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
     )
     summary = (
         f"<p><b>{html.escape(_get_worker_telegram_name(w))}</b><br>{html.escape(status_approval)}"
+        f" · Soft: {'выдан' if worker_soft_access else 'закрыт'}"
         f" · Автоответчик {'запрещён' if autoresponder_denied else 'разрешён'}<br>"
         f"За 24 часа: <b>{html.escape(leads_24h_text)}</b> · за 7 дней: <b>{html.escape(leads_7d_text)}</b>"
         + (f"<br>Баланс: <b>{html.escape(balance_grn)} руб.</b>" if can_view("finance.view") and balance_available else "")
@@ -28455,6 +29410,106 @@ async def adm_worker_autoresponder_access(c: CallbackQuery):
         return await c.answer(str(exc), show_alert=True)
     await c.answer("Автоответчик запрещён и остановлен" if denied else "Автоответчик разрешён")
     await _return_owner_to_worker_card(c, worker_id, _extract_source_page(c.data))
+
+
+@dp.callback_query(F.data.startswith("adm_soft_toggle:"))
+async def adm_worker_soft_toggle(c: CallbackQuery):
+    if not is_owner(c.from_user.id):
+        return await c.answer("× Нет доступа", show_alert=True)
+    parts = (c.data or "").split(":")
+    if (
+        len(parts) < 4
+        or not parts[1].isdigit()
+        or parts[2] not in {"0", "1"}
+        or not parts[3].isdigit()
+        or not 0 < int(parts[1]) <= 2_147_483_647
+    ):
+        return await c.answer("Кнопка устарела. Открой карточку трафера заново.", show_alert=True)
+    worker_id = int(parts[1])
+    revision = int(parts[3])
+    grant = parts[2] == "1"
+    notification_id: int | None = None
+    with session() as s:
+        with safe_begin(s):
+            worker = s.scalar(
+                select(Worker).where(Worker.id == worker_id).with_for_update()
+            )
+            if worker is None:
+                return await c.answer("× Траффер не найден", show_alert=True)
+            if is_owner(worker.tg_id):
+                return await c.answer("× Доступ владельца не изменяется", show_alert=True)
+            if int(worker.soft_access_revision) != revision:
+                return await c.answer("Доступ изменился. Открой карточку трафера заново.", show_alert=True)
+            if grant and not _worker_can_enter(worker, "traffic"):
+                return await c.answer("Сначала восстанови доступ трафера к Traffic.", show_alert=True)
+            if bool(worker.soft_access) == grant:
+                return await c.answer("Доступ к Soft уже в этом состоянии")
+            worker.soft_access = grant
+            if not grant and str(getattr(worker, "last_section", "traffic") or "") == "soft":
+                worker.last_section = "traffic"
+            s.flush()
+            s.refresh(worker, ["soft_access_revision"])
+            notice_text = (
+                "✓ *Открыт доступ к Proxima Soft*\n\n"
+                "Нажми *«◆ TikTok · Proxima Soft»* в главном меню, чтобы перейти к заказам."
+                if grant
+                else "⊘ *Доступ к разделу Proxima Soft закрыт*\n\n"
+                "Офферы, статистика и выплаты Traffic продолжают работать без ограничений."
+            )
+            notification_id = _queue_worker_notification_id_tx(
+                s,
+                int(worker.id),
+                notice_text,
+                category=f"soft_access:{int(grant)}:{worker.soft_access_revision}",
+            )
+            add_admin_audit_tx(
+                s,
+                c.from_user,
+                category="workers",
+                action_key="worker_soft_access_granted" if grant else "worker_soft_access_revoked",
+                summary=(
+                    f"Выдал доступ к Proxima Soft трафферу «{_get_worker_telegram_name(worker)}»"
+                    if grant
+                    else f"Закрыл доступ к Proxima Soft трафферу «{_get_worker_telegram_name(worker)}»"
+                ),
+                target_type="Траффер",
+                target_id=int(worker.tg_id),
+                target_label=_get_worker_telegram_name(worker),
+                details={"soft_access": "Выдан" if grant else "Закрыт"},
+            )
+    if notification_id is not None:
+        try:
+            await _deliver_worker_notification(int(notification_id))
+        except Exception:
+            logging.warning("Soft access notification deferred for worker %s", worker_id, exc_info=True)
+    await c.answer("✓ Доступ к Soft выдан" if grant else "⊘ Доступ к Soft закрыт")
+    await _return_owner_to_worker_card(c, worker_id, _extract_source_page(c.data))
+
+
+@dp.callback_query(F.data.startswith("adm_soft_profile:"))
+async def adm_worker_soft_profile(c: CallbackQuery, state: FSMContext | None = None):
+    if not is_owner(c.from_user.id):
+        return await c.answer("× Нет доступа", show_alert=True)
+    parts = (c.data or "").split(":")
+    if len(parts) < 2 or not parts[1].isdigit() or not 0 < int(parts[1]) <= 2_147_483_647:
+        return await c.answer("× Кнопка недействительна", show_alert=True)
+    worker_id = int(parts[1])
+    with session() as s:
+        worker = s.get(Worker, worker_id)
+        if worker is None:
+            return await c.answer("× Траффер не найден", show_alert=True)
+        target_tg_id = int(worker.tg_id)
+    from hub_bridge import open_soft_member_profile as _open_soft_member_profile
+    owner_tg_id = int(c.from_user.id)
+    async with _hub_user_lock(owner_tg_id):
+        if _HUB_FORWARD_PENDING.get(owner_tg_id) or not await _open_soft_member_profile(
+            owner_tg_id=owner_tg_id, target_tg_id=target_tg_id,
+        ):
+            return await _send_soft_unavailable(c, admin=True)
+        await asyncio.to_thread(_set_worker_last_section_sync, owner_tg_id, "soft")
+        if state is not None:
+            await state.clear()
+    await c.answer("Профиль Soft открыт")
 
 
 def _teamlead_editor_db_snapshot(worker_id: int) -> dict[str, object] | None:
@@ -28867,6 +29922,8 @@ async def _show_teamlead_editor_overview(
 
 @dp.callback_query(F.data.startswith("tl:o:"))
 async def teamlead_editor_open(c: CallbackQuery, state: FSMContext):
+    if not HUB_FEATURES.teamleads:
+        return await c.answer(_disabled_hub_action_message("teamleads"), show_alert=True)
     if not is_owner(c.from_user.id):
         return await c.answer("× Назначать тимлидов может только владелец.", show_alert=True)
     worker_id = _teamlead_editor_callback_worker_id(c.data)
@@ -34035,12 +35092,13 @@ async def adm_block_confirm(c: CallbackQuery):
                     return await c.answer("× Траффер не найден", show_alert=True)
                 if is_owner(w_refreshed.tg_id):
                     return await c.answer("× Владельца блокировать нельзя", show_alert=True)
-                active_teamlead_role = s.get(TeamLeadRole, int(wid))
-                if active_teamlead_role is not None and active_teamlead_role.is_active:
-                    return await c.answer(
-                        "Сначала сними роль тимлида в его карточке, а затем заблокируй профиль.",
-                        show_alert=True,
-                    )
+                if HUB_FEATURES.teamleads:
+                    active_teamlead_role = s.get(TeamLeadRole, int(wid))
+                    if active_teamlead_role is not None and active_teamlead_role.is_active:
+                        return await c.answer(
+                            "Сначала сними роль тимлида в его карточке, а затем заблокируй профиль.",
+                            show_alert=True,
+                        )
 
                 # Проверяем, что траффер еще не заблокирован
                 if w_refreshed.is_blocked:
@@ -34227,8 +35285,14 @@ async def adm_unblock_confirm(c: CallbackQuery):
         return await c.answer("× Не удалось разблокировать траффера", show_alert=True)
     
     if notification_id is not None:
+        with session() as s_unblock:
+            w_unblocked = s_unblock.get(Worker, int(wid))
         await _deliver_worker_notification(
-            int(notification_id), reply_markup=kb_bottom_main_menu()
+            int(notification_id),
+            reply_markup=kb_bottom_main_menu(
+                show_soft=_worker_can_enter(w_unblocked, "soft"),
+                in_soft=False,
+            ),
         )
     await c.answer("✓ Траффер разблокирован", show_alert=True)
     
@@ -34345,7 +35409,7 @@ async def adm_do_broadcast(m: Message, state: FSMContext):
         f"» Будет пропущено до /start: {fmt_count(skipped_not_started)}\n"
         f"▤ Длина текста: {fmt_count(telegram_text_units)} символов Telegram\n\n"
         "Рассылка будет отправлена только тем, кто уже запускал этого бота.\n"
-        "Начать рассылку?"
+        "Начать рассылку?\n\n" + traffic_notice(fit_telegram_text(text, 800))
     )
 
     from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -34445,7 +35509,8 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
     """Выполняет фактическую рассылку сообщений."""
     sent = 0
     failed = 0
-    broadcast_text = fit_telegram_text(text)
+    queued_for_retry = 0
+    broadcast_text = traffic_notice(text)
 
     from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
     import asyncio
@@ -34519,13 +35584,21 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
             return "temporary", False
         return "other", False
 
+    def _queue_broadcast_retry(worker: Worker, exc: Exception) -> bool:
+        if not (_telegram_connect_failed(exc) or isinstance(exc, TelegramRetryAfter)):
+            return False
+        broadcaster = int(actor.id if actor is not None else m.chat.id)
+        return _queue_worker_notification(
+            worker.id, broadcast_text, category=f"broadcast_retry:{broadcaster}", parse_mode=None,
+        ) is not None
+
     try:
         status_msg = await bot.send_message(
             m.chat.id,
-            "◌ Рассылка выполняется...\n\n"
-            f"≡ Сегмент: {segment_name}\n"
-            f"✓ Доступны для отправки: {fmt_count(deliverable_total)}\n"
-            f"» Пропустим до /start: {fmt_count(skipped_not_started)}",
+            traffic_notice("◌ Рассылка выполняется...\n\n"
+                           f"≡ Сегмент: {segment_name}\n"
+                           f"✓ Доступны для отправки: {fmt_count(deliverable_total)}\n"
+                           f"» Пропустим до /start: {fmt_count(skipped_not_started)}"),
             parse_mode=None,
         )
         status_message_id = status_msg.message_id if status_msg else None
@@ -34582,20 +35655,23 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
                 if idx < deliverable_total:
                     await asyncio.sleep(send_delay)
             except Exception as e2:
-                reason, permanent = _classify_broadcast_exception(e2)
+                if _queue_broadcast_retry(w, e2):
+                    queued_for_retry += 1
+                else:
+                    reason, permanent = _classify_broadcast_exception(e2)
+                    failed += 1
+                    failed_reasons[reason] += 1
+                    _mark_broadcast_failure(w.id, now, permanent)
+                    logging.warning("Broadcast retry failed for worker %s: %s", w.id, type(e2).__name__)
+        except Exception as e:
+            if _queue_broadcast_retry(w, e):
+                queued_for_retry += 1
+            else:
+                reason, permanent = _classify_broadcast_exception(e)
                 failed += 1
                 failed_reasons[reason] += 1
                 _mark_broadcast_failure(w.id, now, permanent)
-                logging.warning(
-                    f"Failed to send broadcast to worker {w.id} (tg_id: {w.tg_id}) after retry: {type(e2).__name__}: {e2}"
-                )
-        except Exception as e:
-            reason, permanent = _classify_broadcast_exception(e)
-            failed += 1
-            failed_reasons[reason] += 1
-            _mark_broadcast_failure(w.id, now, permanent)
-            error_type = type(e).__name__
-            logging.warning(f"Error sending broadcast to worker {w.id} (tg_id: {w.tg_id}): {error_type}: {e}")
+                logging.warning("Broadcast failed for worker %s: %s", w.id, type(e).__name__)
 
         if status_message_id and m.chat and (idx % update_interval == 0 or idx == deliverable_total):
             try:
@@ -34639,8 +35715,10 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
             details.append(f"Другие: {fmt_count(failed_reasons['other'])}")
         if details:
             final_text += "\n\n≡ Детали:\n" + "\n".join(f"• {d}" for d in details)
-    elif not access_revoked:
+    elif not access_revoked and not queued_for_retry:
         final_text += "\n\nБез ошибок доставки."
+    if queued_for_retry:
+        final_text += f"\n↻ В очереди на повтор: {fmt_count(queued_for_retry)}"
     if access_revoked:
         not_sent_after_revoke = max(deliverable_total - processed, 0)
         final_text += (
@@ -34648,6 +35726,8 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
             f"\n∅ Не отправлено после отзыва права: {fmt_count(not_sent_after_revoke)}"
         )
 
+    final_text = traffic_notice(final_text)
+    result_delivered = False
     if status_message_id and m.chat:
         try:
             await bot.edit_message_text(
@@ -34657,21 +35737,19 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
                 parse_mode=None,
                 reply_markup=kb_back("admin", home=False),
             )
-        except Exception:
+            result_delivered = True
+        except (TelegramBadRequest, TelegramNetworkError, TelegramServerError, TelegramRetryAfter):
+            logging.info("Could not edit the broadcast progress message with the final result")
+    if m.chat and not result_delivered:
+        if int(m.chat.id) in CFG.ADMIN_IDS:
+            await notify_admins(final_text, reply_markup=kb_back("admin", home=False), recipients=[int(m.chat.id)])
+        else:
             await bot.send_message(
                 m.chat.id,
                 final_text,
                 parse_mode=None,
                 reply_markup=kb_back("admin", home=False),
             )
-    else:
-        if m.chat:
-            await bot.send_message(
-                m.chat.id,
-                final_text,
-                parse_mode=None,
-                reply_markup=kb_back("admin", home=False),
-    )
     if actor is not None:
         audit_recorded = write_admin_audit(
             session,
@@ -34693,6 +35771,7 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
                 "recipients": segment_total,
                 "sent": sent,
                 "failed": failed,
+                "queued_for_retry": queued_for_retry,
                 "skipped": (
                     skipped_not_started + max(deliverable_total - processed, 0)
                 ),
@@ -35656,34 +36735,36 @@ def _enqueue_lead_ingest_once_sync(
         try:
             s.flush()
             event_id = int(event.id)
-            try:
-                with s.begin_nested():
-                    _record_audience_capture_tx(
-                        s,
-                        event_key=ingest_key,
-                        source_kind="request",
-                        channel_id=channel_id,
-                        user_tg_id=user_id,
-                        username=username,
-                        is_premium=is_premium,
-                        event_at=event_at,
-                    )
-                    s.flush()
-            except Exception:
-                logging.exception("[audience] Request capture failed; preserving the lead inbox")
-            try:
-                with s.begin_nested():
-                    _capture_greeting_event_tx(
-                        s, source_key=f"request:{ingest_key}", source_kind="request",
-                        channel_id=channel_id, user_tg_id=user_id,
-                        username=username, display_name=display_name,
-                        channel_title=channel_title, event_at=event_at,
-                        recipient_chat_id=user_chat_id,
-                        invite_link=link_url, invite_code=invite_code,
-                    )
-                    s.flush()
-            except Exception:
-                logging.exception("[greeting] Capture failed; preserving the lead inbox")
+            if HUB_FEATURES.audience_collection:
+                try:
+                    with s.begin_nested():
+                        _record_audience_capture_tx(
+                            s,
+                            event_key=ingest_key,
+                            source_kind="request",
+                            channel_id=channel_id,
+                            user_tg_id=user_id,
+                            username=username,
+                            is_premium=is_premium,
+                            event_at=event_at,
+                        )
+                        s.flush()
+                except Exception:
+                    logging.exception("[audience] Request capture failed; preserving the lead inbox")
+            if HUB_FEATURES.greetings:
+                try:
+                    with s.begin_nested():
+                        _capture_greeting_event_tx(
+                            s, source_key=f"request:{ingest_key}", source_kind="request",
+                            channel_id=channel_id, user_tg_id=user_id,
+                            username=username, display_name=display_name,
+                            channel_title=channel_title, event_at=event_at,
+                            recipient_chat_id=user_chat_id,
+                            invite_link=link_url, invite_code=invite_code,
+                        )
+                        s.flush()
+                except Exception:
+                    logging.exception("[greeting] Capture failed; preserving the lead inbox")
             try:
                 with s.begin_nested():
                     observe_join_request_link_tx(
@@ -35756,7 +36837,8 @@ async def _enqueue_lead_ingest_durably(
                 _LEAD_INGEST_METRICS["enqueued"] += 1
                 if _LEAD_INGEST_WAKE_EVENT is not None:
                     _LEAD_INGEST_WAKE_EVENT.set()
-                _notify_new_greeting_event()
+                if HUB_FEATURES.greetings:
+                    _notify_new_greeting_event()
                 _wake_traffer_lead_notification_dispatcher()
             else:
                 _LEAD_INGEST_METRICS["duplicates"] += 1
@@ -36161,7 +37243,7 @@ async def _check_and_notify_traffic_quality(
             if admin_id in delivered_admin_ids:
                 continue
             try:
-                await bot.send_message(int(admin_id), alert_text, parse_mode=None)
+                await bot.send_message(int(admin_id), traffic_notice(alert_text), parse_mode=None)
             except Exception:
                 logging.exception(
                     "[traffic-quality] Could not deliver offer=%s worker=%s alert to admin=%s",
@@ -36819,7 +37901,7 @@ async def on_join_req(r: ChatJoinRequest, event_update: types.Update | None = No
             getattr(event_update, "update_id", None),
             invite_metadata,
             getattr(r.from_user, "username", None),
-            _audience_premium_observation(r.from_user),
+            _audience_premium_observation(r.from_user) if HUB_FEATURES.audience_collection else None,
             getattr(r, "user_chat_id", None),
             getattr(r.from_user, "full_name", None),
             getattr(r.chat, "title", None),
@@ -36829,14 +37911,15 @@ async def on_join_req(r: ChatJoinRequest, event_update: types.Update | None = No
 async def on_my_chat_member(updated: ChatMemberUpdated):
     """React quickly when Telegram changes the bot's own channel status."""
     if str(getattr(getattr(updated.chat, "type", None), "value", getattr(updated.chat, "type", ""))) == "private":
-        status_obj = getattr(updated.new_chat_member, "status", "")
-        private_status = str(getattr(status_obj, "value", status_obj)).lower()
-        try:
-            await asyncio.to_thread(_greetings.mark_contact_available,
-                                    int(updated.chat.id), private_status not in {"kicked", "left"},
-                                    private_status)
-        except Exception:
-            logging.exception("[greeting] Could not update private-chat availability")
+        if HUB_FEATURES.greetings:
+            status_obj = getattr(updated.new_chat_member, "status", "")
+            private_status = str(getattr(status_obj, "value", status_obj)).lower()
+            try:
+                await asyncio.to_thread(_greetings.mark_contact_available,
+                                        int(updated.chat.id), private_status not in {"kicked", "left"},
+                                        private_status)
+            except Exception:
+                logging.exception("[greeting] Could not update private-chat availability")
         return
     try:
         channel_id = int(updated.chat.id)
@@ -37117,7 +38200,10 @@ async def on_chat_member(
         "affected_display_name": getattr(affected_user, "full_name", None),
         "affected_is_bot": getattr(affected_user, "is_bot", False),
         "channel_title": getattr(updated.chat, "title", None),
-        "affected_is_premium": _audience_premium_observation(affected_user),
+        "affected_is_premium": (
+            _audience_premium_observation(affected_user)
+            if HUB_FEATURES.audience_collection else None
+        ),
         "actor_tg_id": getattr(actor, "id", None),
         "event_at": getattr(updated, "date", None),
         "old_status": getattr(old_member, "status", ""),
@@ -37133,7 +38219,7 @@ async def on_chat_member(
             getattr(updated, "via_chat_folder_invite_link", False)
         ),
     })
-    if not accepted.get("duplicate"):
+    if HUB_FEATURES.greetings and not accepted.get("duplicate"):
         _notify_new_greeting_event()
 
 
@@ -37434,7 +38520,7 @@ async def _deliver_offer_lead_notification(offer_id: int) -> bool:
         try:
             if bot is None:
                 raise RuntimeError("Telegram bot is not initialized")
-            await bot.send_message(int(admin_id), text, parse_mode=None)
+            await bot.send_message(int(admin_id), traffic_notice(text), parse_mode=None)
         except Exception:
             logging.exception(
                 "[lead-notification] Could not deliver offer=%s milestone to admin=%s",
@@ -46777,6 +47863,7 @@ async def _wipe_all_data():
         if active_exports:
             await asyncio.gather(*active_exports, return_exceptions=True)
         await _cancel_greeting_exports()
+        await _cancel_blacklist_exports()
         await _cancel_channel_admin_exports()
         await _AUDIENCE_CAPTURE_GATE.acquire()
         audience_gate_acquired = True
@@ -47020,6 +48107,41 @@ async def adm_memory_wipe_execute(c: CallbackQuery):
     await c.message.edit_text(text, reply_markup=kb.as_markup(), parse_mode="Markdown")
 
 
+_hub_soft_router = Router(name="hub_soft_forward")
+
+
+@_hub_soft_router.callback_query(lambda c: _is_soft_callback_data(getattr(c, "data", None)))
+async def _hub_forward_soft_callback(c: CallbackQuery, hub_update: types.Update | None = None, state: FSMContext | None = None) -> None:
+    if str(getattr(c, "data", "") or "").startswith("entry:"):
+        await c.answer("⊘ Заявки на вход управляются в главном меню Proxima Hub.", show_alert=True)
+        return
+    from_user = getattr(c, "from_user", None)
+    if from_user is None:
+        return
+    with session() as s:
+        worker = s.scalar(select(Worker).where(Worker.tg_id == int(from_user.id)))
+    if not _worker_can_enter(worker, "traffic"):
+        await c.answer(ACCESS_DENIED if worker and getattr(worker, "is_blocked", False) else PENDING, show_alert=True)
+        return
+    await _forward_hub_event_to_soft(c, worker, hub_update=hub_update, state=state, switch_section=True)
+
+
+@_hub_soft_router.message(F.chat.type == "private")
+async def _hub_forward_soft_message(m: Message, hub_update: types.Update | None = None) -> None:
+    from_user = getattr(m, "from_user", None)
+    if from_user is None:
+        return
+    with session() as s:
+        worker = s.scalar(select(Worker).where(Worker.tg_id == int(from_user.id)))
+    if not _worker_can_enter(worker, "traffic"):
+        return
+    text = getattr(m, "text", None)
+    active_soft = _resolve_hub_worker_section(worker, owner_ids=CFG.ADMIN_IDS) == "soft"
+    if getattr(m, "media_group_id", None) or (not active_soft and not _is_soft_command(text)):
+        return
+    await _forward_hub_event_to_soft(m, worker, hub_update=hub_update, switch_section=True)
+
+
 # This router is deliberately included last. It runs only after every current
 # main/feature callback handler declined the update, which normally means that
 # a button belongs to a pre-restart FSM screen or an older bot version.
@@ -47059,9 +48181,10 @@ def _block_inactive_worker_sync(worker_id: int, alert_id: int, actor) -> tuple[i
             worker = s.scalar(select(Worker).where(Worker.id == int(worker_id)).with_for_update())
             if worker is None or alert_row is None or alert_row.worker_id != int(worker_id) or is_owner(worker.tg_id):
                 raise ValueError("Траффер не найден или это владелец бота")
-            role = s.get(TeamLeadRole, int(worker_id))
-            if role is not None and role.is_active:
-                raise ValueError("Сначала снимите роль тимлида в его карточке")
+            if HUB_FEATURES.teamleads:
+                role = s.get(TeamLeadRole, int(worker_id))
+                if role is not None and role.is_active:
+                    raise ValueError("Сначала снимите роль тимлида в его карточке")
             if worker.is_blocked:
                 blocked_by_this_spell = s.scalar(select(TeamGroupInactivityAlert.id).where(
                     TeamGroupInactivityAlert.group_id == alert_row.group_id,
@@ -47209,7 +48332,9 @@ from group_guard import router as _team_group_guard_router
 from group_leave import router as _team_group_leave_router
 from group_top import router as _team_group_top_router
 import group_stopwords as _group_stopwords
-dp.include_router(_greeting_admin_router)
+if HUB_FEATURES.greetings:
+    dp.include_router(_greeting_admin_router)
+dp.include_router(_owner_blacklist_router)
 dp.include_router(_autoresponder.router)
 dp.include_router(_autoresponder_admin.router)
 dp.include_router(_autoresponder_stats.router)
@@ -47221,6 +48346,7 @@ dp.include_router(_team_group_guard_router)
 dp.include_router(_team_group_leave_router)
 dp.include_router(_team_group_top_router)
 dp.include_router(_group_stopwords.router)
+dp.include_router(_hub_soft_router)
 dp.include_router(_stale_callback_router)
 
 
@@ -47439,35 +48565,43 @@ if __name__ == "__main__":
         recruitment_task: asyncio.Task | None = None
         traffer_notification_dispatcher_task: asyncio.Task | None = None
         replacement_watcher: asyncio.Task | None = None
-        command_menu_task: asyncio.Task | None = None
         polling_task: asyncio.Task | None = None
         notifier_polling_task: asyncio.Task | None = None
         shutdown_waiter: asyncio.Task | None = None
+        access_runner = None
         try:
-            command_menu_task = asyncio.create_task(
-                _configure_main_bot_commands(bot), name="configure_main_bot_commands"
-            )
+            access_runner = await start_access_server()
+            start_bridge_session()
+            if CFG.HUB_SOFT_URL:
+                await _recover_hub_forwards()
             _publish_notifier_control(await asyncio.to_thread(_initialize_notifier_control_sync))
+            if HUB_FEATURES.audience_collection:
+                try:
+                    await asyncio.to_thread(_cleanup_old_audience_exports)
+                except Exception:
+                    logging.warning("[audience-export] Startup cleanup failed", exc_info=True)
+            if HUB_FEATURES.greetings:
+                try:
+                    await asyncio.to_thread(_cleanup_old_greeting_exports)
+                except Exception:
+                    logging.warning("[greeting] Old CSV cleanup failed", exc_info=True)
             try:
-                await asyncio.to_thread(_cleanup_old_audience_exports)
+                await asyncio.to_thread(_cleanup_old_blacklist_exports)
             except Exception:
-                logging.warning("[audience-export] Startup cleanup failed", exc_info=True)
-            try:
-                await asyncio.to_thread(_cleanup_old_greeting_exports)
-            except Exception:
-                logging.warning("[greeting] Old CSV cleanup failed", exc_info=True)
+                logging.warning("[blacklist] Old export cleanup failed", exc_info=True)
             try:
                 await asyncio.to_thread(_cleanup_old_channel_admin_exports)
             except Exception:
                 logging.warning("[channel-admin] Old export cleanup failed", exc_info=True)
-            try:
-                recovered = await asyncio.to_thread(_greetings.recover_interrupted)
-                recovered_campaigns = await asyncio.to_thread(_greeting_campaigns.recover_interrupted)
-                if recovered or recovered_campaigns:
-                    logging.warning("[greeting] Recovered uncertain sends: %s greetings, %s campaign messages",
-                                    recovered, recovered_campaigns)
-            except Exception:
-                logging.exception("[greeting] Recovery failed")
+            if HUB_FEATURES.greetings:
+                try:
+                    recovered = await asyncio.to_thread(_greetings.recover_interrupted)
+                    recovered_campaigns = await asyncio.to_thread(_greeting_campaigns.recover_interrupted)
+                    if recovered or recovered_campaigns:
+                        logging.warning("[greeting] Recovered uncertain sends: %s greetings, %s campaign messages",
+                                        recovered, recovered_campaigns)
+                except Exception:
+                    logging.exception("[greeting] Recovery failed")
             try:
                 await _bootstrap_current_bot_start_marks(await _get_bot_username())
             except Exception:
@@ -47495,24 +48629,26 @@ if __name__ == "__main__":
                 _membership_reconcile_dispatcher(),
                 name="membership_reconcile_dispatcher",
             )
-            audience_capture_task = asyncio.create_task(
-                _audience_capture_dispatcher(
-                    gate=_AUDIENCE_CAPTURE_GATE,
-                    paused=lambda: _WIPE_IN_PROGRESS,
-                ),
-                name="audience_capture_dispatcher",
-            )
-            audience_export_cleanup_task = asyncio.create_task(
-                _audience_export_cleanup_dispatcher(), name="audience_export_cleanup_dispatcher"
-            )
-            greeting_tasks = [
-                asyncio.create_task(_greeting_worker(bot, paused=lambda: _WIPE_IN_PROGRESS),
-                                    name=f"greeting_sender_{index}")
-                for index in range(2)
-            ]
-            greeting_tasks.append(asyncio.create_task(
-                _greeting_campaign_worker(bot, paused=lambda: _WIPE_IN_PROGRESS),
-                name="greeting_campaign_sender"))
+            if HUB_FEATURES.audience_collection:
+                audience_capture_task = asyncio.create_task(
+                    _audience_capture_dispatcher(
+                        gate=_AUDIENCE_CAPTURE_GATE,
+                        paused=lambda: _WIPE_IN_PROGRESS,
+                    ),
+                    name="audience_capture_dispatcher",
+                )
+                audience_export_cleanup_task = asyncio.create_task(
+                    _audience_export_cleanup_dispatcher(), name="audience_export_cleanup_dispatcher"
+                )
+            if HUB_FEATURES.greetings:
+                greeting_tasks = [
+                    asyncio.create_task(_greeting_worker(bot, paused=lambda: _WIPE_IN_PROGRESS),
+                                        name=f"greeting_sender_{index}")
+                    for index in range(2)
+                ]
+                greeting_tasks.append(asyncio.create_task(
+                    _greeting_campaign_worker(bot, paused=lambda: _WIPE_IN_PROGRESS),
+                    name="greeting_campaign_sender"))
             channel_admin_task = asyncio.create_task(
                 _channel_admins.scan_due_channels(
                     bot,
@@ -47558,13 +48694,7 @@ if __name__ == "__main__":
                 name="replacement_watcher",
             )
             polling_task = asyncio.create_task(
-                dp.start_polling(
-                    bot,
-                    handle_signals=False,
-                    close_bot_session=False,
-                    handle_as_tasks=False,
-                    allowed_updates=_required_polling_update_types(dp),
-                ),
+                _run_main_bot_polling(bot, dp, shutdown_event),
                 name="telegram_polling",
             )
             notifier_polling_task = asyncio.create_task(
@@ -47652,6 +48782,7 @@ if __name__ == "__main__":
         finally:
             shutdown_event.set()
             await _cancel_greeting_exports()
+            await _cancel_blacklist_exports()
             await _cancel_channel_admin_exports()
             setup_tasks = list(_NOTIFIER_ADMIN_TASKS)
             for setup_task in setup_tasks:
@@ -47699,7 +48830,6 @@ if __name__ == "__main__":
                 group_stopwords_task,
                 traffer_notification_dispatcher_task,
                 replacement_watcher,
-                command_menu_task,
                 *greeting_tasks,
             ):
                 if background_task is not None and not background_task.done():
@@ -47716,6 +48846,13 @@ if __name__ == "__main__":
                 export_task.cancel()
             if export_tasks:
                 await asyncio.gather(*export_tasks, return_exceptions=True)
+            hub_tasks = list(_HUB_FORWARD_TASKS)
+            for task in hub_tasks:
+                task.cancel()
+            await asyncio.gather(*hub_tasks, return_exceptions=True)
+            if access_runner is not None:
+                await access_runner.cleanup()
+            await close_bridge_session()
             try:
                 await bot.session.close()
             except Exception:
@@ -47742,6 +48879,7 @@ if __name__ == "__main__":
             raise RuntimeError(
                 "ADMIN_IDS is empty in .env; production cannot start without an administrator"
             )
+        validate_hub_config()
         if not acquire_distributed_runtime_lock():
             raise InstanceAlreadyRunningError(
                 "Другой экземпляр уже удерживает PostgreSQL runtime-lock для этого бота."

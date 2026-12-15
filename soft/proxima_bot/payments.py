@@ -19,6 +19,7 @@ from cryptography.fernet import InvalidToken
 from .api import ApiError, TelegramError
 from .db import now
 from .flash import FLASH_LITE_PRODUCT, FLASH_MANUAL_OFFER, FLASH_STORE_PRODUCT, FLASH_STORE_TITLE
+from .brand import soft_notice
 from .presentation import h, keyboard, number, pagination, rich_table
 from .proxy_traffic import (GB, format_proxy_bytes, free_proxy_allowance, proxy_refill_amount,
                             shared_proxy_remaining, verify_shared_proxy_inventory)
@@ -630,7 +631,7 @@ class PaymentsMixin:
                      f'Оплаченный остаток трафера · {h(format_proxy_bytes(self.db.proxy_overview(uid)["credit"]))}\n\n'
                      f'{location}{stock}')
             try:
-                await self.tg.send(self.cfg.owner_id,message,keyboard(
+                await self.tg.send(self.cfg.owner_id,soft_notice(message),keyboard(
                     [('Общий запас',route or 'traffic:stock','primary'),
                      ('Трафик покупателя',f'{route}:{uid}' if route else f'traffic:member:{uid}',None)]))
             except TelegramError:

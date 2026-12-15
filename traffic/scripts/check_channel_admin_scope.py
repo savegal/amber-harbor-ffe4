@@ -16,6 +16,11 @@ os.environ["DATABASE_URL"] = (os.environ.get("CHANNEL_ADMIN_TEST_DATABASE_URL") 
 os.environ["APP_ENV"] = "development"
 os.environ["BOT_TOKEN"] = "123456:TESTTOKEN"
 
+from dataclasses import replace
+import hub_features
+# Exercise the original feature in this isolated process.
+hub_features.HUB_FEATURES = replace(hub_features.HUB_FEATURES, audience_collection=True)
+
 import audience_collection as audience  # noqa: E402
 import channel_admin_service as service  # noqa: E402
 import db  # noqa: E402
@@ -52,7 +57,8 @@ try:
         assert s.get(db.MembershipEvent, accepted["event_id"]) is not None
         assert s.get(db.ChannelAdminPerson, 810090) is None
         assert s.get(db.GreetingBlacklistId, 810090) is None
-        assert s.get(db.ChannelAdminChannel, BRIDGE) is None
+        observation = s.get(db.ChannelAdminChannel, BRIDGE)
+        assert observation is not None and observation.title == f"Канал {BRIDGE}"
     with db.session() as s, s.begin():
         offer = db.Offer(title="Единственный оффер", channel_id=FIRST,
             description="", price_uah=0, start_at=at,
@@ -86,7 +92,6 @@ try:
         s.add(db.ObservedInviteLink(channel_id=TEAM,
             invite_link="https://t.me/+team_scope", invite_code="team_scope",
             creator_tg_id=810050, first_seen_at=at, last_seen_at=at))
-        s.add(db.ChannelAdminChannel(channel_id=BRIDGE, title="Старый переходник", first_seen_at=at))
         s.add(db.AdminNotification(tg_id=999, category=f"channel_admin_new:{BRIDGE}:810090:scan2",
                                   text="Старый алерт"))
         for user in (810090, 810092, 810093):

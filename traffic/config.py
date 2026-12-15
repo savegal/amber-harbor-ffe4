@@ -10,9 +10,21 @@ except ImportError:  # pragma: no cover
         return False
 
 
-load_dotenv()
-
 BASE_DIR = Path(__file__).resolve().parent
+
+
+def _load_local_dotenv() -> None:
+    """Load only explicit or service-local .env; never walk parent directories."""
+    if os.getenv("PROXIMA_DISABLE_DOTENV", "").strip().lower() in ("1", "true", "yes"):
+        return
+    explicit = os.getenv("PROXIMA_ENV_FILE", "").strip()
+    target = Path(explicit) if explicit else BASE_DIR / ".env"
+    if target.is_file():
+        load_dotenv(dotenv_path=target, override=False)
+
+
+_load_local_dotenv()
+
 DEFAULT_SQLITE = "sqlite:///" + (BASE_DIR / "data.db").as_posix()
 
 
@@ -187,6 +199,16 @@ class AppConfig(BaseModel):
     )
     TRAFFIC_QUALITY_ESCALATION_MIN_MINUTES: int = _env_int(
         "TRAFFIC_QUALITY_ESCALATION_MIN_MINUTES", 30, minimum=5, maximum=1440
+    )
+
+    # Proxima Hub internal bridge from Traffic (single Telegram poller) to Soft.
+    HUB_SOFT_URL: str = os.getenv("PROXIMA_HUB_SOFT_URL", "").strip().rstrip("/")
+    HUB_INTERNAL_TOKEN: str = os.getenv("PROXIMA_HUB_INTERNAL_TOKEN", "").strip()
+    HUB_SOFT_OWNER_ID: str = os.getenv("SOFT_OWNER_ID", "").strip()
+    HUB_ACCESS_HOST: str = os.getenv("PROXIMA_HUB_ACCESS_HOST", "0.0.0.0").strip() or "0.0.0.0"
+    HUB_ACCESS_PORT: int = _env_int("PROXIMA_HUB_ACCESS_PORT", 8082, maximum=65535)
+    HUB_BRIDGE_TIMEOUT_SECONDS: int = _env_int(
+        "PROXIMA_HUB_BRIDGE_TIMEOUT_SECONDS", 10, minimum=1, maximum=30
     )
 
 

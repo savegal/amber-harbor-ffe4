@@ -15,6 +15,7 @@ from db import (
     TeamGroupInactivityAlert, TeamLeadRole, Worker, session,
 )
 from group_guard import get_config
+from hub_features import HUB_FEATURES
 from teamlead_access import is_owner
 
 INACTIVE_DAYS = 30
@@ -47,9 +48,10 @@ def _activity_anchor(s, worker: Worker) -> tuple[datetime, datetime | None]:
 def _candidate(s, worker: Worker, now: datetime) -> dict | None:
     if not worker.is_approved or worker.is_blocked or is_owner(worker.tg_id):
         return None
-    role = s.get(TeamLeadRole, int(worker.id))
-    if role is not None and role.is_active:
-        return None
+    if HUB_FEATURES.teamleads:
+        role = s.get(TeamLeadRole, int(worker.id))
+        if role is not None and role.is_active:
+            return None
     anchor, last_activity = _activity_anchor(s, worker)
     if anchor > now - timedelta(days=INACTIVE_DAYS):
         return None

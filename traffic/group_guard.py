@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError
 
 from config import CFG
 from texts import BTN_CANCEL
+from utils import traffic_notice
 from db import (
     AdminNotification,
     GreetingBlacklistId,
@@ -181,7 +182,7 @@ async def warn_if_permissions_lost(bot, updated) -> None:
     )
     for admin_id in sorted({int(value) for value in CFG.ADMIN_IDS}):
         try:
-            await bot.send_message(admin_id, message, parse_mode="HTML")
+            await bot.send_message(admin_id, traffic_notice(message), parse_mode="HTML")
         except Exception:
             logging.exception("[group-guard] Could not report lost rights to admin %s", admin_id)
 
@@ -360,6 +361,7 @@ def _contact_button(user_id: int) -> InlineKeyboardButton:
 
 
 async def send_group_notice(bot, chat_id, text, *, parse_mode, reply_markup):
+    text = traffic_notice(text)
     try:
         await bot.send_message(chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup)
     except TelegramBadRequest as exc:

@@ -12,6 +12,7 @@ from db import (
     GreetingObservedAdmin, TeamLeadRole, Worker, session,
 )
 from greeting_service import utc_now, validate_button, units
+from hub_features import HUB_FEATURES, disabled_action_message
 
 
 def _eligible_expression():
@@ -59,6 +60,8 @@ def validate_content(text: str, photo: str = "", button_text: str = "", button_u
 
 def create_campaign(*, text: str, photo: str, button_text: str, button_url: str,
                     actor_id: int, expected_audience: int | None = None) -> int:
+    if not HUB_FEATURES.greetings:
+        raise ValueError(disabled_action_message("greetings"))
     text, photo, button_text, button_url = validate_content(text, photo, button_text, button_url)
     with session() as s, s.begin():
         active = s.scalar(select(GreetingCampaign.id).where(
@@ -139,6 +142,8 @@ def _urgent_greeting_exists_tx(s) -> bool:
 
 def claim_next() -> dict | None:
     """Campaign work is intentionally subordinate to time-limited greetings."""
+    if not HUB_FEATURES.greetings:
+        return None
     with session() as s, s.begin():
         if _urgent_greeting_exists_tx(s):
             return None
@@ -179,6 +184,8 @@ def claim_next() -> dict | None:
 
 def authorize_send(campaign_id: int, user_tg_id: int) -> bool:
     """Recheck mutable exclusions after any rate-limit pause, just before I/O."""
+    if not HUB_FEATURES.greetings:
+        return False
     with session() as s, s.begin():
         campaign = s.get(GreetingCampaign, int(campaign_id))
         row = s.scalar(select(GreetingCampaignRecipient).where(

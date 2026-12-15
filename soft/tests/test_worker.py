@@ -65,6 +65,31 @@ def test_worker_dispatch_and_completion():
     asyncio.run(run())
 
 
+def test_worker_rechecks_hub_access_after_preflight():
+    async def run():
+        with closing(Store(':memory:')) as db:
+            db.assign(1, 'acc1')
+            db.grant(1, 30)
+            task_id = db.queue_task(1, 'Queued', 'publish', {
+                'assets': {'accountIds': ['acc1']}, 'awemeIds': ['7420000000000000000'],
+            })
+            api = FakeTokora()
+            checks = iter((True, False))
+
+            async def access(actor):
+                assert actor == 1
+                return next(checks)
+
+            worker = Worker(db, api, FakeTelegram(), Config('fake', 'fake', 99, dispatch_enabled=True),
+                            member_dispatch_allowed=access)
+            await worker.tick()
+            assert not api.started
+            assert db.task(task_id)['state'] == 'queued'
+            assert db.task(task_id)['error_code'] == 'hub_access_required'
+
+    asyncio.run(run())
+
+
 def test_new_dispatch_uses_fixed_cabinet_profile_instead_of_saved_technical_overrides():
     async def run():
         with closing(Store(':memory:')) as db:

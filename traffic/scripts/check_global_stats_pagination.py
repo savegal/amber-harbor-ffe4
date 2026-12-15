@@ -150,8 +150,14 @@ def main() -> int:
         "weeks", snapshot, dst_ledger, dst_now, dst_tz
     ) == 2
     distant_month = datetime(2028, 3, 1, 12, tzinfo=timezone.utc)
-    month_pages = app._global_stats_total_pages(
+    assert app._global_stats_total_pages(
         "months", snapshot, {}, distant_month, app.get_ukraine_tz()
+    ) == 1
+    month_ledger = {
+        "oldest_timestamp": datetime(2025, 1, 1, 12, tzinfo=timezone.utc),
+    }
+    month_pages = app._global_stats_total_pages(
+        "months", snapshot, month_ledger, distant_month, app.get_ukraine_tz()
     )
     assert month_pages > 2
     assert "adm_global:months:all:0:pg:last" in _callbacks(

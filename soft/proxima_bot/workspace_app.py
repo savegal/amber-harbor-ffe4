@@ -12,6 +12,7 @@ from itertools import combinations
 from secrets import token_hex
 from weakref import WeakValueDictionary
 
+from aiohttp import ClientError, ClientTimeout
 from cryptography.fernet import InvalidToken
 
 from .advanced_db import ExtendedStore
@@ -31,7 +32,7 @@ from .provider_alerts import ProviderAlerts
 from .proxy_upload import UPLOAD, proxy_document
 from .proxy_traffic import PROXY_SOURCE_LABELS, free_proxy_allowance, personal_proxy_inventory
 from .rich_ui import screen
-from .updates import TOKEN_TEXT, UpdateInbox
+from .updates import HubUnavailable, TOKEN_TEXT, UpdateInbox, hub_image_message
 from .worker import Worker
 from .workspace_api import CabinetAPI, cabinet_witnesses, has_task_witness, same_cabinet, task_witnesses
 from .workspace_registry import (CREATE_COMMAND, KEY_COMMAND, KEY_FORMAT, LEGACY_COMMANDS, MEMBER_COMMAND,
@@ -86,6 +87,8 @@ class CabinetTelegram(Telegram):
 
     def scope_buttons(self, data: dict) -> dict:
         def scoped(callback: str) -> str:
+            if callback.startswith('hub:'):
+                return callback
             return self.registry.pack_callback(self.workspace, callback)
 
         result = data.copy()
@@ -131,6 +134,7 @@ class WorkspaceApp:
         self.flash_balances = {}
         self.flash_balance_locks = WeakValueDictionary()
         self.payment_cooldowns = {}
+        self.inbox: UpdateInbox | None = None
         self.services: asyncio.TaskGroup | None = None
         self.key_confirmation: tuple[tuple[str, str, str, str], float] | None = None
         self.key_input: tuple[str, float, int | None] | None = None
@@ -138,7 +142,8 @@ class WorkspaceApp:
         self.flash_key_input: tuple[str, float, int] | None = None
         for workspace in self.registry.workspaces():
             self.open_cabinet(workspace)
-        self.admission.migrate_members(cabinet.app.db for cabinet in self.cabinets.values())
+        if not config.hub_mode:
+            self.admission.migrate_members(cabinet.app.db for cabinet in self.cabinets.values())
 
     def open_cabinet(self, workspace: dict) -> Cabinet:
         workspace_id = workspace['id']
@@ -174,9 +179,13 @@ class WorkspaceApp:
         app.flash_personal_count = self.flash_personal_count
         app.flash_personal_target = partial(self.flash_personal_target, workspace_id)
         app.flash_verify_target = partial(self.flash_verify_target, workspace_id)
-        app.bot_admission = self.admission
+        app.bot_admission = None if self.cfg.hub_mode else self.admission
         app.cabinet_name = workspace['name']
         app.proxy_stock_route = f'ws:proxy-stock:{workspace_id}'
+        app.order_alert_route = f'ws:adm-job:{workspace_id}'
+        app.template_notice_route = f'ws:template-review:{workspace_id}'
+        app.notification_home_route = f'ws:open:{workspace_id}'
+        app.notification_access_route = f'ws:subscription:{workspace_id}'
         app.personal_proxy_workspace_ready = lambda: (workspace_id != PRIMARY_WORKSPACE and bool(api.clients)
                                                        and self.can_dispatch(workspace_id))
         app.personal_proxy_target_allowed = lambda target: (app.personal_proxy_workspace_ready()
@@ -201,6 +210,7 @@ class WorkspaceApp:
                                                 or app.has_paid_proxy_package(uid))
         cabinet = Cabinet(app, api, Worker(store, api, tg, config,
                           dispatch_allowed=app.cabinet_dispatch_allowed,
+                          member_dispatch_allowed=self.hub_entitled if self.cfg.hub_mode else None,
                           report_task_error=partial(self.provider_alerts.task,workspace['name']),
                           report_launch_error=partial(self.report_launch_alert,workspace_id,workspace['name']),
                           managed_proxies=app.flash_lite))
@@ -242,11 +252,12 @@ class WorkspaceApp:
 
     async def run(self) -> None:
         try:
+            self.inbox = self.inbox or UpdateInbox(self)
             async with asyncio.TaskGroup() as services:
                 self.services = services
                 for cabinet in self.cabinets.values():
                     self.start_cabinet(cabinet)
-                services.create_task(UpdateInbox(self).run())
+                services.create_task(self.inbox.run(enable_polling=not self.cfg.hub_mode))
                 services.create_task(self.run_cabinet_verification())
                 services.create_task(self.provider_alerts.run())
         finally:
@@ -471,11 +482,17 @@ class WorkspaceApp:
                 await app.show_home(uid)
             self.registry.select(uid, workspace)
             return
+        if action == 'subscription' and len(parts) == 1:
+            self.registry.select(uid, workspace)
+            return await self.cabinets[workspace].app.access(uid)
         if not is_owner:
             return
         if action == 'adm-job' and len(parts) == 2 and re.fullmatch(r'[0-9a-f]{8}', parts[1]):
             self.registry.select(uid, workspace)
             return await self.cabinets[workspace].app.admin_job(uid, parts[1])
+        if action == 'template-review' and len(parts) == 2 and re.fullmatch(r'[0-9a-f]{12}', parts[1]):
+            self.registry.select(uid, workspace)
+            return await self.cabinets[workspace].app.template_review_action(uid, 'tr:view:'+parts[1])
         if action == 'accounts' and len(parts) == 1:
             self.registry.select(uid, workspace)
             return await self.cabinets[workspace].app.accounts(uid)
@@ -529,8 +546,58 @@ class WorkspaceApp:
             markup = keyboard(*rows)
         self.provider_alerts.launch(cabinet_name, task_id, error, summary=summary, markup=markup)
 
+    async def hub_get(self, path: str) -> dict:
+        try:
+            async with self.session.get(
+                f'{self.cfg.hub_traffic_url}/internal/hub/{path}',
+                headers={'X-Hub-Token': self.cfg.hub_internal_token},
+                timeout=ClientTimeout(total=2),
+            ) as response:
+                response.raise_for_status()
+                data = await response.json()
+                if not isinstance(data, dict):
+                    raise ValueError('Invalid Hub reply')
+                return data
+        except (ClientError, TimeoutError, ValueError) as exc:
+            raise HubUnavailable from exc
+
+    async def hub_entitled(self, actor: int) -> bool:
+        if actor == self.cfg.owner_id:
+            return True
+        return self.can_user_enter_soft(actor, {'_hub_access': await self.hub_get(f'access/{actor}')})
+
+    def leave_section(self, actor: int) -> None:
+        selected = self.registry.selected(actor, self.cfg.owner_id)
+        self.cabinets[selected].app.leave_for_home(actor)
+        if actor == self.cfg.owner_id:
+            self.key_input = self.rocket_key_input = self.flash_key_input = None
+            self.key_confirmation = None
+
+    def can_user_enter_soft(self, actor: int, update: dict | None = None) -> bool:
+        """Verify entry to Soft: Hub mode uses verified Traffic entitlement (fail-closed)."""
+        if not self.cfg.hub_mode:
+            return self.admission.can_enter(actor)
+        if not isinstance(update, dict):
+            return False
+        hub_access = update.get('_hub_access')
+        if not isinstance(hub_access, dict):
+            return False
+        return bool(
+            type(hub_access.get('tg_id')) is int
+            and hub_access.get('tg_id') == actor
+            and hub_access.get('allowed') is True
+            and hub_access.get('soft_access') is True
+            and hub_access.get('is_approved') is True
+            and hub_access.get('is_blocked') is False
+        )
+
     def can_open_proxy_workspace(self,uid,workspace,mode):
-        if not self.admission.can_enter(uid) or not self.registry.can_open(workspace,uid,self.cfg.owner_id):
+        entered = (uid == self.cfg.owner_id) or (
+            self.cabinets[workspace].app.db.is_active(uid, self.cfg.owner_id)
+            if self.cfg.hub_mode
+            else self.admission.can_enter(uid)
+        )
+        if not entered or not self.registry.can_open(workspace,uid,self.cfg.owner_id):
             return False
         app=self.cabinets[workspace].app
         if not app.db.is_active(uid,self.cfg.owner_id):
@@ -664,7 +731,7 @@ class WorkspaceApp:
                 status='verify'
             elif not attached:
                 status='attach'
-            elif not self.admission.can_enter(member) or not app.personal_proxy_target_allowed(member):
+            elif not (True if self.cfg.hub_mode else self.admission.can_enter(member)) or not app.personal_proxy_target_allowed(member):
                 status='configuration'
             elif not app.db.is_active(member,self.cfg.owner_id):
                 status='access'
@@ -738,10 +805,17 @@ class WorkspaceApp:
         if (uid!=self.cfg.owner_id or not 1<=len(parts)<=3 or not re.fullmatch(r'[1-9][0-9]{0,18}',parts[0])):
             return
         target=int(parts[0])
-        if target==uid or target>MAX_USER_ID or not self.admission.can_enter(target):
+        if target==uid or target>MAX_USER_ID:
             return
-        profile=self.db.conn.execute(
-            'SELECT first_name,last_name,username FROM bot_admissions WHERE user_id=?',(target,)).fetchone()
+        if self.cfg.hub_mode:
+            profile = await self.hub_get(f'access/{target}')
+            if not self.can_user_enter_soft(target, {'_hub_access': profile}):
+                return await self.tg.send(uid, 'Доступ трафера к Soft закрыт.')
+        else:
+            if not self.admission.can_enter(target):
+                return
+            profile=self.db.conn.execute(
+                'SELECT first_name,last_name,username FROM bot_admissions WHERE user_id=?',(target,)).fetchone()
         name=(' '.join(filter(None,(profile['first_name'],profile['last_name']))) or profile['username']) if profile else ''
         name=name or str(target)
         route=f'ws:personal-setup:{target}'
@@ -838,8 +912,11 @@ class WorkspaceApp:
         elif (len(parts) in (2,3) and parts[0]=='members' and re.fullmatch(r'[0-9]{1,6}',parts[1])
                 and (len(parts)==2 or parts[2] in ('all','issues','ready'))):
             page=int(parts[1])
-            members=self.db.conn.execute("""SELECT user_id,first_name,last_name,username FROM bot_admissions
-                WHERE state='approved' AND user_id<>? ORDER BY first_name COLLATE NOCASE,last_name,user_id""",(uid,)).fetchall()
+            if self.cfg.hub_mode:
+                members = (await self.hub_get('members'))['members']
+            else:
+                members=self.db.conn.execute("""SELECT user_id,first_name,last_name,username FROM bot_admissions
+                    WHERE state='approved' AND user_id<>? ORDER BY first_name COLLATE NOCASE,last_name,user_id""",(uid,)).fetchall()
             states=self.personal_import_states()
             current_filter=parts[2] if len(parts)==3 else 'all'
             ready_count=sum(bool(states.get(member['user_id']) and states[member['user_id']][0][1]=='ready')
@@ -874,7 +951,12 @@ class WorkspaceApp:
             target=int(parts[0])
             apps=[cabinet.app for workspace,cabinet in self.cabinets.items()
                   if self.registry.can_open(workspace,target,self.cfg.owner_id) and cabinet.app.db.user(target)]
-            if not apps and not self.admission.state(target):return
+            if self.cfg.hub_mode:
+                profile = await self.hub_get(f'access/{target}')
+                if not self.can_user_enter_soft(target, {'_hub_access': profile}):
+                    return await self.tg.send(uid, 'Доступ трафера к Soft закрыт.')
+            elif not apps and not self.admission.state(target):
+                return
             if len(parts)==2:
                 values={'allow':True,'deny':False,'default':None}
                 if parts[1] not in values:return
@@ -885,7 +967,9 @@ class WorkspaceApp:
             current,state=pools[0] if pools else ('','missing')
             ready=state=='ready'
             status='Разрешён' if rule is True else 'Запрещён' if rule is False else 'По общему правилу'
-            label=apps[0]._member_label(target) if apps else str(target)
+            label = apps[0]._member_label(target) if apps else str(target)
+            if self.cfg.hub_mode and not apps:
+                label = profile['first_name'] or profile['username'] or label
             next_steps={
                 'missing':'Подключи личный пул, чтобы трафер мог загружать прокси.',
                 'ready':'Трафер может нажать «Импортировать прокси» в разделе «Прокси».',
@@ -1036,6 +1120,9 @@ class WorkspaceApp:
 
     async def entry_callback(self, actor: int, profile: dict, query: dict, data: str) -> None:
         await self.acknowledge(query)
+        if self.cfg.hub_mode:
+            await self.tg.send(actor, '⊘ Доступ к Proxima Soft выдаётся только через основное меню Proxima Hub.')
+            return
         if (data==ENTRY_OPEN and self.admission.can_enter(actor)) or (data==ENTRY_PANEL and actor==self.cfg.owner_id):
             selected = self.registry.selected(actor,self.cfg.owner_id)
             app = self.cabinets[selected].app
@@ -1168,9 +1255,18 @@ class WorkspaceApp:
         data = str(query.get('data','')) if query else ''
         if query and data.startswith(ENTRY_ROUTE):
             return await self.entry_callback(actor,profile,query,data)
-        if not self.admission.can_enter(actor):
+        allowed = self.can_user_enter_soft(actor, update)
+        if allowed and self.cfg.hub_mode:
+            allowed = await self.hub_entitled(actor)
+        if not allowed:
             if query:await self.acknowledge(query)
+            if self.cfg.hub_mode:
+                return await self.tg.send(actor, '⊘ Раздел TikTok · Proxima Soft закрыт или доступ к боту ограничен. Обратись к администратору.')
             return await self.admission.status(actor)
+        if self.cfg.hub_mode:
+            selected_ws = self.registry.selected(actor, self.cfg.owner_id)
+            selected_app = self.cabinets[selected_ws].app
+            selected_app.db.touch_user(actor, profile.get('first_name', ''), profile.get('last_name', ''), profile.get('username', ''))
         if update.get('_personal_proxy_input_lost') is True:
             if type(message.get('message_id')) is int:
                 try:
@@ -1217,6 +1313,8 @@ class WorkspaceApp:
                 if command in ('/workspaces', CREATE_COMMAND, MEMBER_COMMAND):
                     return await self.command(actor, message, command, words[1].strip() if len(words) == 2 else '')
         selected = self.registry.selected(actor, self.cfg.owner_id)
+        album = message.get('media_group_id') if self.cfg.hub_mode and not query and hub_image_message(message) else None
+        album_route = self.registry.image_album(actor, album) if album else None
         unknown_origin = PRIMARY_WORKSPACE if len(self.cabinets) == 1 else None
         if query:
             if data.startswith('ws:'):
@@ -1228,9 +1326,18 @@ class WorkspaceApp:
                 origin = self.registry.message_workspace(actor, message.get('message_id', 0)) or unknown_origin
             if data.startswith(ENTRY_ROUTE):
                 return await self.entry_callback(actor,profile,query,data)
-            sale_notification=((actor==self.cfg.owner_id and data.split(':',3)[:3]==['ws','proxy-stock',origin])
-                               or data.split(':',3)[:3]==['ws','flash-order',origin])
-            if origin != selected and not sale_notification:
+            if origin and origin != selected and actor==self.cfg.owner_id:
+                if match:=re.fullmatch(r'adm:job:([0-9a-f]{8})',data):
+                    data=f'ws:adm-job:{origin}:{match[1]}'
+                elif match:=re.fullmatch(r'tr:view:([0-9a-f]{12})',data):
+                    data=f'ws:template-review:{origin}:{match[1]}'
+            route=data.split(':',3)
+            notification_routes={'open','subscription','flash-order'}
+            if actor==self.cfg.owner_id:
+                notification_routes.update(('adm-job','template-review','proxy-stock'))
+            opens_origin=(len(route)>=3 and route[0]=='ws' and route[1] in notification_routes and route[2]==origin)
+            opens_personal_proxy=len(route)==3 and route[:2]==['ws','proxy'] and actor!=self.cfg.owner_id
+            if origin != selected and not (opens_origin or opens_personal_proxy):
                 try:
                     await self.tg.answer_callback(query['id'], 'Открой экран в текущем пуле через /workspaces.')
                 except TelegramError:
@@ -1242,9 +1349,27 @@ class WorkspaceApp:
         elif reply := message.get('reply_to_message'):
             if (reply.get('from') or {}).get('id') != actor:
                 origin = self.registry.message_workspace(actor, reply.get('message_id', 0)) or unknown_origin
-                if origin != selected:
+                if origin != (album_route[0] if album_route else selected):
                     return await self.tg.send(actor, 'Открой нужное поле в текущем пуле через /workspaces.')
         app = self.cabinets[selected].app
+        if album:
+            if album_route is None:
+                draft = app.db.draft(actor)
+                token = None
+                if draft and draft['mode'] == 'image_upload':
+                    token = 'library' if draft['step'] == 'file' else draft['data'].get('token')
+                self.registry.bind_image_album(actor, album, selected, token)
+            else:
+                workspace, token = album_route
+                if not self.registry.can_open(workspace, actor, self.cfg.owner_id):
+                    return
+                app = self.cabinets[workspace].app
+                if token == 'library':
+                    return await app.receive_order_image(actor, message, library_only=True)
+                if token:
+                    return await app.receive_bound_image(actor, message, token)
+                if workspace != selected:
+                    return
         if actor != self.cfg.owner_id and app.db.proxy_mode_for(actor) is None:
             if query:await self.acknowledge(query)
             return await self.tg.send(actor,'Открой доступный тебе пул через /workspaces.')

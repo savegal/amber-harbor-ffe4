@@ -12,7 +12,7 @@ from .order_quality import LOW_QUALITY_HINT, PUBLICATION_KINDS, low_publication_
 from .order_limits import LIMITS_HOLD
 from .message_privacy import ENGINE_REFERENCE
 
-BUTTON_SYMBOLS = frozenset('▣◇◈▤▥▧⌂⌕⚙◷✓×↻＋←→↶↪↗⇩↑♡▷▶Ⅱ■✎−·○!')
+BUTTON_SYMBOLS = frozenset('▣◇◈◆▤▥▧⌂⌕⚙◷✓×↻＋←→↶↪↗⇩↑♡▷▶Ⅱ■✎−·○!')
 
 STATE_DISPLAY = {
     'queued': ('◷', 'В очереди'),
@@ -201,6 +201,7 @@ ERROR_LABELS={
     'invalid_photo':'Одно из изображений недоступно или повреждено. Проверь библиотеку и создай заказ повторно.',
     'rate_limited':'Достигнут лимит запросов. Повторим попытку после паузы.',
     'external_pool_unknown':'Заказ ждёт повторной проверки очереди.',
+    'hub_access_required':'Запуск ожидает подтверждения доступа к Soft в Proxima Hub.',
     'local_pool_unknown':'Бот уточняет пул незавершённого заказа другого пользователя.',
     'invalid_target':'Не удалось принять цели заказа. Проверь выбранные видео или комментарии и подтверди заказ снова.',
     'invalid_source':'Исходный сбор недоступен или ещё не завершён.',

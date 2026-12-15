@@ -26,6 +26,7 @@ from admin_audit import write_admin_audit
 from db import ChannelAdminPerson, ChannelAdminRole, ChannelAdminRoleHistory, Worker, session
 from rich_ui import EditRichMessage, RichPanel, SendRichMessage, button_rows, details, local_time
 from teamlead_access import has_permission, is_owner
+from utils import TRAFFIC_NOTICE_PREFIX, traffic_notice
 
 
 router = Router(name="channel_admin_ui")
@@ -275,7 +276,7 @@ def _wave_controls(markup: InlineKeyboardMarkup, move):
 async def send_wave_notice(bot, chat_id: int, body: str, markup: InlineKeyboardMarkup) -> None:
     title, _, rest = body.partition("\n")
     overview, sources_heading, sources = rest.strip().partition("\n\n<b>Источники на старте</b>\n")
-    rich = f"<h2>{title}</h2>" + _wave_paragraphs(overview.splitlines())
+    rich = f"<h2>{title}</h2><p>{TRAFFIC_NOTICE_PREFIX.strip()}</p>" + _wave_paragraphs(overview.splitlines())
     if sources_heading:
         rows, _, hint = sources.partition("\n\n")
         rows = "".join(f"<li>{line.removeprefix('• ')}</li>" for line in rows.splitlines() if line)
@@ -283,7 +284,7 @@ async def send_wave_notice(bot, chat_id: int, body: str, markup: InlineKeyboardM
         if hint:
             rich += f"<footer>{hint}</footer>"
     if not await _send_wave_rich(bot, chat_id, rich, markup):
-        await bot.send_message(chat_id, body, parse_mode="HTML", reply_markup=markup)
+        await bot.send_message(chat_id, traffic_notice(body), parse_mode="HTML", reply_markup=markup)
 
 
 async def wave_channels(target, page: int, *, archived: bool = False, open_single: bool = False) -> None:

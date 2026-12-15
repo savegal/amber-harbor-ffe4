@@ -1,6 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import os
+from pathlib import Path
 from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from zoneinfo import ZoneInfo
@@ -8,12 +9,22 @@ from zoneinfo import ZoneInfo
 from .catalog import MODES
 
 
+def _load_local_dotenv() -> None:
+    """Load only explicit or service-local .env; never walk parent directories."""
+    if os.environ.get('PROXIMA_DISABLE_DOTENV', '').strip().lower() in ('1', 'true', 'yes'):
+        return
+    explicit = os.environ.get('PROXIMA_ENV_FILE', '').strip()
+    target = Path(explicit) if explicit else Path(__file__).resolve().parent.parent / '.env'
+    if target.is_file():
+        load_dotenv(dotenv_path=target, override=False)
+
+
 TOKORA_TASK_SLOTS = 5
 DEFAULT_OPEN_TASKS = 5
 
 
 def tokora_credentials() -> tuple[str, str]:
-    load_dotenv()
+    _load_local_dotenv()
     key=os.environ.get('TOKORA_API_KEY','').strip()
     if key.startswith('PUT_'):
         key = ''
@@ -40,6 +51,11 @@ class Config:
     timezone_name: str = 'Asia/Jerusalem'
     restricted_modes: tuple[str, ...] = ()
     media_orders_default: bool = False
+    hub_mode: bool = False
+    hub_host: str = '0.0.0.0'
+    hub_port: int = 8081
+    hub_internal_token: str = ''
+    hub_traffic_url: str = ''
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -57,6 +73,17 @@ class Config:
         unknown_modes = [item for item in raw_restricted if item not in MODES]
         if unknown_modes:
             raise ValueError(f'RESTRICTED_MODES contains unknown modes: {", ".join(unknown_modes)}')
+        hub_mode = os.environ.get('PROXIMA_HUB_MODE', 'false').strip().lower() in ('1', 'true', 'yes')
+        hub_host = os.environ.get('PROXIMA_HUB_HOST', '0.0.0.0').strip() or '0.0.0.0'
+        hub_port = int(os.environ.get('PROXIMA_HUB_PORT', '8081') or '8081')
+        hub_token = os.environ.get('PROXIMA_HUB_INTERNAL_TOKEN', '').strip()
+        hub_traffic_url = os.environ.get('PROXIMA_HUB_TRAFFIC_URL', '').strip().rstrip('/')
+        if hub_mode:
+            traffic_owner = os.environ.get('ADMIN_IDS', '').strip()
+            if not traffic_owner.isascii() or not traffic_owner.isdigit() or int(traffic_owner) != owner:
+                raise ValueError('ADMIN_IDS and OWNER_ID must identify the same single Hub owner')
+            if not hub_traffic_url.startswith(('http://', 'https://')):
+                raise ValueError('Set PROXIMA_HUB_TRAFFIC_URL in Hub mode')
         return cls(
             telegram_token=token, upstream_key=key, owner_id=owner,
             base_url=url, database_path=os.environ.get('DATABASE_PATH','data/proxima.sqlite3'),
@@ -68,4 +95,9 @@ class Config:
             max_open_tasks=max(0,int(os.environ.get('MAX_OPEN_TASKS',str(DEFAULT_OPEN_TASKS)))),
             timezone_name=timezone_name,
             restricted_modes=tuple(dict.fromkeys(raw_restricted)),
+            hub_mode=hub_mode,
+            hub_host=hub_host,
+            hub_port=hub_port,
+            hub_internal_token=hub_token,
+            hub_traffic_url=hub_traffic_url,
         )

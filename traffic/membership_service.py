@@ -44,6 +44,7 @@ from db import (
 )
 from audience_collection import record_capture_tx
 from greeting_service import capture_event_tx, observe_admin_tx
+from hub_features import HUB_FEATURES
 from channel_admin_service import (
     confirm_admin_tx, finalize_join_tx, is_admin_channel_tx, note_role_update_tx, record_join_tx,
 )
@@ -1668,7 +1669,8 @@ def _accept_membership_event_tx(s, **raw: Any) -> dict[str, Any]:
                 s.flush()
         except Exception:
             logging.exception("[channel-admin] Membership observation failed")
-    if kind == "join" or track_admin:
+    capture_greetings = (kind == "join") and HUB_FEATURES.greetings
+    if capture_greetings or track_admin:
         try:
             with s.begin_nested():
                 if track_admin:
@@ -1677,7 +1679,7 @@ def _accept_membership_event_tx(s, **raw: Any) -> dict[str, Any]:
                         is_admin=new_status in {"administrator", "creator", "owner"},
                         observed_at=event_at,
                     )
-                if kind == "join":
+                if capture_greetings:
                     capture_event_tx(
                         s, source_key=f"join:{event_key}", source_kind="join",
                         channel_id=channel_id, user_tg_id=user_tg_id,
@@ -1690,7 +1692,7 @@ def _accept_membership_event_tx(s, **raw: Any) -> dict[str, Any]:
                 s.flush()
         except Exception:
             logging.exception("[greeting] Capture failed; preserving the membership inbox")
-    if kind == "join":
+    if kind == "join" and HUB_FEATURES.audience_collection:
         try:
             with s.begin_nested():
                 record_capture_tx(

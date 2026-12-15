@@ -15,6 +15,7 @@ from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from admin_audit import add_admin_audit_tx
+from hub_features import HUB_FEATURES, disabled_action_message
 from db import (
     AudienceAccount,
     AudienceLegacyImport,
@@ -56,7 +57,7 @@ def get_config_tx(s) -> dict:
     stored_mode = str(row.mode) if row is not None else "off"
     stored_filter = str(row.last_active_mode) if row is not None else "all"
     return {
-        "mode": stored_mode if stored_mode in MODES else "off",
+        "mode": stored_mode if HUB_FEATURES.audience_collection and stored_mode in MODES else "off",
         "last_active_mode": stored_filter if stored_filter in {"all", "premium"} else "all",
         "enabled_since": row.enabled_since if row is not None else None,
         "last_cleared_at": row.last_cleared_at if row is not None else None,
@@ -104,6 +105,8 @@ def legacy_import_complete() -> bool:
 
 def set_mode(mode: str, actor: object | None = None) -> dict:
     requested = str(mode or "").lower()
+    if not HUB_FEATURES.audience_collection and requested != "off":
+        raise ValueError(disabled_action_message("audience_collection"))
     if requested not in MODES and requested != "resume":
         raise ValueError("Неизвестный режим сбора")
     for attempt in range(2):
@@ -177,6 +180,8 @@ def record_capture_tx(
     received_at: datetime | None = None,
 ) -> bool:
     """Append one cheap fact; caller commits it with the Telegram source fact."""
+    if not HUB_FEATURES.audience_collection:
+        return False
     if source_kind not in {"request", "join"}:
         raise ValueError("Неизвестный тип наблюдения")
     if int(user_tg_id) <= 0:
@@ -282,6 +287,8 @@ def _apply_one(s, row: AudienceCaptureInbox) -> None:
 
 def drain_capture_batch(limit: int = 200) -> int:
     """Each account update and inbox acknowledgement commit atomically."""
+    if not HUB_FEATURES.audience_collection:
+        return 0
     processed = 0
     for _ in range(max(1, min(int(limit), 500))):
         row_id = None

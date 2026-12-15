@@ -7,3 +7,7 @@ BRAND_OVERVIEW = 'Управление заказами и аккаунтами 
 
 def brand_title(section:str)->str:
     return f'{BRAND_NAME} · {section}'
+
+
+def soft_notice(text:str)->str:
+    return f'<b>TikTok · {BRAND_NAME}</b>\n\n{text}'

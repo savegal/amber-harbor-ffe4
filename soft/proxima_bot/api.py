@@ -669,19 +669,25 @@ class Telegram:
             # Unsupported/malformed rich markup: gracefully show safe basic Telegram HTML.
             if exc.code not in (400,404):raise
             log.warning('Rich Message fallback: HTTP %d',exc.code)
-            if media_reference:
-                visible=unescape(re.sub(r'<[^>]*>','',plain_fallback))
-                fits_caption=len(visible.encode('utf-16-le'))<=2*1024
-                media={'chat_id':chat_id,kind:file_id}
-                if fits_caption:
-                    media.update(caption=plain_fallback,parse_mode='HTML')
-                    if fallback_keyboard or keyboard:media['reply_markup']=fallback_keyboard or keyboard
-                try:
-                    result=await self.call('send'+kind.capitalize(),media,**extra)
-                    if fits_caption:return result
-                except TelegramError as media_error:
-                    if media_error.code not in (400,404):raise
-            return await self.send(chat_id,plain_fallback,fallback_keyboard or keyboard)
+            return await self.send_screen(chat_id,plain_fallback,fallback_keyboard or keyboard,media_reference,**extra)
+
+    async def send_screen(self,chat_id:int,text:str,keyboard:dict|None=None,
+                          media_file:tuple[str,str]|None=None,*,photo:bytes|None=None)->dict:
+        if media_file:
+            kind,file_id=media_file
+            visible=unescape(re.sub(r'<[^>]*>','',text))
+            fits_caption=len(visible.encode('utf-16-le'))<=2*1024
+            media={'chat_id':chat_id,kind:file_id}
+            if fits_caption:
+                media.update(caption=text,parse_mode='HTML')
+                if keyboard:media['reply_markup']=keyboard
+            try:
+                extra={'photo':photo} if photo is not None else {}
+                result=await self.call('send'+kind.capitalize(),media,**extra)
+                if fits_caption:return result
+            except TelegramError as exc:
+                if exc.code not in (400,404):raise
+        return await self.send(chat_id,text,keyboard)
 
     async def answer_callback(self,callback_id:str,text:str='')->None:
         await self.call('answerCallbackQuery',{'callback_query_id':callback_id,'text':text[:180]})
@@ -696,7 +702,8 @@ class Telegram:
                                              caption=caption,protect_content=protect_content)
 
     async def upload_cover_file(self,chat_id:int,kind:str,content:bytes)->dict:
-        filename,mime={'video':('cover.mp4','video/mp4'),'animation':('cover.gif','image/gif')}[kind]
+        filename,mime={'photo':('cover.jpg','image/jpeg'),'video':('cover.mp4','video/mp4'),
+                       'animation':('cover.gif','image/gif')}[kind]
         return await self._upload_attachment(chat_id,content,filename,kind,mime)
 
     async def _upload_attachment(self,chat_id:int,content:bytes,filename:str,kind:str,mime:str,*,

@@ -11,6 +11,7 @@ from html import escape as h
 from .accounts import format_pool_line, pool_burn_warnings
 from .api import ApiError, Telegram, TelegramError
 from .message_privacy import CREDENTIAL
+from .brand import soft_notice
 
 
 log = logging.getLogger(__name__)
@@ -172,6 +173,7 @@ class ProviderAlerts:
     async def run(self)->None:
         while True:
             message, markup = await self.pending.get()
+            message = soft_notice(message)
             for attempt in range(2):
                 try:
                     if markup is not None:

@@ -31,6 +31,7 @@ import db  # noqa: E402
 import group_guard  # noqa: E402
 import group_leave  # noqa: E402
 import group_ui  # noqa: E402
+from hub_features import HUB_FEATURES  # noqa: E402
 
 NOW = datetime.now(timezone.utc)
 storage = MemoryStorage()
@@ -91,7 +92,8 @@ async def checks():
     difficult = callback(difficult_id, "too_difficult", 500)
     await group_leave.choose_leave_reason(difficult, state_for(500))
     text = difficult.message.edit_text.await_args.args[0]
-    assert "тимлиду команды" in text and "лить больше" in text and "В его интересах" in text
+    expected_contact = "тимлиду команды" if HUB_FEATURES.teamleads else "администратору команды"
+    assert expected_contact in text and "лить больше" in text and "В его интересах" in text
     await group_leave.choose_leave_reason(difficult, state_for(500))
     assert difficult.bot.send_message.await_count == 1
     assert exit_row(difficult_id).reason == "too_difficult"

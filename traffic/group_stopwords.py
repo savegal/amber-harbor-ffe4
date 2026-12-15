@@ -26,6 +26,7 @@ from texts import BTN_CANCEL
 from db import AdminNotification, TeamGroupMessageCase, TeamGroupStopWord, session
 from group_guard import get_config
 from teamlead_access import is_owner
+from utils import traffic_notice
 
 router = Router(name="team_group_stopwords")
 _PAGE = 8
@@ -504,7 +505,7 @@ async def _notify(bot, case_id: int) -> None:
         return
     for owner in sorted({int(value) for value in CFG.ADMIN_IDS}):
         try:
-            await _api(bot.send_message(owner, payload[0], parse_mode="HTML", reply_markup=payload[1],
+            await _api(bot.send_message(owner, traffic_notice(payload[0]), parse_mode="HTML", reply_markup=payload[1],
                                        link_preview_options=LinkPreviewOptions(is_disabled=True)))
         except Exception as exc:
             await asyncio.to_thread(_mark_notice_failed, case_id, owner, exc)

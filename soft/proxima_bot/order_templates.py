@@ -11,6 +11,7 @@ from .catalog import (
     MAX_FETCH_COUNT, parse_fetch_count, parse_targets, validate_reply_links,
     video_search_terms, edit_video_search_terms,
 )
+from .brand import soft_notice
 from .presentation import h, keyboard, pagination, table_html
 from .order_form import (order_fields, form_rows, parse_field, set_field, complete_order_form, edit_order_form, parse_volume_message)
 from .order_limits import FORM_LIMITS, fetch_quick_rows, volume_maximum
@@ -241,10 +242,11 @@ class LocalTemplatesMixin:
     async def notify_template_review(self,uid:int,tid:str)->None:
         review=self.db.template_review(uid,tid)
         if not review or review['state']!='pending' or self.owner(uid):return
+        route=getattr(self,'template_notice_route','tr:view')
         try:
-            await self.say(self.cfg.owner_id,'<b>Шаблон на одобрение</b>\n'+h(review['name'])+
-                           '\nАвтор · <code>'+str(uid)+'</code>',keyboard(
-                               [('▤ Проверить','tr:view:'+review['revision'],'primary')]))
+            await self.say(self.cfg.owner_id,soft_notice('<b>Шаблон на одобрение</b>\n'+h(review['name'])+
+                           '\nАвтор · <code>'+str(uid)+'</code>'),keyboard(
+                               [('▤ Проверить',route+':'+review['revision'],'primary')]))
         except TelegramError:
             pass
 

@@ -1,8 +1,10 @@
 import asyncio
 import json
 import re
+from io import BytesIO
 from unittest.mock import AsyncMock
 
+from PIL import Image
 import pytest
 
 from proxima_bot.api import ApiError, Telegram, TelegramError
@@ -206,6 +208,51 @@ def test_cover_document_is_converted_and_stale_remove_preserves_the_replacement(
                                 for button in row if button['callback_data'].startswith('home_cover:remove:'))
             await app.callback(99,{'data':current_remove})
             assert app.home_cover() is None
+        finally:
+            app.db.close()
+    asyncio.run(run())
+
+
+def test_start_home_sends_cover_and_buttons_without_requesting_live_metrics():
+    async def run():
+        app=new_app()
+        app.tg=TelegramTransport(supports_rich=False)
+        app.get_main_menu_data=AsyncMock(side_effect=AssertionError('Unexpected provider request'))
+        try:
+            app.db.conn.execute('INSERT INTO metadata VALUES (?,?)',(app.cover_key('home'),'video:start-video'))
+            await app.show_home(99,quick=True)
+            app.get_main_menu_data.assert_not_awaited()
+            method,data=app.tg.calls[0]
+            assert method=='sendVideo' and data['video']=='start-video'
+            assert any(b.get('callback_data')=='accounts' for row in data['reply_markup']['inline_keyboard'] for b in row)
+            assert all(name!='sendRichMessage' for name,_ in app.tg.calls)
+        finally:
+            app.db.close()
+    asyncio.run(run())
+
+
+def test_photo_cover_uploaded_as_document_uses_telegram_photo_and_keeps_navigation():
+    async def run():
+        app=new_app()
+        app.tg=TelegramTransport(supports_rich=False)
+        image=BytesIO()
+        Image.new('RGBA',(300,150),(180,200,180,128)).save(image,format='PNG')
+        app.tg.fetch_upload=AsyncMock(return_value=(image.getvalue(),'cover.png'))
+        app.tg.upload_cover_file=AsyncMock(return_value={'photo':[
+            {'file_id':'small-cover'},{'file_id':'full-cover'},
+        ]})
+        try:
+            await app.callback(99,{'data':'home_cover:upload:accounts'})
+            await app.handle({'message':{'chat':{'type':'private','id':99},'from':{'id':99},
+                                         'document':{'file_id':'upload','file_name':'cover.png'}}})
+            _,kind,content=app.tg.upload_cover_file.await_args.args
+            with Image.open(BytesIO(content)) as photo:
+                assert (kind,photo.format,photo.size)==('photo','JPEG',(300,150))
+            assert app.home_cover('accounts')==('photo','full-cover')
+            await app.callback(99,{'data':'accounts'})
+            method,payload=app.tg.calls[-1]
+            assert method=='sendPhoto' and payload['photo']=='full-cover'
+            assert payload['reply_markup']['inline_keyboard']
         finally:
             app.db.close()
     asyncio.run(run())

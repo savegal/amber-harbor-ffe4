@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import time
 from pathlib import Path
 from secrets import token_hex
 
@@ -38,6 +39,12 @@ class WorkspaceRegistry:
         self.database_path = database_path
         self._cipher: Fernet | None = None
         self.conn.executescript("""
+            CREATE TABLE IF NOT EXISTS hub_image_albums (
+                actor INTEGER NOT NULL, album TEXT NOT NULL, workspace TEXT NOT NULL,
+                batch_token TEXT, expires REAL NOT NULL,
+                PRIMARY KEY (actor, album)
+            );
+            CREATE INDEX IF NOT EXISTS hub_image_albums_expires ON hub_image_albums(expires);
             CREATE TABLE IF NOT EXISTS tokora_workspaces (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, env_enabled INTEGER NOT NULL DEFAULT 1
             );
@@ -287,6 +294,17 @@ class WorkspaceRegistry:
         row = self.conn.execute('SELECT workspace FROM tokora_message_routes WHERE chat_id=? AND message_id=?',
                                 (chat_id, message_id)).fetchone()
         return row[0] if row else None
+
+    def image_album(self, actor: int, album: str) -> tuple[str, str | None] | None:
+        row = self.conn.execute('SELECT workspace,batch_token FROM hub_image_albums WHERE actor=? AND album=? AND expires>?',
+                                (actor, album, time.time())).fetchone()
+        return tuple(row) if row else None
+
+    def bind_image_album(self, actor: int, album: str, workspace: str, batch_token: str | None) -> None:
+        timestamp = time.time()
+        self.conn.execute('DELETE FROM hub_image_albums WHERE expires <= ?', (timestamp,))
+        self.conn.execute('INSERT OR IGNORE INTO hub_image_albums VALUES (?,?,?,?,?)',
+                          (actor, album, workspace, batch_token, timestamp+86400))
 
     def pack_callback(self, workspace: str, callback: str) -> str:
         token = 'wc:' + hashlib.blake2s(f'{workspace}:{callback}'.encode(), digest_size=16).hexdigest()

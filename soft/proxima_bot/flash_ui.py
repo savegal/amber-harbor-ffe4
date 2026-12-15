@@ -13,6 +13,7 @@ from .flash import (FLASH_LITE_PRODUCT, FLASH_MANUAL_OFFER, FLASH_PLAN_ID, FLASH
                     FlashClient, FlashError)
 from .payments import PROXY_PACKS, PaymentError, amount_text, money
 from .personal_proxies import FILE_LIMIT, INPUT_TTL, parse_personal_proxies
+from .brand import soft_notice
 from .presentation import h, keyboard, number, pagination, rich_table
 from .proxy_console import proxy_inventory
 from .proxy_traffic import GB, format_proxy_bytes
@@ -802,7 +803,7 @@ class FlashMixin:
                 if field=='ready_notified' and order['lite_target']:
                     buttons.insert(0,('Личные прокси','ws:proxy:'+order['lite_target'],'success'))
                 try:
-                    await self.tg.send(recipient, message, keyboard(buttons))
+                    await self.tg.send(recipient, soft_notice(message), keyboard(buttons))
                 except TelegramError as exc:
                     if exc.code not in (403, 404):
                         self.db.conn.execute('UPDATE flash_orders SET retry_at=? WHERE client_id=?',

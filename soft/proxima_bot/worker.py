@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 from .accounts import account_counts,account_health_summary,check_status,summary_from_preflight,valid_task_folder
+from .updates import HubUnavailable
 from .api import ACCOUNT_FOLDER_ID,ApiError,TASK_STATE_MAP,Tokora,Telegram,read_task_slots,task_finish_pending
 from .order_images import upload_order_images, valid_order_images
 from .catalog import (TASK_EXECUTION_DEFAULTS, order_task_options, validate_feedwarm, validate_task_options, resolve_payload_targets,
@@ -18,6 +19,7 @@ from .db import (QUEUED_POOL_CHANGE, RECONCILE_HOLD_CODES, TERMINAL_STATES, UNKN
                  Store, now, payload_account_ids, remote_task_name, task_execution_limit_seconds)
 from .config import Config, TOKORA_TASK_SLOTS
 from .operations import VALID_ID
+from .brand import soft_notice
 from .presentation import h, public_system_text
 from .provider_alerts import request_diagnostic
 from .proxy_traffic import (assign_personal_proxies, ensure_proxy_workspace_idle, personal_account_has_proxy, personal_proxy_inventory,
@@ -39,6 +41,8 @@ STATUS_RETRY_SECONDS = 30
 SHORT_LINK_ATTEMPTS = 3
 SHORT_LINK_RETRY_SECONDS = 15
 FOLDER_RETRY_SECONDS = 30
+ALERT_REPEAT_SECONDS = 1800
+ALERT_RETRY_SECONDS = 60
 INVALID_TARGET_CODES = {'video_not_resolved','invalid_link','invalid_links','invalid_url',
                         'invalid_reply_link','invalid_reply_links','too_many_reply_links','link_not_resolved'}
 
@@ -97,12 +101,14 @@ def remote_only_tasks(active: list[dict], running: list[dict]) -> list[dict]:
 class Worker:
     def __init__(self,store:Store,tokora:Tokora,tg:Telegram,config:Config,
                  *, dispatch_allowed: Callable[[], bool] | None = None,
+                 member_dispatch_allowed=None,
                  report_task_error: Callable[[str,dict,dict|None],None] | None = None,
                  report_launch_error: Callable[...,None] | None = None,
                  managed_proxies: ManagedLiteProxies | None = None):
         self.store,self.tokora,self.tg,self.config=store,tokora,tg,config
         self.store.owner_id=config.owner_id
         self.dispatch_allowed = dispatch_allowed
+        self.member_dispatch_allowed = member_dispatch_allowed
         self.report_task_error = report_task_error
         self.report_launch_error = report_launch_error
         self.managed_proxies = managed_proxies
@@ -120,9 +126,9 @@ class Worker:
 
     async def alert(self, code:str,task_id:str='',detail:str='')->None:
         timestamp=time.monotonic()
-        if timestamp-self.warned.get(code,float('-inf'))<1800:return
+        if timestamp-self.warned.get(code,float('-inf'))<ALERT_REPEAT_SECONDS:return
         self.warned[code]=timestamp
-        text='<b>! Proxima Soft · Диагностика</b>\nНужна проверка · <code>'+h(public_system_text(code)[:100])+'</code>'
+        text='<b>Диагностика</b>\nНужна проверка · <code>'+h(public_system_text(code)[:100])+'</code>'
         if code=='reconcile_scope_unknown':
             text+='\n'+h(UNKNOWN_TASK_POOL)
         elif code.startswith('account_folder_mismatch'):
@@ -138,8 +144,10 @@ class Worker:
         if detail:
             text+='\n'+h(public_system_text(detail)[:250])
         if task_id:text+='\nЗаказ: <code>'+h(task_id)+'</code> · /admin'
-        try:await asyncio.wait_for(self.tg.send(self.config.owner_id,text),timeout=5)
-        except Exception:log.exception('Failed to deliver admin alert')
+        try:await asyncio.wait_for(self.tg.send(self.config.owner_id,soft_notice(text)),timeout=5)
+        except Exception:
+            self.warned[code]=time.monotonic()-ALERT_REPEAT_SECONDS+ALERT_RETRY_SECONDS
+            log.exception('Failed to deliver admin alert')
 
     async def check_proxy_balance(self)->None:
         if (not self.config.dispatch_enabled
@@ -326,6 +334,17 @@ class Worker:
             if job['error_code'] in RECONCILE_HOLD_CODES:
                 await self.alert(job['error_code'],job['task_id'])
 
+    async def member_can_launch(self, job: dict) -> bool:
+        if self.member_dispatch_allowed is None:
+            return True
+        try:
+            allowed = await self.member_dispatch_allowed(job['user_id'])
+        except HubUnavailable:
+            allowed = False
+        if not allowed:
+            self.store.defer_launch(job['task_id'], job['state'], 'hub_access_required', now()+60, {})
+        return allowed
+
     async def tick(self)->None:
         await self.refresh()
         await self.reconcile()
@@ -341,6 +360,8 @@ class Worker:
             return
         queued=self.store.next_eligible(self.config.owner_id)
         if not queued:return
+        if not await self.member_can_launch(queued):
+            return
         if not self.store.check_queued_volume(queued):return
         task_id=queued['task_id']
         previous=queued['state']
@@ -564,6 +585,8 @@ class Worker:
             if (self.store.launch_proxy_bindings(task_id) is not None
                     or set(bindings.values()) & self.managed_proxies.managed_ids(current['user_id'])):
                 proxy_bindings = bindings
+        if not await self.member_can_launch(current):
+            return
         if not self.store.claim_start(task_id,previous,self.config.owner_id,launch_payload=payload,
                                       account_versions=account_versions,max_active=local_limit,
                                       replay_scope=replay_scope,proxy_bindings=proxy_bindings):

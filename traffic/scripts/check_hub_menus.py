@@ -1,0 +1,177 @@
+"""Verify Proxima Hub navigation menus, offer shortcut, bottom keyboards, and Soft admin bridge."""
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.base import StorageKey
+from aiogram.types import Chat, Update, User
+from sqlalchemy import select
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _flat_cbs(markup) -> list[tuple[str, str]]:
+    return [
+        (btn.text, btn.callback_data)
+        for row in markup.inline_keyboard
+        for btn in row
+    ]
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+        os.environ["PROXIMA_DISABLE_DOTENV"] = "true"
+        os.environ["APP_ENV"] = "development"
+        os.environ["DATABASE_URL"] = "sqlite:///" + (Path(tmpdir) / "hub_menus.db").as_posix()
+        os.environ["BOT_TOKEN"] = "123456:TEST_TOKEN"
+        os.environ["ADMIN_IDS"] = "9001"
+        os.environ["PROXIMA_HUB_SOFT_URL"] = "http://127.0.0.1:1"
+        os.environ["PROXIMA_HUB_INTERNAL_TOKEN"] = "test-internal-hub-token"
+
+        import app
+        import db
+        import keyboards
+        from texts import BTN_MAIN_MENU
+
+        db.ensure_schema()
+
+        try:
+            with db.session() as s, s.begin():
+                owner = db.Worker(tg_id=9001, username="owner", display_name="Owner", is_approved=True, is_blocked=False, soft_access=False, last_section="traffic")
+                softy = db.Worker(tg_id=5001, username="softy", display_name="Softy", is_approved=True, is_blocked=False, soft_access=True, last_section="traffic")
+                tronly = db.Worker(tg_id=5002, username="tronly", display_name="TrOnly", is_approved=True, is_blocked=False, soft_access=False, last_section="traffic")
+                ofr = db.Offer(title="OfferHub", channel_id=-100999888, price_uah=100, description="", is_open=True)
+                s.add_all([owner, softy, tronly, ofr])
+                s.flush()
+                offer_id = int(ofr.id)
+                s.add_all([
+                    db.WorkerOfferLink(offer_id=offer_id, worker_id=int(softy.id), invite_link="https://t.me/+softlink1", link_name="Softy #1", is_active=True),
+                    db.WorkerOfferLink(offer_id=offer_id, worker_id=int(tronly.id), invite_link="https://t.me/+trlink1", link_name="TrOnly #1", is_active=True),
+                ])
+
+            with db.session() as s:
+                owner = s.scalar(select(db.Worker).where(db.Worker.tg_id == 9001))
+                softy = s.scalar(select(db.Worker).where(db.Worker.tg_id == 5001))
+                tronly = s.scalar(select(db.Worker).where(db.Worker.tg_id == 5002))
+
+                # 1. kb_main shows Soft entry only to owner & soft_access=True
+                _, kb_s = app._main_menu_view(softy)
+                _, kb_t = app._main_menu_view(tronly)
+                _, kb_o = app._main_menu_view(owner)
+                assert ("◆ TikTok · Proxima Soft", "hub:soft") in _flat_cbs(kb_s)
+                assert ("◆ TikTok · Proxima Soft", "hub:soft") in _flat_cbs(kb_o)
+                assert all(cb != "hub:soft" for _, cb in _flat_cbs(kb_t))
+
+                # 2. kb_bottom_main_menu formats
+                default_rows = [[b.text for b in row] for row in keyboards.kb_bottom_main_menu().keyboard]
+                tr_soft_rows = [[b.text for b in row] for row in keyboards.kb_bottom_main_menu(show_soft=True, in_soft=False).keyboard]
+                in_soft_rows = [[b.text for b in row] for row in keyboards.kb_bottom_main_menu(show_soft=True, in_soft=True).keyboard]
+                assert default_rows == [[BTN_MAIN_MENU]]
+                assert tr_soft_rows == [[BTN_MAIN_MENU, "◆ TikTok"]]
+                assert in_soft_rows == [[BTN_MAIN_MENU, "◆ Офферы"]]
+
+                # 3. _admin_menu_view shows hub:soft_admin ONLY to owner
+                _, adm_owner = app._admin_menu_view(9001)
+                assert ("◈ Панель владельца Soft", "hub:soft_admin") in _flat_cbs(adm_owner)
+                adm_tl = keyboards.kb_admin(permissions={"workers.view"}, show_soft_admin=True)
+                assert all(cb != "hub:soft_admin" for _, cb in _flat_cbs(adm_tl))
+
+                # 4. _render_offer_links shortcut visible only to soft_access=True / owner
+                res_s = app._render_offer_links(app.bot, softy, offer_id, force_refresh=True)
+                res_t = app._render_offer_links(app.bot, tronly, offer_id, force_refresh=True)
+                assert ("◆ Открыть Proxima Soft", "hub:soft") in _flat_cbs(res_s["kb"])
+                assert all(cb != "hub:soft" for _, cb in _flat_cbs(res_t["kb"]))
+
+            # 5. Soft batch image & wizard callbacks match Soft router filter (never lost as stale)
+            assert app._is_soft_callback_data("images:batch:comments:abc") is True
+            assert app._is_soft_callback_data("images:batch_done:tok123") is True
+            assert app._is_soft_callback_data("mo:create") is True
+            assert app._is_soft_callback_data("wt:toggle:1") is True
+
+            # 6. An old Traffic admin button returns to Traffic even from Soft.
+            async def run():
+                owner_u = User(id=9001, is_bot=False, first_name="Owner", username="owner")
+                c_msg = SimpleNamespace(chat=Chat(id=9001, type="private"), message_id=9, answer=AsyncMock(), edit_text=AsyncMock())
+                with db.session() as s, s.begin():
+                    w = s.scalar(db.select(db.Worker).where(db.Worker.tg_id == 9001))
+                    w.last_section = "soft"
+                cb_adm_soft = SimpleNamespace(id="cb_a1", data="admin", from_user=owner_u, message=c_msg, answer=AsyncMock())
+                with (
+                    patch.object(app, "_hub_open_traffic", new=AsyncMock(return_value=True)) as switch_mock,
+                    patch.object(app, "edit_panel", new=AsyncMock()) as ep_mock,
+                ):
+                    await app.cb_admin(cb_adm_soft)
+                    switch_mock.assert_awaited_once_with(cb_adm_soft, state=None, admin=True)
+                    assert ep_mock.await_count == 0
+
+                with db.session() as s, s.begin():
+                    w = s.scalar(db.select(db.Worker).where(db.Worker.tg_id == 9001))
+                    w.last_section = "traffic"
+                cb_adm_tr = SimpleNamespace(id="cb_a2", data="admin", from_user=owner_u, message=c_msg, answer=AsyncMock())
+                with (
+                    patch.object(app, "_forward_hub_event_to_soft", new=AsyncMock()) as fwd_mock,
+                    patch.object(app, "edit_panel", new=AsyncMock()) as ep_mock,
+                ):
+                    await app.cb_admin(cb_adm_tr)
+                    assert fwd_mock.await_count == 0
+                    assert ep_mock.await_count == 1
+
+                message = SimpleNamespace(from_user=owner_u, chat=Chat(id=9001, type="private"), answer=AsyncMock())
+                context = FSMContext(app.dp.storage, StorageKey(bot_id=app.bot.id, chat_id=9001, user_id=9001))
+                with (
+                    patch.object(app, "_hub_open_traffic", AsyncMock()) as traffic_menu,
+                    patch.object(app, "_hub_open_soft", AsyncMock(return_value=True)) as soft_menu,
+                    patch.object(app, "_answer_main_menu", AsyncMock()) as traffic_button_menu,
+                ):
+                    await app.cmd_menu(message, context)
+                    await app.bottom_main_menu(message, context)
+                    traffic_menu.assert_awaited_once()
+                    traffic_button_menu.assert_awaited_once()
+                    soft_menu.assert_not_awaited()
+                    app._set_worker_last_section_sync(9001, "soft")
+                    await app.cmd_menu(message, context)
+                    await app.bottom_main_menu(message, context)
+                    assert soft_menu.await_count == 2
+
+                await context.set_state(app.PayForm.usdt)
+                query = Update.model_validate({"update_id": 5000, "callback_query": {
+                    "id": "soft-form", "from": owner_u.model_dump(), "chat_instance": "private", "data": "wc:test",
+                    "message": {"message_id": 9, "date": 1700000000, "chat": {"id": 9001, "type": "private"}},
+                }})
+                text = Update.model_validate({"update_id": 5001, "message": {
+                    "message_id": 10, "date": 1700000000, "chat": {"id": 9001, "type": "private"},
+                    "from": owner_u.model_dump(), "text": "Новый ввод Soft",
+                }})
+                with patch.object(app, "_forward_update_to_soft", AsyncMock(return_value=(True, None))) as forward:
+                    assert await app._route_hub_input(query, context)
+                    assert await context.get_state() is None
+                    assert await app._route_hub_input(text, context)
+                    assert forward.await_args.args[0]["message"]["text"] == "Новый ввод Soft"
+
+                with patch.dict(os.environ, {"PROXIMA_HUB_TRAFFIC_ONLY": "1"}):
+                    owner = app._load_hub_worker(9001)
+                    assert not app._worker_can_enter(owner, "soft")
+                    assert app._resolve_hub_worker_section(owner, owner_ids=[9001]) == "traffic"
+                    for panel in (app._main_menu_view(owner), app._admin_menu_view(9001)):
+                        assert all(not cb.startswith("hub:soft") for _, cb in _flat_cbs(panel[1]))
+
+            asyncio.run(run())
+        finally:
+            db.engine.dispose()
+            asyncio.run(db.async_engine.dispose())
+
+    print("OK: Hub menus, offer shortcut, Soft callbacks, bottom keyboard, and owner admin switch verified")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

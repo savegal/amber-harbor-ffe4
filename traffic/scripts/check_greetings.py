@@ -16,6 +16,11 @@ os.environ["DATABASE_URL"] = "sqlite:///" + (Path(scratch.name) / "test.db").as_
 os.environ["APP_ENV"] = "development"
 os.environ.setdefault("BOT_TOKEN", "123456:TESTTOKEN")
 
+from dataclasses import replace
+import hub_features
+# Exercise the original feature in this isolated process.
+hub_features.HUB_FEATURES = replace(hub_features.HUB_FEATURES, greetings=True)
+
 import db  # noqa: E402
 import greeting_service as greetings  # noqa: E402
 import greeting_campaigns as campaigns  # noqa: E402

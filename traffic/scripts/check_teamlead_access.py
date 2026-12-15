@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import sys
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,6 +20,11 @@ from sqlalchemy.schema import CreateTable
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
+
+from dataclasses import replace
+import hub_features
+# Exercise the original feature in this isolated process.
+hub_features.HUB_FEATURES = replace(hub_features.HUB_FEATURES, teamleads=True)
 
 import app
 from admin_audit import add_admin_audit_tx, render_admin_audit_detail
@@ -365,11 +371,12 @@ def main() -> int:
     original_admin_ids = list(CFG.ADMIN_IDS)
     CFG.ADMIN_IDS = [OWNER_TG_ID]
     try:
-        with TemporaryDirectory(prefix="teamlead_access_") as temp_dir:
+        with TemporaryDirectory(prefix="teamlead_access_") as temp_dir, ExitStack() as cleanup:
             engine = create_engine(
                 f"sqlite:///{Path(temp_dir) / 'teamlead.sqlite3'}",
                 future=True,
             )
+            cleanup.callback(engine.dispose)
             Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
             Base.metadata.create_all(engine)
 
@@ -644,7 +651,7 @@ def main() -> int:
             finally:
                 app.session = original_session_factory
                 app.bot = original_bot
-            assert fake_bot.sent == [(TEAMLEAD_TG_ID, "current revocation")]
+                assert fake_bot.sent == [(TEAMLEAD_TG_ID, "Офферы и статистика\n\ncurrent revocation")]
             with Session() as db_session:
                 assert db_session.get(
                     WorkerNotification, stale_access_notice_id
@@ -686,7 +693,6 @@ def main() -> int:
                 )
             with Session() as db_session:
                 assert len(list(db_session.scalars(select(AdminNotification)).all())) == 2
-            engine.dispose()
 
         snapshot = {
             "worker_id": 77,

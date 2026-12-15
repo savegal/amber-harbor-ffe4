@@ -518,10 +518,10 @@ class Store(ProxyTrafficStore):
 
     def save_draft(self, uid:int, mode:str, step:str, data:dict) -> None:
         previous=self.draft(uid)
-        if mode in ORDER_SIDE_FORMS and previous:
+        if mode in ORDER_SIDE_FORMS and previous and '_return_draft' not in data:
             if previous['mode'] in ORDER_DRAFT_MODES or previous['mode']=='suspended_order':
                 data={**data,'_return_draft':{key:previous[key] for key in ('mode','step','data')}}
-            elif previous['data'].get('_return_draft') and '_return_draft' not in data:
+            elif previous['data'].get('_return_draft'):
                 data={**data,'_return_draft':previous['data']['_return_draft']}
         self.conn.execute('INSERT OR REPLACE INTO drafts VALUES (?,?,?,?,?)',(uid,mode,step,json.dumps(data,ensure_ascii=False),now()))
 
@@ -532,9 +532,11 @@ class Store(ProxyTrafficStore):
     def clear_draft(self, uid:int) -> None:
         current=self.draft(uid)
         backup=current['data'].get('_return_draft') if current else None
-        self.conn.execute('DELETE FROM drafts WHERE user_id=?',(uid,))
         if backup:
-            self.save_draft(uid,backup['mode'],backup['step'],backup['data'])
+            self.conn.execute('UPDATE drafts SET mode=?, step=?, data_json=?, updated_at=? WHERE user_id=?',
+                              (backup['mode'], backup['step'], json.dumps(backup['data'], ensure_ascii=False), now(), uid))
+        else:
+            self.conn.execute('DELETE FROM drafts WHERE user_id=?',(uid,))
 
     def queue_task(self, uid:int, name:str, kind:str, payload:dict, *, followup_source:str|None=None,
                    followup_mode:str|None=None, max_daily:int=100, max_open:int=DEFAULT_OPEN_TASKS,

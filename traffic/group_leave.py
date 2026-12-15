@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from config import CFG
 from db import TeamGroupLeave, async_session
 from group_guard import get_config
+from hub_features import HUB_FEATURES
 
 router = Router(name="team_group_leave")
 
@@ -314,8 +315,11 @@ async def choose_leave_reason(callback: CallbackQuery, state: FSMContext | None 
     text = ("Ответ не требуется. Спасибо, что были с нами."
             if reason == "skip" else f"Спасибо за ответ. Вы выбрали: {_REASON_LABELS[reason]}.")
     if reason == "too_difficult":
-        text += ("\n\nОбратитесь к тимлиду команды — он поможет разобраться и научиться лить больше. "
-                 "В его интересах помочь вам получать больше заявок.")
+        contact_label = "тимлиду" if HUB_FEATURES.teamleads else "администратору"
+        text += (
+            f"\n\nОбратитесь к {contact_label} команды — он поможет разобраться и научиться лить больше. "
+            "В его интересах помочь вам получать больше заявок."
+        )
     await callback.answer("Готово." if reason == "skip" else "Спасибо за ответ.")
     await _edit_feedback(callback, text)
     if reason != "skip" and group_id is not None:

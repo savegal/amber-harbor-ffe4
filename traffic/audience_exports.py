@@ -19,6 +19,7 @@ from sqlalchemy import select
 
 from audience_collection import legacy_import_complete_tx, visible_accounts_condition
 from db import AudienceAccount, is_sqlite_database, session
+from hub_features import HUB_FEATURES, disabled_action_message
 
 
 # The cloud Bot API accepts documents up to 50 MB. Leave upload headroom;
@@ -240,6 +241,8 @@ def build_export(
     *, origin: str = "all",
 ) -> ExportBundle:
     """Read one database snapshot and never materialize the account set."""
+    if not HUB_FEATURES.audience_collection:
+        raise ValueError(disabled_action_message("audience_collection"))
     if kind not in {"jsonl_gz", "usernames"}:
         raise ValueError("Неизвестный формат выгрузки")
     if selection not in {"all", "premium"}:

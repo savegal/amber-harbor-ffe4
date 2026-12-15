@@ -322,6 +322,13 @@ class OrderImagesMixin:
             batch['message_id'] = sent['message_id']
             self.db.save_draft(uid,'image_upload','batch',batch)
 
+    async def resume_order_image_batch(self, uid: int, draft: dict) -> None:
+        batch = draft['data']
+        sent = await self.say(uid, self.image_batch_text(batch), self.image_batch_keyboard(batch))
+        if isinstance(sent, dict) and type(sent.get('message_id')) is int:
+            batch['message_id'] = sent['message_id']
+            self.db.save_draft(uid, 'image_upload', 'batch', batch)
+
     @staticmethod
     def image_batch_keyboard(batch):
         token = batch['token']
@@ -336,18 +343,39 @@ class OrderImagesMixin:
                 f'Пропущено · {batch["rejected"]}\n\n'
                 'JPEG, PNG или WebP до 15 МиБ. Когда все файлы отправлены, нажми «Готово».')
 
-    async def receive_image_batch_file(self, uid, message, draft):
+    async def receive_bound_image(self, uid, message, token):
+        if not self.db.is_active(uid, self.cfg.owner_id):
+            return
+        current = self.db.draft(uid) or {}
+        suspended = current.get('mode') == 'suspended_order'
+        draft = current['data'].get('order', {}) if suspended else current
+        if (draft.get('mode'), draft.get('step'), (draft.get('data') or {}).get('token')) == ('image_upload', 'batch', token):
+            await self.receive_image_batch_file(uid, message, draft, suspended=suspended)
+        elif self.cfg.hub_mode:
+            await self.say(uid, 'Пачка этого альбома уже закрыта. Открой загрузку и отправь оставшиеся файлы.')
+
+    async def receive_image_batch_file(self, uid, message, draft, *, suspended=False):
         batch = draft['data']
         photos = message.get('photo') or []
         file = message.get('document') or (photos[-1] if photos else {})
         file_id, unique_id = file.get('file_id'), file.get('file_unique_id')
         entries = batch['files']
+        received_ids = batch.setdefault('received_message_ids', [])
+        message_id = message.get('message_id')
+        if type(message_id) is int and message_id in received_ids:
+            return
+        if type(message_id) is int:
+            received_ids[:] = [*received_ids[-99:], message_id]
         valid = (file_id and unique_id and len(entries)<IMAGE_LIMIT and (file.get('file_size') or 0)<=IMAGE_BYTES
                  and all(unique_id!=entry[0] and file_id!=entry[1] for entry in entries))
         if valid:
             entries.append([unique_id,file_id])
         else:
             batch['rejected'] += 1
+        if suspended:
+            order = {'mode':'image_upload','step':'batch','data':batch}
+            self.db.save_draft(uid,'suspended_order','resume',{'order':order})
+            return
         self.db.save_draft(uid,'image_upload','batch',batch)
         received = len(entries)+batch['rejected']
         if batch.get('message_id') and (received==1 or received%5==0):
@@ -483,11 +511,11 @@ class OrderImagesMixin:
             self.db.conn.execute('DELETE FROM personal_order_images WHERE user_id=? AND image_id=?',(uid,value))
             return await self.images_screen(uid,page,notice='Изображение убрано из библиотеки.')
 
-    async def receive_order_image(self, uid, message):
+    async def receive_order_image(self, uid, message, *, library_only=False):
         if not self.db.is_active(uid, self.cfg.owner_id):
             return await self.access(uid)
         draft = self.db.draft(uid)
-        if draft and draft['mode']=='image_upload' and draft['step']=='batch':
+        if not library_only and draft and draft['mode']=='image_upload' and draft['step']=='batch':
             return await self.receive_image_batch_file(uid,message,draft)
         doc = message.get('document')
         photos = message.get('photo') or []

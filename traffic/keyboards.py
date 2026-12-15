@@ -9,6 +9,7 @@ from aiogram.types import (
     KeyboardButtonRequestChat,
     ReplyKeyboardMarkup,
 )
+from hub_features import HUB_FEATURES, HubFeatures
 from texts import (
     BTN_ADMIN,
     BTN_BROADCAST,
@@ -62,13 +63,26 @@ def _button_text_with_count(
     return _button_text(f"{label} · {formatted}")
 
 
-def kb_bottom_main_menu() -> ReplyKeyboardMarkup:
+def kb_bottom_main_menu(
+    *,
+    show_soft: bool = False,
+    in_soft: bool = False,
+) -> ReplyKeyboardMarkup:
     """Persistent bottom navigation available from every bot screen."""
+    if show_soft and in_soft:
+        row = [KeyboardButton(text=BTN_MAIN_MENU), KeyboardButton(text="◆ Офферы")]
+        placeholder = "«Главное меню» или ◆ Офферы"
+    elif show_soft:
+        row = [KeyboardButton(text=BTN_MAIN_MENU), KeyboardButton(text="◆ TikTok")]
+        placeholder = "«Главное меню» или ◆ TikTok"
+    else:
+        row = [KeyboardButton(text=BTN_MAIN_MENU)]
+        placeholder = "Нажми «Главное меню»"
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=BTN_MAIN_MENU)]],
+        keyboard=[row],
         resize_keyboard=True,
         is_persistent=True,
-        input_field_placeholder="Нажми «Главное меню»",
+        input_field_placeholder=placeholder,
     )
 
 
@@ -133,6 +147,7 @@ def kb_main(
     admin_label: str | None = None,
     show_recruitment: bool = False,
     show_request_waves: bool = False,
+    show_soft: bool = False,
 ):
     """Build the worker main navigation with the primary actions first."""
     b = InlineKeyboardBuilder()
@@ -160,6 +175,8 @@ def kb_main(
         secondary_row.append(InlineKeyboardButton(text="✦ Топ", callback_data="project_top"))
     b.row(*secondary_row)
 
+    if show_soft:
+        b.row(InlineKeyboardButton(text="◆ TikTok · Proxima Soft", callback_data="hub:soft"))
     if show_request_waves:
         b.row(InlineKeyboardButton(text="📈 Волны заявок", callback_data="ca:wstart"))
     if show_recruitment:
@@ -368,6 +385,8 @@ def kb_admin(
     pending_link_requests_count: int | None = None,
     pending_payments_count: int | None = None,
     permissions: set[str] | frozenset[str] | None = None,
+    features: HubFeatures = HUB_FEATURES,
+    show_soft_admin: bool = False,
 ) -> InlineKeyboardMarkup:
     """Build the owner dashboard or a permission-filtered team-lead panel."""
     b = InlineKeyboardBuilder()
@@ -436,8 +455,12 @@ def kb_admin(
 
     # Tokens, global artwork and complete data removal never become delegated.
     if permissions is None:
-        add_row(("↓ Сбор заявок и подписчиков", "adm_audience"))
-        add_row(("◇ Приветствия", "gr:menu"))
+        if features.audience_collection:
+            add_row(("↓ Сбор заявок и подписчиков", "adm_audience"))
+        if features.greetings:
+            add_row(("◇ Приветствия", "gr:menu"))
+        else:
+            add_row(("⊘ Чёрный список", "bl:menu"))
         add_row(("◎ Группа", "tg:menu"))
         add_row(("▨ Изображения", "adm_images"), ("◎ Бот уведомлений", "adm_notifier"))
 
@@ -449,6 +472,8 @@ def kb_admin(
     add_row(*system_row)
     if permissions is None:
         add_row(("⌫ Очистка данных", "adm_memory"))
+        if show_soft_admin:
+            add_row(("◈ Панель владельца Soft", "hub:soft_admin"))
     add_row(("↻ Обновить", "admin:refresh"), (BTN_MAIN_MENU, "menu"))
     return b.as_markup()
 
@@ -488,13 +513,15 @@ def kb_select_offers(
     b.row(InlineKeyboardButton(text=BTN_MAIN_MENU, callback_data="menu"))
     return b.as_markup()
 
-def kb_approval(tg_id: int) -> InlineKeyboardMarkup:
+def kb_approval(tg_id: int, *, show_soft: bool = True) -> InlineKeyboardMarkup:
     """Клавиатура для одобрения/отклонения траффера."""
     b = InlineKeyboardBuilder()
     b.button(text="✓ Одобрить", callback_data=f"approve:{tg_id}:e:p")
+    if show_soft:
+        b.button(text="✓ Одобрить с доступом к Soft", callback_data=f"approve_soft:{tg_id}:e:p")
     b.button(text="₽ Задать ставку и одобрить", callback_data=f"approve_rate:{tg_id}:e:p")
     b.button(text="× Отклонить", callback_data=f"reject:{tg_id}:e:p")
-    b.adjust(1, 2)
+    b.adjust(*((1, 1, 2) if show_soft else (1, 2)))
     return b.as_markup()
 
 def kb_preview_actions(*, cancel_callback: str = "menu") -> InlineKeyboardMarkup:

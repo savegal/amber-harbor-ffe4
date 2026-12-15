@@ -185,9 +185,21 @@ async def checks():
                     status="automatic" if automatic else "running", content=content))
                 s.flush()
                 if automatic:
-                    s.add(ReplyCampaignAutomation(campaign_id=campaign_id, delay_seconds=60))
+                    rule = ReplyCampaignAutomation(campaign_id=campaign_id, delay_seconds=60, bindings="{}")
+                    s.add(rule)
+                else:
+                    rule = None
+            else:
+                rule = s.get(ReplyCampaignAutomation, campaign_id) if automatic else None
             sender = s.get(ReplyAccount, account)
             profile = s.get(ReplyProfile, sender.worker_id)
+            if rule is not None:
+                saved = json.loads(rule.bindings)
+                saved[str(account)] = {
+                    "worker_id": sender.worker_id, "account_id": account,
+                    "connection_id": sender.active_connection_id, "binding_revision": profile.binding_revision,
+                }
+                rule.bindings = json.dumps(saved)
             key = uuid4().hex
             s.add(ReplyOutgoing(id=key, campaign_id=campaign_id, worker_id=sender.worker_id,
                 account_id=account, peer_id=peer, connection_id=sender.active_connection_id,

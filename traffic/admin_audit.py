@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 
 from config import CFG
 from db import AdminAuditLog, AdminNotification, TeamLeadRole, Worker
+from hub_features import HUB_FEATURES
 from teamlead_access import OWNER_ONLY, current_teamlead_action_context
 from texts import BRAND_NAME
 from utils import fmt_dt, fmt_dt_short
@@ -148,24 +149,27 @@ def add_admin_audit_tx(
         160,
     )
     is_configured_owner = admin_tg_id in {int(value) for value in CFG.ADMIN_IDS}
-    context_tg_id, context_permission = current_teamlead_action_context()
-    is_teamlead_action_snapshot = bool(
-        not is_configured_owner
-        and context_tg_id == admin_tg_id
-        and context_permission not in {None, OWNER_ONLY}
-    )
-    teamlead_role = (
-        db_session.get(TeamLeadRole, int(worker.id))
-        if worker is not None and not is_configured_owner else None
-    )
-    is_active_teamlead = bool(
-        teamlead_role
-        and teamlead_role.is_active
-        and worker is not None
-        and worker.is_approved
-        and not worker.is_blocked
-    )
-    is_teamlead_action = is_active_teamlead or is_teamlead_action_snapshot
+    if HUB_FEATURES.teamleads:
+        context_tg_id, context_permission = current_teamlead_action_context()
+        is_teamlead_action_snapshot = bool(
+            not is_configured_owner
+            and context_tg_id == admin_tg_id
+            and context_permission not in {None, OWNER_ONLY}
+        )
+        teamlead_role = (
+            db_session.get(TeamLeadRole, int(worker.id))
+            if worker is not None and not is_configured_owner else None
+        )
+        is_active_teamlead = bool(
+            teamlead_role
+            and teamlead_role.is_active
+            and worker is not None
+            and worker.is_approved
+            and not worker.is_blocked
+        )
+        is_teamlead_action = is_active_teamlead or is_teamlead_action_snapshot
+    else:
+        is_teamlead_action = False
     actor_role = (
         "Владелец"
         if is_configured_owner

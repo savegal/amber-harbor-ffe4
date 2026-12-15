@@ -1,0 +1,197 @@
+"""Tests for Soft HubHttpServer auth, single-inbox UpdateInbox split, replay protection, and secrets."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import aiohttp
+
+from proxima_bot.advanced_db import ExtendedStore
+from proxima_bot.config import Config
+from proxima_bot.hub_server import HubHttpServer
+from proxima_bot.updates import UpdateInbox
+from proxima_bot.workspace_app import WorkspaceApp
+from test_workspaces import Transport, message, query
+
+
+TOKEN = "synthetic-hub-secret-for-tests-123456"
+OWNER = 99
+MEMBER = 5001
+
+
+def test_parent_dotenv_is_never_loaded(tmp_path):
+    parent = tmp_path / 'parent'
+    child = parent / 'soft_child'
+    parent.mkdir()
+    child.mkdir()
+    (parent / '.env').write_text('TOKORA_API_KEY=PARENT_POISON_KEY\nTELEGRAM_BOT_TOKEN=999:POISON\n', encoding='utf-8')
+    env = {
+        **os.environ,
+        'PYTHONPATH': str(Path(__file__).resolve().parents[1]),
+        'PROXIMA_DISABLE_DOTENV': 'false',
+    }
+    env.pop('TOKORA_API_KEY', None)
+    env.pop('PROXIMA_ENV_FILE', None)
+    # Run with CWD in child and import proxima_bot.config; parent/.env must NOT be discovered.
+    code = (
+        "import os; from proxima_bot.config import tokora_credentials; "
+        "url, key = tokora_credentials(); "
+        "assert key == '', f'Leaked parent key: {key!r}'"
+    )
+    proc = subprocess.run([sys.executable, '-c', code], cwd=str(child), env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + '\n' + proc.stderr
+
+
+def test_hub_http_auth_single_poller_replay_and_sensitive_input_redaction(tmp_path):
+    async def run():
+        db_path = str(tmp_path / 'hub_server.sqlite3')
+        transport = Transport()
+        poll_called = False
+
+        async def fail_if_polled(*_a, **_kw):
+            nonlocal poll_called
+            poll_called = True
+            raise AssertionError('Soft must never call getUpdates in hub_mode')
+
+        transport.updates = fail_if_polled
+        cfg = Config(
+            'fake', '', OWNER, database_path=db_path, dispatch_enabled=False,
+            hub_mode=True, hub_host='127.0.0.1', hub_port=0, hub_internal_token=TOKEN,
+        )
+        store = ExtendedStore(db_path)
+        store.register(MEMBER)
+        store.grant(MEMBER, 14)
+        app = WorkspaceApp(cfg, store, transport, None)
+        app.hub_entitled = lambda _: asyncio.sleep(0, result=True)
+        processed_updates = []
+        orig_handle = app.handle_chat_update
+
+        async def spy_handle(upd):
+            processed_updates.append(upd.get('update_id'))
+            return await orig_handle(upd)
+
+        app.handle_chat_update = spy_handle
+        server = HubHttpServer(app, cfg.hub_internal_token, host='127.0.0.1', port=0)
+        port = await server.start()
+        base = f'http://127.0.0.1:{port}'
+        run_task = asyncio.create_task(app.run())
+        try:
+            async with aiohttp.ClientSession() as http:
+                # 1. /healthz works unauthenticated; /internal/hub/* rejects missing/wrong token
+                async with http.get(f'{base}/healthz') as r:
+                    assert r.status == 200
+                async with http.get(f'{base}/internal/hub/health') as r:
+                    assert r.status == 401
+                async with http.get(f'{base}/internal/hub/health', headers={'X-Hub-Token': 'wrong'}) as r:
+                    assert r.status == 401
+                async with http.get(f'{base}/internal/hub/health', headers={'X-Hub-Token': TOKEN}) as r:
+                    assert r.status == 200 and (await r.json())['hub_mode'] is True
+
+                # 2. Read-only member summary returns active subscription + workspace
+                async with http.get(
+                    f'{base}/internal/hub/member/{MEMBER}',
+                    headers={'X-Hub-Token': TOKEN},
+                ) as r:
+                    assert r.status == 200
+                    summary = await r.json()
+                    assert summary['is_active'] is True
+                    assert summary['subscription_label'].startswith('до ')
+                    assert summary['workspace_label']
+
+                # 3. Spoofed / unauthorized update fails closed with 403
+                bad_upd = message(100, MEMBER, '/start')
+                bad_upd['_hub_access'] = {'tg_id': MEMBER, 'allowed': True, 'soft_access': False, 'is_approved': True, 'is_blocked': False}
+                async with http.post(
+                    f'{base}/internal/hub/update',
+                    headers={'X-Hub-Token': TOKEN},
+                    json={'update': bad_upd},
+                ) as r:
+                    assert r.status == 403
+
+                group_upd = message(105, MEMBER, '/tasks')
+                group_upd['message']['chat'] = {'id': -1001234, 'type': 'supergroup'}
+                async with http.post(
+                    f'{base}/internal/hub/update', headers={'X-Hub-Token': TOKEN},
+                    json={'update': group_upd},
+                ) as r:
+                    assert r.status == 400
+
+                # 4. Valid forwarded update executes once; replay with same update_id is ignored cleanly
+                ok_upd = message(101, MEMBER, '/tasks')
+                ok_upd['_hub_access'] = {'tg_id': MEMBER, 'allowed': True, 'soft_access': True, 'is_approved': True, 'is_blocked': False}
+                async with http.post(
+                    f'{base}/internal/hub/update',
+                    headers={'X-Hub-Token': TOKEN},
+                    json={'update': ok_upd},
+                ) as r:
+                    assert r.status == 200 and (await r.json()) == {'ok': True, 'duplicate': False}
+
+                for _ in range(30):
+                    if 101 in processed_updates:
+                        break
+                    await asyncio.sleep(0.05)
+                assert processed_updates == [101]
+
+                # Even after deletion from telegram_inbox, duplicate update_id 101 must NOT replay
+                async with http.post(
+                    f'{base}/internal/hub/update',
+                    headers={'X-Hub-Token': TOKEN},
+                    json={'update': ok_upd},
+                ) as r:
+                    assert r.status == 200 and (await r.json()) == {'ok': True, 'duplicate': True}
+                await asyncio.sleep(0.1)
+                assert processed_updates == [101]
+
+                # 5. Action open_home & open_member_profile & suspend_draft
+                async with http.post(
+                    f'{base}/internal/hub/action',
+                    headers={'X-Hub-Token': TOKEN},
+                    json={'action': 'open_home', 'tg_id': MEMBER, 'hub_access': ok_upd['_hub_access'], 'profile': {'first_name': 'Mem'}},
+                ) as r:
+                    assert r.status == 200
+                async with http.post(
+                    f'{base}/internal/hub/action',
+                    headers={'X-Hub-Token': TOKEN},
+                    json={'action': 'open_member_profile', 'owner_tg_id': OWNER, 'target_tg_id': MEMBER},
+                ) as r:
+                    assert r.status == 200
+                async with http.post(
+                    f'{base}/internal/hub/action',
+                    headers={'X-Hub-Token': TOKEN},
+                    json={'action': 'open_member_profile', 'owner_tg_id': MEMBER, 'target_tg_id': MEMBER},
+                ) as r:
+                    assert r.status == 403
+
+            assert not poll_called
+        finally:
+            run_task.cancel()
+            try:
+                await run_task
+            except asyncio.CancelledError:
+                pass
+            # Sensitive input redaction: owner Flash/Tokora token is redacted in SQLite payload & stays in RAM private_updates
+            secret_val = 'tk_SuperSecretLiveToken123456'
+            cred_upd = {
+                'update_id': 102,
+                'message': {
+                    'message_id': 102,
+                    'text': f'/key main {secret_val}',
+                    'chat': {'type': 'private', 'id': OWNER},
+                    'from': {'id': OWNER},
+                },
+            }
+            inbox = UpdateInbox(app)
+            inbox.persist_hub_update(cred_upd)
+            row = app.db.conn.execute('SELECT payload FROM telegram_inbox WHERE update_id=102').fetchone()
+            assert row is not None
+            assert secret_val not in row['payload']
+            assert 102 in inbox.private_updates
+            await server.stop()
+            await app.close()
+            store.close()
+
+    asyncio.run(run())

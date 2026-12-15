@@ -1,7 +1,9 @@
-name: admin-bot
+# Standalone Traffic only. Run the integrated project from the repository root.
+name: proxima-hub-traffic-standalone
 
 services:
   postgres:
+    profiles: [standalone]
     image: postgres:17-bookworm
     restart: unless-stopped
     shm_size: ${POSTGRES_SHM_SIZE:-256mb}
@@ -56,6 +58,7 @@ services:
         max-file: "3"
 
   bot:
+    profiles: [standalone]
     build:
       context: .
     restart: unless-stopped

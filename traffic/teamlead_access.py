@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from config import CFG
 from db import TeamLeadPermission, TeamLeadRole, Worker, session
+from hub_features import HUB_FEATURES
 
 
 OWNER_ONLY = "__owner_only__"
@@ -265,6 +266,8 @@ def load_teamlead_access(
     *,
     db_session=None,
 ) -> TeamLeadAccess | None:
+    if not HUB_FEATURES.teamleads:
+        return None
     try:
         normalized_tg_id = int(tg_id)
     except (TypeError, ValueError):
@@ -281,6 +284,8 @@ def load_teamlead_access(
 
 
 def load_worker_teamlead_access(worker_id: int, *, db_session=None) -> TeamLeadAccess | None:
+    if not HUB_FEATURES.teamleads:
+        return None
     try:
         normalized_worker_id = int(worker_id)
     except (TypeError, ValueError):
@@ -303,12 +308,16 @@ def load_worker_teamlead_access(worker_id: int, *, db_session=None) -> TeamLeadA
 
 
 def has_admin_access(tg_id: int | str | None) -> bool:
+    if not HUB_FEATURES.teamleads:
+        return is_owner(tg_id)
     return is_owner(tg_id) or load_teamlead_access(tg_id) is not None
 
 
 def permissions_for(tg_id: int | str | None) -> frozenset[str]:
     if is_owner(tg_id):
         return ALL_PERMISSIONS
+    if not HUB_FEATURES.teamleads:
+        return frozenset()
     access = load_teamlead_access(tg_id)
     return access.permissions if access is not None else frozenset()
 
@@ -316,6 +325,8 @@ def permissions_for(tg_id: int | str | None) -> frozenset[str]:
 def has_permission(tg_id: int | str | None, permission_key: str) -> bool:
     if permission_key not in ALL_PERMISSIONS:
         return False
+    if not HUB_FEATURES.teamleads:
+        return is_owner(tg_id)
     return is_owner(tg_id) or permission_key in permissions_for(tg_id)
 
 
@@ -324,6 +335,7 @@ def has_permission(tg_id: int | str | None, permission_key: str) -> bool:
 _CALLBACK_PERMISSION_BY_HEAD: dict[str, str] = {
     "ca": "channel_admins.view",
     "approve": "workers.moderate",
+    "approve_soft": "workers.moderate",
     "approve_rate": "workers.moderate",
     "approve_rate_cancel": "workers.moderate",
     "deny": "workers.moderate",

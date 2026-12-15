@@ -29,6 +29,7 @@ from db import (
     GreetingVariant, Offer, TeamLeadRole, Worker, session,
 )
 from teamlead_access import is_owner
+from hub_features import HUB_FEATURES, disabled_action_message
 
 MAX_VARIANTS = 5
 MAX_TEXT_UNITS = 3800
@@ -145,6 +146,8 @@ def capture_event_tx(
     invite_link: str | None = None, invite_code: str | None = None,
 ) -> bool:
     """Called inside the already durable request/membership inbox transaction."""
+    if not HUB_FEATURES.greetings:
+        return False
     config = s.get(GreetingConfig, 1)
     if config is None or not config.enabled:
         return False
@@ -307,6 +310,8 @@ def _variant_tx(s, config: GreetingConfig) -> GreetingVariant | None:
 @_serialized
 def claim_next() -> dict | None:
     """Choose one pending event quickly; preserve quota and content snapshots."""
+    if not HUB_FEATURES.greetings:
+        return None
     with session() as s, s.begin():
         config = _config_tx(s, lock=True)
         event = s.scalar(select(GreetingEvent).where(
@@ -370,6 +375,8 @@ def claim_next() -> dict | None:
 @_serialized
 def begin_send(event_id: int) -> dict | None:
     """Last policy check, then commit the no-blind-retry sending boundary."""
+    if not HUB_FEATURES.greetings:
+        return None
     with session() as s, s.begin():
         config = _config_tx(s, lock=True)
         event = s.scalar(select(GreetingEvent).where(GreetingEvent.id == int(event_id)).with_for_update())
@@ -506,6 +513,8 @@ def snapshot() -> dict:
 @_serialized
 def set_enabled(enabled: bool, actor_id: int, *, minutes: int | None = None,
                 expected_revision: int | None = None) -> dict:
+    if enabled and not HUB_FEATURES.greetings:
+        raise ValueError(disabled_action_message("greetings"))
     if minutes is not None and not 1 <= int(minutes) <= 525600:
         raise ValueError("Срок должен быть от 1 минуты до 1 года.")
     with session() as s, s.begin():
@@ -927,6 +936,8 @@ def export_csv_parts(directory: str | Path, *, max_bytes: int = 20_000_000) -> l
 def record_private_interaction(user_tg_id: int, username: str | None, *, kind: str = "message",
                                source_key: str | None = None) -> bool:
     """A join event alone never grants a campaign contact; a private reply does."""
+    if not HUB_FEATURES.greetings:
+        return False
     if kind not in {"message", "callback"}:
         return False
     with session() as s, s.begin():
@@ -963,6 +974,8 @@ def mark_contact_available(user_tg_id: int, available: bool, reason: str = "") -
 
 
 def is_external_recipient(user_tg_id: int) -> bool:
+    if not HUB_FEATURES.greetings:
+        return False
     with session() as s:
         user_id = int(user_tg_id)
         if user_id in {int(x) for x in CFG.ADMIN_IDS}:

@@ -21,6 +21,11 @@ os.environ["APP_ENV"] = "development"
 os.environ["BOT_TOKEN"] = "123456:TESTTOKEN"
 os.environ["ADMIN_IDS"] = "999"
 
+from dataclasses import replace
+import hub_features
+# Exercise the original feature in this isolated process.
+hub_features.HUB_FEATURES = replace(hub_features.HUB_FEATURES, audience_collection=True)
+
 import db
 import app
 import audience_collection as collection
@@ -36,7 +41,7 @@ start = datetime.now(timezone.utc) - timedelta(hours=1)
 def request(index, person, actor, minute):
     return app._enqueue_lead_ingest_once_sync(CID, f"https://t.me/+Link{actor}" if actor else "",
         f"Link{actor}" if actor else "", person, start + timedelta(minutes=minute),
-        telegram_update_id=900000 + index, username=f"Person{person}",
+        telegram_update_id=900000 + index, username=f"Person{person}", channel_title="Канал без оффера",
         is_premium=True, invite_metadata={"creator_tg_id": actor, "creator_name": f"Источник {actor}"} if actor else {})
 
 
@@ -235,6 +240,7 @@ try:
     # the durable inbox row committed, without creating a second request.
     retry_channel = CID - 1
     retry_at = start + timedelta(minutes=18)
+    svc.note_bot_access(retry_channel, BOT, True, start)
     retry_args = (retry_channel, "", "", 820001, retry_at)
     retry_kwargs = {"telegram_update_id": 990001, "channel_title": "Канал повтора"}
     retry_id, created = app._enqueue_lead_ingest_once_sync(*retry_args, **retry_kwargs)
@@ -251,6 +257,7 @@ try:
     # A replay of a pruned inbox row must commit the repaired observation even
     # when Telegram supplied no invite metadata.
     archived_channel = CID - 2
+    svc.note_bot_access(archived_channel, BOT, True, start)
     archived_user = 820002
     archived_update_id = 990002
     archived_key = app._lead_ingest_key(archived_channel, archived_user, "", "",
@@ -266,6 +273,7 @@ try:
     # A failed channel observation must leave Telegram's event unacknowledged:
     # retrying the same update then commits both the inbox and the observation.
     atomic_channel = CID - 3
+    svc.note_bot_access(atomic_channel, BOT, True, start)
     with patch.object(svc, "record_request_tx", side_effect=RuntimeError("temporary observation failure")):
         try:
             app._enqueue_lead_ingest_once_sync(atomic_channel, "", "", 820003,

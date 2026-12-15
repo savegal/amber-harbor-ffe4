@@ -73,6 +73,17 @@ def main() -> int:
                 event.remove(db.engine, "begin", set_short_lock_timeout)
         with db.engine.connect() as conn:
             print("PostgreSQL schema/idempotence OK:", conn.scalar(text("SHOW server_version")), flush=True)
+        with db.engine.begin() as conn:
+            uid = 808006
+            conn.execute(text("INSERT INTO workers (tg_id,is_approved,is_blocked,broadcast_fail_count) VALUES (:uid,TRUE,FALSE,0)"),
+                         {"uid": uid})
+            stmt = text("SELECT soft_access,soft_access_revision FROM workers WHERE tg_id=:uid")
+            assert tuple(conn.execute(stmt, {"uid": uid}).one()) == (False, 0)
+            conn.execute(text("UPDATE workers SET soft_access=TRUE WHERE tg_id=:uid"), {"uid": uid})
+            assert tuple(conn.execute(stmt, {"uid": uid}).one()) == (True, 1)
+            conn.execute(text("UPDATE workers SET is_blocked=TRUE WHERE tg_id=:uid"), {"uid": uid})
+            assert tuple(conn.execute(stmt, {"uid": uid}).one()) == (True, 2)
+            conn.execute(text("DELETE FROM workers WHERE tg_id=:uid"), {"uid": uid})
         start = datetime.now(timezone.utc) - timedelta(minutes=5)
         with db.session() as s:
             w = db.Worker(tg_id=80101, display_name="PG review", is_approved=True)

@@ -10,7 +10,7 @@ from typing import Any
 
 from .accounts import ACCOUNT_STATUS,account_counts,session_state,valid_task_folder
 from .api import ApiError,Telegram,Tokora,TelegramError,lookup_accounts
-from .brand import BRAND_NAME, brand_title
+from .brand import BRAND_NAME, brand_title, soft_notice
 from .home_cover import COVER_HTML
 from .catalog import DEFAULT_ACCOUNT_DELAY
 from .config import Config
@@ -46,6 +46,7 @@ LOCAL_ORDER_VIEWS={'all':('Все',()),'open':('Активные',OPEN_STATES),
                    'history':('История',(*TERMINAL_STATES,'unknown')),
                    'queued':('В очереди',('queued',)),'failed':('Ошибки',('failed',))}
 MAIN_MENU_KEYBOARD={'keyboard':[[{'text':MAIN_MENU_TEXT}]],'resize_keyboard':True,'is_persistent':True}
+HUB_MAIN_MENU_KEYBOARD={'keyboard':[[{'text':MAIN_MENU_TEXT},{'text':'◆ Офферы'}]],'resize_keyboard':True,'is_persistent':True}
 PUBLICATION_REPORT_KINDS = {'publish', 'keyword_reply', 'commentlike'}
 TOPUP_ORDER_MODES = {'reply': 'reply_links', 'like': 'commentlike'}
 
@@ -351,20 +352,27 @@ class BotApp:
         user=self.db.user(uid) or {}
         expiry=user.get('expires_at',0)
         term=f'\nОплаченный срок · {h(paid_term)}.' if paid_term else ''
+        home_route=getattr(self,'notification_home_route','home')
+        access_route=getattr(self,'notification_access_route','access')
         if self.db.is_active(uid,self.cfg.owner_id):
             title='🎉 Оплата прошла! Подписка активна' if paid_term else '🎉 Доступ к '+BRAND_NAME+' открыт!'
             text=f'<b>{h(title)}</b>\n\nПодписка действует до <b>{h(self.format_date(expiry))}</b>.{term}\nПриятной работы!'
-            rows=[[('Открыть главное меню','home','success')],[('Моя подписка','access',None)]]
+            rows=[[('Открыть главное меню',home_route,'success')],[('Моя подписка',access_route,None)]]
         else:
             title='Оплата подтверждена' if paid_term else 'Настройки подписки обновлены'
             text=f'<b>{title}</b>{term}\n\nПроверь текущий статус в разделе «Подписка».'
-            rows=[[('Моя подписка','access',None)]]
-        await self.say(uid,text,keyboard(*rows))
+            rows=[[('Моя подписка',access_route,None)]]
+        await self.say(uid,soft_notice(text),keyboard(*rows))
 
-    async def section_screen(self,uid,section,rich,plain,markup,*,fallback_keyboard=None):
+    def bottom_keyboard(self)->dict:
+        return HUB_MAIN_MENU_KEYBOARD if getattr(self.cfg,'hub_mode',False) else MAIN_MENU_KEYBOARD
+
+    async def section_screen(self,uid,section,rich,plain,markup,*,fallback_keyboard=None,native=False):
         if isinstance(self.tg,Telegram):
             get_cover=getattr(self,'home_cover',None)
             cover=get_cover(section) if get_cover else None
+            if native:
+                return await self.tg.send_screen(uid,plain,fallback_keyboard or markup,cover)
             if cover:
                 title,tag,body=rich.partition('</h2>')
                 media_html=COVER_HTML[cover[0]]
@@ -1027,7 +1035,7 @@ class BotApp:
         parts=text.split()
         cmd=parts[0].split('@')[0].lower()
         if cmd in ('/start','/home'):
-            if cmd=='/start':await self.say(uid,'Кнопка «Главное меню» закреплена внизу.',MAIN_MENU_KEYBOARD)
+            if cmd=='/start':await self.say(uid,'Кнопка «Главное меню» закреплена внизу.',self.bottom_keyboard())
             if cmd=='/home':self.leave_for_home(uid)
             await self.show_home(uid);return True
         if cmd=='/cancel':

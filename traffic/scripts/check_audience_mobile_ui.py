@@ -26,6 +26,11 @@ sys.path.insert(0, str(ROOT))
 def _check(url: str, scratch: Path):
     os.environ.update(DATABASE_URL=url, APP_ENV="development", ADMIN_IDS="999", BOT_TOKEN="123456:TESTTOKEN",
                       NOTIFIER_BOT_TOKEN="", LEAD_NOTIFIER_BOT_TOKEN="")
+    from dataclasses import replace
+    import hub_features
+    # Exercise the original feature in this isolated process.
+    hub_features.HUB_FEATURES = replace(hub_features.HUB_FEATURES, audience_collection=True)
+
     import db
     db.ensure_schema()
     import app
