@@ -545,8 +545,6 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             if orders[1]:shortcuts.append((f'В очереди · {number(orders[1])}','local_orders:queued:0',None))
         likes_row=[]
         if not is_owner and not member.get('blocked'):
-            if active and not self.has_order_pool(uid) and self.likes_available_for_user(uid):
-                likes_row.append(('♡ Proxima Likes · NEW','pl:intro','success'))
             if self.likes_store.user_has_wallet_activity(uid):
                 likes_row.append(('💳 Баланс Proxima Likes','pl:wallet',None))
         rows=(

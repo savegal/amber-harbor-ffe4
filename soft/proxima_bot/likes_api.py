@@ -481,8 +481,9 @@ class BoostClient:
         'timeout', 'timed out', 'try again', 'retry', 'busy', 'temporar',
         'already', 'duplicate', 'in progress', 'inprogress', 'pending', 'processing',
         'server error', 'internal', 'manual', 'administrator', 'review', 'queued',
-        'check status', 'later', 'wait',
+        'check status',
     )
+    AMBIGUOUS_ERROR_WORDS = frozenset({'later', 'wait', 'await', 'awaiting'})
 
     def __init__(self, session, *, api_url: str = BOOST_API_URL):
         self.session = session
@@ -691,7 +692,7 @@ class BoostClient:
             word_set = set(words)
             if err_code in self.DEFINITE_ADD_REJECT_TOKENS or err_low in self.DEFINITE_ADD_REJECT_TOKENS:
                 return BoostAddResult(outcome='definitely_rejected', metadata_json=meta_json, safe_reason=err_raw[:200])
-            if any(h in err_low for h in self.AMBIGUOUS_ERROR_HINTS):
+            if any(h in err_low for h in self.AMBIGUOUS_ERROR_HINTS) or any(w in self.AMBIGUOUS_ERROR_WORDS for w in word_set):
                 return BoostAddResult(outcome='unknown', metadata_json=meta_json, safe_reason=err_raw[:200])
             has_limit_word = any(
                 tok in self.DEFINITE_ADD_REJECT_TOKENS

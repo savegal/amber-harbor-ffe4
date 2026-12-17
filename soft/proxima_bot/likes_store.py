@@ -1228,16 +1228,27 @@ class LikesStore:
             self.conn.execute('SELECT * FROM likes_topups WHERE invoice_payload=?', (payload,)).fetchone()
         )
 
-    def active_open_topup_for_user(self, uid: int, network: str, cred_rev: int, amount_k: int | None = None) -> dict | None:
-        now_ts = int(time.time())
-        params: list = [int(uid), network, int(cred_rev), now_ts]
+    def active_open_topup_for_user(
+        self, uid: int, network: str, cred_rev: int, amount_k: int | None = None, *, now_ts: int | None = None,
+    ) -> dict | None:
+        ts = int(now_ts if now_ts is not None else time.time())
+        meta = self.credential_meta(int(cred_rev))
+        scope = meta['account_scope'] if meta else None
+        params: list = [int(uid), network]
+        cred_sql = (
+            " AND cred_rev IN (SELECT rev FROM likes_credentials WHERE kind='crypto_pay' AND network=? AND account_scope=?)"
+            if scope
+            else ' AND cred_rev=?'
+        )
+        params.extend([network, scope] if scope else [int(cred_rev)])
+        params.append(ts)
         amt_sql = ''
         if amount_k is not None:
             amt_sql = ' AND amount_k=?'
             params.append(int(amount_k))
         row = self.conn.execute(
             f'''SELECT * FROM likes_topups
-                WHERE user_id=? AND network=? AND cred_rev=? AND state='open'
+                WHERE user_id=? AND network=?{cred_sql} AND state='open'
                   AND (expires_at IS NULL OR expires_at > ?){amt_sql}
                 ORDER BY id DESC LIMIT 1''',
             params,
@@ -1266,15 +1277,9 @@ class LikesStore:
             if creating is not None:
                 return dict(creating), False
 
-            existing_open = self.conn.execute(
-                '''SELECT * FROM likes_topups
-                   WHERE user_id=? AND network=? AND cred_rev=? AND amount_k=? AND state='open'
-                     AND (expires_at IS NULL OR expires_at > ?)
-                   ORDER BY id DESC LIMIT 1''',
-                (int(uid), net, cred_rev, amount_k, int(now_ts)),
-            ).fetchone()
+            existing_open = self.active_open_topup_for_user(uid, net, cred_rev, amount_k=amount_k, now_ts=now_ts)
             if existing_open is not None:
-                return dict(existing_open), False
+                return existing_open, False
 
             active_open_count = int(
                 self.conn.execute(
@@ -2538,16 +2543,22 @@ class LikesStore:
             prov = 'owner_verified' if delivered is not None else order['delivered_provenance']
             if outcome == 'cancel' and delivered is None:
                 delivered = 0
+            resolved_charge = actual_charge_k if actual_charge_k is not None else order['charge_k']
+            new_max_charge = (
+                max(int(order['max_charge_k'] or 0), int(resolved_charge))
+                if resolved_charge is not None
+                else order.get('max_charge_k')
+            )
             res = self.conn.execute(
                 '''UPDATE likes_orders
                    SET state=?, settled_at=?, retained_k=?, refunded_k=?,
                        delivered=?, delivered_provenance=?,
-                       charge_k=COALESCE(?, charge_k),
+                       charge_k=?, max_charge_k=?, disputed_cancel=0,
                        settled_by=?, settle_note=?, review_reason=''
                    WHERE id=? AND state IN ('accepted', 'running', 'review', 'submission_unknown')''',
                 (
                     new_state, int(now_ts), retained_k, refunded_k,
-                    delivered, prov, actual_charge_k, int(actor_id), clean_note[:240], int(order_id),
+                    delivered, prov, resolved_charge, new_max_charge, int(actor_id), clean_note[:240], int(order_id),
                 ),
             )
             if res.rowcount != 1:

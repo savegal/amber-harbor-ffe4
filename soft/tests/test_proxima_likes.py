@@ -833,10 +833,10 @@ def test_full_worker_clickthrough_no_leaks_and_leave_for_home():
         app, boost, cp = await setup_configured_app(boost_balance='500.00', pool_for_member=False)
         worker_out_start = len(app.tg.out)
 
-        # Home without pool offers Proxima Likes · NEW
+        # Home without pool keeps main TikTok menu clean (no Proxima Likes · NEW shortcut button)
         await app.show_home(U1)
-        assert 'pl:intro' in {cb for _, cb in buttons_of(app)}
-        assert 'Proxima Likes · NEW' in ' '.join(lbl for lbl, _ in buttons_of(app))
+        assert 'pl:intro' not in {cb for _, cb in buttons_of(app)}
+        assert 'Proxima Likes · NEW' not in ' '.join(lbl for lbl, _ in buttons_of(app))
 
         # Full wizard + preset filtering when live min_qty=200 (hides 50 & 100 presets, keeps 500)
         boost.min_q = 200
@@ -2079,16 +2079,23 @@ def test_token_rotation_resolves_same_app_and_same_boost_account_without_cross_m
         cp.invoices[ext_unk_id].update({
             'status': 'paid', 'paid_asset': 'USDT', 'paid_amount': '1.05', 'paid_at': '2026-12-17T12:00:00Z',
         })
+        # Same-app token rotation preserves matching open topup reuse without duplicating invoice
+        inv_reuse_1 = await app.likes_service.create_topup_invoice(U1, 'main', 12000)
         new_cp = '12345:AA_CP_ROTATED_SAME_APP_222222222'
         active_cp['tok'] = new_cp
         await app.likes_service.verify_and_save_cp_key(new_cp, network='mainnet')
-
-        # Auto poll + creation_unknown reconciliation + manual check must all use new_cp!
+        inv_reuse_2 = await app.likes_service.create_topup_invoice(U1, 'main', 12000)
+        assert inv_reuse_2['id'] == inv_reuse_1['id']
+        # Pay reused invoice + inv_open + inv_unknown and verify poll_due_topups credits all via new_cp
+        cp.invoices[inv_reuse_1['external_invoice_id']].update({
+            'status': 'paid', 'paid_asset': 'USDT', 'paid_amount': '1.25', 'paid_at': '2026-12-17T12:00:00Z',
+        })
         app.likes_store.conn.execute('UPDATE likes_topups SET next_check_at=0')
         await app.likes_service.poll_due_topups()
         assert app.likes_store.get_topup(inv_open['id'])['state'] == 'credited'
         assert app.likes_store.get_topup(inv_unknown['id'])['state'] == 'credited'
-        assert app.likes_store.wallet_balance_k(U1) == 10000
+        assert app.likes_store.get_topup(inv_reuse_1['id'])['state'] == 'credited'
+        assert app.likes_store.wallet_balance_k(U1) == 22000
         assert app.likes_store.wallet_balance_k(U2) == 10000
 
         inv_manual = await app.likes_service.create_topup_invoice(U1, 'main', 10000)
