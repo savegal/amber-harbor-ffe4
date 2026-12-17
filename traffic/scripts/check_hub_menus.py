@@ -210,7 +210,6 @@ def main() -> int:
                         ("▤ Моя статистика", "my_stats:overview:pg:0:h"),
                         ("₽ Выплаты", "hub:funds"),
                         ("◎ Профиль", "profile"),
-                        ("? Помощь", "hub:help"),
                         ("◈ Панель владельца", "hub:owner"),
                     ]
 

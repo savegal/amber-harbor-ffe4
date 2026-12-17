@@ -45,7 +45,7 @@ def main() -> int:
     }
     assert all(
         [command.command for command in commands]
-        == ["start", "menu", "offers", "cancel", "help"]
+        == ["start", "menu", "offers", "cancel"]
         for commands, _ in fake_bot.command_calls
     )
     assert fake_bot.menu_buttons == ["commands"]

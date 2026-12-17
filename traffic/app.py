@@ -7645,7 +7645,6 @@ async def _configure_main_bot_commands(bot_obj: Bot) -> None:
         BotCommand(command="menu", description="Главное меню"),
         BotCommand(command="offers", description="Офферы и доход"),
         BotCommand(command="cancel", description="Отменить текущий ввод"),
-        BotCommand(command="help", description="Помощь"),
     ]
     # The personal button and keyboard reflect each user's TikTok access.
     for scope in (BotCommandScopeDefault(), BotCommandScopeAllPrivateChats()):
@@ -9533,8 +9532,7 @@ async def _open_hub_main_menu(target: Message | CallbackQuery, worker: Worker, s
     rows.extend([
         [InlineKeyboardButton(text="▤ Моя статистика", callback_data="my_stats:overview:pg:0:h"),
          InlineKeyboardButton(text="₽ Выплаты", callback_data="hub:funds")],
-        [InlineKeyboardButton(text="◎ Профиль", callback_data="profile"),
-         InlineKeyboardButton(text="? Помощь", callback_data="hub:help")],
+        [InlineKeyboardButton(text="◎ Профиль", callback_data="profile")],
     ])
     if is_owner(worker.tg_id):
         rows.append([InlineKeyboardButton(text="◈ Панель владельца", callback_data="hub:owner")])
