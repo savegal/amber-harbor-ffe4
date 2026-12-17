@@ -704,32 +704,59 @@ class Telegram:
             if exc.code not in (400,404):raise
             if exc.code==404:
                 self._rich_supported=False
-            log.warning('Rich Message fallback: HTTP %d',exc.code)
+            log.warning('Rich Message fallback: HTTP %d (%s)',exc.code,exc.description or exc)
             if mid and plain_edit:
                 edited=await self._try_edit(chat_id,mid,plain_edit)
                 if edited is not None:return edited
-            return await self.send_screen(chat_id,plain_fallback,fallback_markup,media_reference,**extra)
+            if media_reference:
+                sent_media = await self._send_media_screen(chat_id,plain_fallback,fallback_markup,media_reference,**extra)
+                if sent_media is not None:
+                    return sent_media
+                # Both Rich+media and plain send<Kind> rejected the saved media reference; retry Rich without cover.
+                if exc.code==400 and getattr(self,'_rich_supported',None) is not False and photo is None:
+                    stripped_html=re.sub(
+                        r'<img\s+src="tg://photo\?id=preview"\s*/?>|<video\s+src="tg://video\?id=preview"\s*></video>',
+                        '',rich_html)
+                    if stripped_html!=rich_html:
+                        retry_payload={'chat_id':chat_id,'rich_message':{'html':stripped_html,'skip_entity_detection':True}}
+                        if keyboard:retry_payload['reply_markup']=keyboard
+                        try:
+                            return await self.call('sendRichMessage',retry_payload)
+                        except TelegramError as retry_exc:
+                            if retry_exc.code not in (400,404):raise
+                            if retry_exc.code==404:
+                                self._rich_supported=False
+                            log.warning('Rich Message fallback without cover: HTTP %d (%s)',retry_exc.code,retry_exc.description or retry_exc)
+            return await self.send(chat_id,plain_fallback,fallback_markup)
 
     @staticmethod
     def _fits_caption(text:str)->bool:
         visible = unescape(re.sub(r'<[^>]*>', '', text))
         return len(visible.encode('utf-16-le')) <= 2 * 1024
 
+    async def _send_media_screen(self,chat_id:int,text:str,keyboard:dict|None,
+                                 media_file:tuple[str,str],*,photo:bytes|None=None)->dict|None:
+        kind,file_id=media_file
+        fits_caption=self._fits_caption(text)
+        media={'chat_id':chat_id,kind:file_id}
+        if fits_caption:
+            media.update(caption=text,parse_mode='HTML')
+            if keyboard:media['reply_markup']=keyboard
+        try:
+            extra={'photo':photo} if photo is not None else {}
+            result=await self.call('send'+kind.capitalize(),media,**extra)
+            if fits_caption:return result
+        except TelegramError as exc:
+            if exc.code not in (400,404):raise
+            log.warning('Media cover fallback (%s): HTTP %d (%s)',kind,exc.code,exc.description or exc)
+            return None
+        return await self.send(chat_id,text,keyboard)
+
     async def send_screen(self,chat_id:int,text:str,keyboard:dict|None=None,
                           media_file:tuple[str,str]|None=None,*,photo:bytes|None=None)->dict:
         if media_file:
-            kind,file_id=media_file
-            fits_caption=self._fits_caption(text)
-            media={'chat_id':chat_id,kind:file_id}
-            if fits_caption:
-                media.update(caption=text,parse_mode='HTML')
-                if keyboard:media['reply_markup']=keyboard
-            try:
-                extra={'photo':photo} if photo is not None else {}
-                result=await self.call('send'+kind.capitalize(),media,**extra)
-                if fits_caption:return result
-            except TelegramError as exc:
-                if exc.code not in (400,404):raise
+            sent_media = await self._send_media_screen(chat_id,text,keyboard,media_file,photo=photo)
+            if sent_media is not None:return sent_media
         return await self.send(chat_id,text,keyboard)
 
     async def answer_callback(self,callback_id:str,text:str='')->None:

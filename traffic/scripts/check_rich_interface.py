@@ -32,14 +32,31 @@ class CheckedRich(HTMLParser):
 
     def __init__(self, text):
         super().__init__(convert_charrefs=True)
-        self.stack, self.callbacks = [], []
+        self.stack, self.callbacks, self.table_cols, self.has_content = [], [], [], []
         self.feed(text)
         assert not self.stack, self.stack
+        assert not self.table_cols, self.table_cols
         assert len(text.encode("utf-16-le")) // 2 <= 32768
+
+    def _mark_content(self):
+        for i in range(len(self.has_content)):
+            self.has_content[i] = True
+
+    def handle_data(self, data):
+        if data.strip():
+            self._mark_content()
 
     def handle_starttag(self, tag, attrs):
         assert tag in self.tags, tag
         data = dict(attrs)
+        if tag in ("img", "video"):
+            self._mark_content()
+        if tag == "table":
+            self.table_cols.append([])
+        if tag == "tr" and self.table_cols:
+            self.table_cols[-1].append(0)
+        if tag in ("td", "th") and self.table_cols:
+            self.table_cols[-1][-1] += int(data.get("colspan", 1))
         if tag == "tg-button" and data.get("type") == "callback_data":
             assert len(data["data"].encode()) <= 64
             self.callbacks.append(data["data"].removeprefix("hb:"))
@@ -47,10 +64,17 @@ class CheckedRich(HTMLParser):
             assert not self.stack or self.stack[-1] != "p", "Button rows must be blocks"
         if tag not in self.void:
             self.stack.append(tag)
+            self.has_content.append(False)
 
     def handle_endtag(self, tag):
         if tag not in self.void:
             assert self.stack and self.stack.pop() == tag, (tag, self.stack)
+            non_empty = self.has_content.pop()
+            if tag == "table":
+                cols = self.table_cols.pop()
+                assert cols and max(cols) <= 20 and len(set(cols)) == 1, cols
+            if tag in ("h2", "h3", "p", "footer", "summary", "details", "blockquote", "tg-button", "td", "th", "caption"):
+                assert non_empty, f"empty <{tag}>"
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
@@ -330,6 +354,33 @@ async def checks():
         else:
             raise AssertionError("An uncertain send must not trigger a duplicate fallback")
         assert len(api.calls) == before + 1
+        api.fail_network = False
+        attempts = []
+        with patch.object(utils, "_safe_send_photo", side_effect=TelegramBadRequest(
+            method=SendMessage(chat_id=17101, text="x"), message="wrong file identifier/HTTP URL specified",
+        )):
+            orig_make_request = api.make_request
+
+            async def reject_broken_cover_rich(bot_arg, method_arg, timeout=None):
+                rm = getattr(method_arg, "rich_message", None)
+                if isinstance(rm, dict):
+                    attempts.append((method_arg.__api_method__, bool(rm.get("media"))))
+                    if rm.get("media"):
+                        raise TelegramBadRequest(method=method_arg, message="RICH_MESSAGE_DOCUMENT_INVALID")
+                return await orig_make_request(bot_arg, method_arg, timeout)
+
+            with patch.object(api, "make_request", side_effect=reject_broken_cover_rich):
+                before_calls = len(rich_calls(api))
+                await utils.edit_panel(bot, worker, panel, markup, parse_mode="HTML", message=message, photo="broken-cover-id")
+                recovered = rich_calls(api)[before_calls:]
+                assert len(recovered) == 1 and recovered[-1].rich_message.get("media") is None
+                assert await utils.reset_panel(bot, 17101, worker, panel, markup, photo="broken-cover-id") is True
+                recovered_reset = rich_calls(api)[before_calls:]
+                assert len(recovered_reset) == 2 and recovered_reset[-1].rich_message.get("media") is None
+        assert attempts == [
+            ("editMessageText", True), ("editMessageText", False),
+            ("sendRichMessage", True), ("sendRichMessage", False),
+        ]
         print("PASS complete fallback, unavailable payouts, cover media and no duplicates after network error")
 
         attack = app._md_escape('<script>" & *bad* _name_ [x](https://x)')

@@ -154,7 +154,7 @@ class LikesUI:
             tail = video_url.split('tiktok.com/', 1)[-1]
             if len(tail) <= 44:
                 return tail
-        return f'video/{canon_id}' if canon_id else video_url[:40]
+        return f'video/{canon_id}' if canon_id else (video_url[:40] or '—')
 
     def _back_target_route(self, form: dict | None) -> str:
         rt = (form or {}).get('return_target') or ''
@@ -498,7 +498,7 @@ class LikesUI:
             presets = self._filtered_qty_presets(s)
             fields = [
                 ('Видео', self._short_video_label(form['video_url'], form['canonical_video_id'])),
-                ('Автор', form['display_username']),
+                ('Автор', form['display_username'] or '—'),
                 ('Тариф', f'{rate_display(int(s["retail_rate_k"]))} за 1 000'),
             ]
             if form['quantity']:

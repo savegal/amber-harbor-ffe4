@@ -19,8 +19,9 @@ from test_release_flows import TelegramTransport
 
 class NativeRich(HTMLParser):
     """Validate the documented subset used by these screens, including callbacks."""
-    allowed={'h2','h3','p','b','i','pre','code','footer','br','hr','table','tr','td','th',
-             'details','summary','tg-button-row','tg-button','tg-time','ul','li','ol','blockquote','a'}
+    allowed={'h2','h3','p','b','i','pre','code','footer','br','hr','table','caption','tr','td','th',
+             'details','summary','tg-button-row','tg-button','tg-time','ul','li','ol','blockquote','a',
+             'img','video'}
 
     def __init__(self):
         super().__init__()
@@ -28,6 +29,22 @@ class NativeRich(HTMLParser):
         self.callbacks=set()
         self.headings=0
         self.row_buttons=[]
+        self.table_cols=[]
+        self.has_content=[]
+
+    def _mark_content(self):
+        for i in range(len(self.has_content)):
+            self.has_content[i]=True
+
+    def handle_entityref(self, name):
+        self._mark_content()
+
+    def handle_charref(self, name):
+        self._mark_content()
+
+    def handle_data(self, data):
+        if data.strip():
+            self._mark_content()
 
     def handle_starttag(self, tag, attrs):
         assert tag in self.allowed, tag
@@ -35,6 +52,10 @@ class NativeRich(HTMLParser):
         assert not any(key.startswith('on') or key in ('class','id') for key in attrs)
         if tag!='tg-button':assert 'style' not in attrs
         if tag=='h2':self.headings+=1
+        if tag in ('img','video'):self._mark_content()
+        if tag=='table':self.table_cols.append([])
+        if tag=='tr' and self.table_cols:self.table_cols[-1].append(0)
+        if tag in ('td','th') and self.table_cols:self.table_cols[-1][-1]+=int(attrs.get('colspan',1))
         if tag=='tg-button-row':self.row_buttons.append(0)
         if tag=='tg-button':
             assert attrs['type']=='callback_data'
@@ -42,11 +63,24 @@ class NativeRich(HTMLParser):
             assert 1<=len(attrs['data'].encode('utf-8'))<=64
             self.callbacks.add(attrs['data'])
             if self.row_buttons:self.row_buttons[-1]+=1
-        if tag not in ('br','hr'):self.stack.append(tag)
+        if tag not in ('br','hr','img'):
+            self.stack.append(tag)
+            self.has_content.append(False)
 
     def handle_endtag(self, tag):
+        if tag in ('br','hr','img'):return
         assert self.stack.pop()==tag
+        non_empty=self.has_content.pop()
         if tag=='tg-button-row':assert 1<=self.row_buttons.pop()<=8
+        if tag=='table':
+            cols=self.table_cols.pop()
+            assert cols and max(cols)<=20 and len(set(cols))==1, cols
+        if tag in ('h2','h3','p','footer','summary','details','blockquote','tg-button','td','th','caption'):
+            assert non_empty, f'empty <{tag}>'
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
 
 
 def validate_rich(payload):
@@ -864,6 +898,20 @@ def test_all_creation_screens_use_structured_tables_callouts_and_clean_icons():
                 await app.source_reply_field(7)
                 body_sr = app.tg.calls[-1][1]['rich_message']['html'] if rich else app.tg.calls[-1][1]['text']
                 assert ('<table' in body_sr and '<blockquote>' in body_sr) if rich else (('├' in body_sr or '└' in body_sr) and '<blockquote>' in body_sr)
+
+                # 6. Proxima Likes step screens never leave empty table cells when optional state is absent
+                if rich:
+                    from proxima_bot.rich_ui import grid_block, kv_block
+                    kv_r, _ = kv_block('Тест', ('Поле', 'Значение'), [('Пусто', ''), ('Нет', None)])
+                    gd_r, _ = grid_block('Сетка', ('A', 'B'), [('', None)])
+                    validate_rich({'rich_message': {'html': f'<h2>T</h2>{kv_r}{gd_r}', 'skip_entity_detection': True}})
+                    assert '<td>—</td>' in kv_r and '<td></td>' not in kv_r and '<td></td>' not in gd_r
+
+                    app.likes_store.save_form(7, 'main', canonical_video_id='', video_url='', normalized_username='', display_username='', quantity=None)
+                    await app.likes_ui.show_step(7, 'username')
+                    validate_rich(app.tg.calls[-1][1])
+                    await app.likes_ui.show_step(7, 'qty')
+                    validate_rich(app.tg.calls[-1][1])
         finally:
             app.db.close()
 

@@ -537,6 +537,7 @@ async def _edit_photo_panel(
     parse_mode: str = "Markdown",
     message=None,
     *,
+    fallback_panel=None,
     new_message: bool = False,
 ) -> bool:
     """Render a cover panel or its text fallback."""
@@ -549,7 +550,8 @@ async def _edit_photo_panel(
             "Photo panel omitted because its full text does not fit a Telegram caption"
         )
         result = await edit_panel(
-            bot, worker, text, reply_markup=reply_markup, parse_mode=parse_mode,
+            bot, worker, fallback_panel if fallback_panel is not None else text,
+            reply_markup=reply_markup, parse_mode=parse_mode,
             message=message, new_message=new_message,
         )
         return result is not False
@@ -636,7 +638,8 @@ async def _edit_photo_panel(
     except (TelegramBadRequest, TelegramNotFound, ValueError) as exc:
         logging.info("Interface cover rejected; rendering the text panel: %s", exc)
         result = await edit_panel(
-            bot, worker, text, reply_markup=reply_markup, parse_mode=parse_mode,
+            bot, worker, fallback_panel if fallback_panel is not None else text,
+            reply_markup=reply_markup, parse_mode=parse_mode,
             message=message, new_message=new_message,
         )
         return result is not False
@@ -675,10 +678,11 @@ async def edit_panel(
     if new_message:
         message = None
     text = rich_cover_panel(text, reply_markup, photo=photo, parse_mode=parse_mode)
-    if isinstance(text, RichPanel):
-        if await render(bot, worker, text, reply_markup, message=message, photo=photo, new_message=new_message):
+    rich_panel = text if isinstance(text, RichPanel) else None
+    if rich_panel is not None:
+        if await render(bot, worker, rich_panel, reply_markup, message=message, photo=photo, new_message=new_message):
             return
-        text = str(text)
+        text = str(rich_panel)
 
     if photo:
         return await _edit_photo_panel(
@@ -689,6 +693,7 @@ async def edit_panel(
             reply_markup=reply_markup,
             parse_mode=parse_mode,
             message=message,
+            fallback_panel=rich_panel,
             new_message=new_message,
         )
 
@@ -841,6 +846,7 @@ async def reset_panel(
 
         caption = str(panel)
         use_cover = bool(photo) and len(caption.encode("utf-16-le")) // 2 <= TELEGRAM_CAPTION_MAX_UTF16_UNITS
+        cover_rejected = False
         if use_cover:
             try:
                 sent = await _safe_send_photo(
@@ -849,7 +855,13 @@ async def reset_panel(
             except (TelegramBadRequest, TelegramNotFound, ValueError):
                 logging.info("Reset cover rejected; using the text panel")
                 use_cover = False
+                cover_rejected = True
         if not use_cover:
+            if cover_rejected and isinstance(panel, RichPanel) and await render(
+                bot, worker, panel, reply_markup, new_message=True,
+                chat_id=int(chat_id), replace_message=old_target,
+            ):
+                return True
             sent = await _safe_send_message(
                 bot, chat_id, caption, reply_markup=reply_markup, parse_mode=parse_mode,
                 disable_web_page_preview=True,

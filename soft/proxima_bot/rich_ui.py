@@ -30,7 +30,7 @@ def kv_block(
     code_values:bool=False,
 )->tuple[str,str]:
     """Render key-value parameters as a bordered Rich table and crisp tree block in plain HTML."""
-    clean=[(str(k),str(v if v is not None else '—')) for k,v in rows]
+    clean=[(str(k),str(v) if (v is not None and str(v).strip()!='') else '—') for k,v in rows]
     if not clean:
         return '',''
     rich=(f'<h3>{h(title)}</h3>' if title else '')+rich_table(headers,clean)
@@ -55,7 +55,7 @@ def grid_block(
         rich=(f'<h3>{h(title)}</h3>' if title else '')+f'<p>{h(empty)}</p>'
         plain=(f'<b>{h(title)}</b>\n' if title else '')+h(empty)
         return rich,plain
-    str_rows=[[str(c if c is not None else '—') for c in r] for r in rows]
+    str_rows=[[str(c) if (c is not None and str(c).strip()!='') else '—' for c in r] for r in rows]
     rich=(f'<h3>{h(title)}</h3>' if title else '')+rich_table(headers,str_rows)
     col_widths:list[int]=[]
     for i,hdr in enumerate(headers):

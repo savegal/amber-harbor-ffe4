@@ -101,3 +101,37 @@ def test_background_home_refresh_edits_a_cover_and_never_sends_replacement():
         assert [method for method, _ in tg.calls] == ['editMessageText', 'editMessageText']
 
     run(scenario())
+
+
+def test_stale_media_cover_logs_reason_and_keeps_rich_without_cover(caplog):
+    import logging
+
+    class StaleCoverRecorder(Recorder):
+        async def call(self, method, data, *, timeout=25, photo=None):
+            self.calls.append((method, data))
+            has_media = isinstance(data.get('rich_message'), dict) and bool(data['rich_message'].get('media'))
+            if method == 'sendRichMessage' and has_media:
+                raise TelegramError(400, 'Bad Request: RICH_MESSAGE_DOCUMENT_INVALID')
+            if method == 'sendVideo':
+                raise TelegramError(400, 'Bad Request: wrong file identifier/HTTP URL specified')
+            return {'message_id': 120, 'chat': {'id': data['chat_id']}}
+
+    async def scenario():
+        tg = StaleCoverRecorder()
+        with caplog.at_level(logging.WARNING):
+            res = await tg.rich(
+                1,
+                '<h2>TikTok</h2><video src="tg://video?id=preview"></video><p>Готово</p>',
+                'TikTok\nГотово',
+                media_file=('video', 'stale-video-id'),
+                prefer_rich=True,
+            )
+        return res, tg.calls
+
+    res, calls = run(scenario())
+    assert res['message_id'] == 120
+    assert [m for m, _ in calls] == ['sendRichMessage', 'sendVideo', 'sendRichMessage']
+    assert 'media' not in calls[-1][1]['rich_message']
+    assert '<video' not in calls[-1][1]['rich_message']['html']
+    assert 'RICH_MESSAGE_DOCUMENT_INVALID' in caplog.text
+    assert 'wrong file identifier/HTTP URL specified' in caplog.text
