@@ -7449,11 +7449,14 @@ def _main_menu_offer_state() -> tuple[int | None, int | None]:
 
 def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
     """Render the role-aware worker home screen from one exact offer snapshot."""
+    from rich_ui import RichPanel
+
     active_offers_count, active_offer_id = _main_menu_offer_state()
     owner_account = is_owner(int(worker.tg_id))
+    worker_id = getattr(worker, "id", None)
     try:
         with session() as database:
-            funnel_available = _funnel_ui.profile_status(database, getattr(worker, "id", None)) is not None
+            funnel_available = _funnel_ui.profile_status(database, worker_id) is not None
     except SQLAlchemyError:
         logging.warning("Could not load funnel access for the main menu", exc_info=True)
         funnel_available = False
@@ -7461,30 +7464,22 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
         load_teamlead_access(int(worker.tg_id))
         if HUB_FEATURES.teamleads and not owner_account else None
     )
-    lines = [
-        f"*{BTN_HUB_OFFERS}*",
-        "",
-        ("Выбери оффер и получи ссылку. Заказы доступны в кабинете TikTok."
-         if _worker_can_enter(worker, "soft") else
-         "Выбери оффер и получи свою ссылку. Здесь можно смотреть результаты и запросить выплату."),
-    ]
-    if teamlead_access is not None:
-        lines.extend([
-            "",
-            f"◇ Роль: *тимлид* · доступ *{len(teamlead_access.permissions)}/{len(TEAMLEAD_ALL_PERMISSIONS)}*",
-        ])
-    if active_offers_count == 0:
-        lines.extend(["", "*Открытых офферов пока нет*", "Результаты завершённых проектов смотри в истории."])
-    elif active_offers_count == 1:
-        lines.extend(["", "▣ Открытых офферов: *1*"])
-    elif active_offers_count is not None:
-        lines.extend(["", f"▣ Открытых офферов: *{fmt_count(active_offers_count)}*"])
-    else:
-        lines.extend(["", "▣ Открой «Офферы», чтобы посмотреть проекты."])
+    subtitle = (
+        "Выбери оффер и получи ссылку. Заказы доступны в кабинете TikTok."
+        if _worker_can_enter(worker, "soft") else
+        "Выбери оффер и получи свою ссылку. Здесь можно смотреть результаты и запросить выплату."
+    )
+    lines = [f"*{BTN_HUB_OFFERS}*", "", subtitle]
+    rich_parts = [f"<h2>{html.escape(BTN_HUB_OFFERS)}</h2>", f"<p>{html.escape(subtitle)}</p>"]
+    summary_rows: list[list[str]] = []
 
-    lines.extend(["", "Выбери раздел ниже."])
+    if teamlead_access is not None:
+        role_text = f"Тимлид · {len(teamlead_access.permissions)}/{len(TEAMLEAD_ALL_PERMISSIONS)}"
+        lines.extend(["", f"◇ Роль: *тимлид* · доступ *{len(teamlead_access.permissions)}/{len(TEAMLEAD_ALL_PERMISSIONS)}*"])
+        summary_rows.append(["Роль", f"<b>{html.escape(role_text)}</b>"])
 
     active_offer_title = None
+    offer_rate_line = None
     if active_offer_id is not None:
         with session() as database:
             offer = database.get(Offer, active_offer_id)
@@ -7492,15 +7487,88 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
                 active_offer_title = offer.title
                 subscriber = _billing_basis_of(offer) == BILLING_SUBSCRIBER
                 subscriber_rate = database.scalar(select(WorkerUnitRate.rate_cents).where(
-                    WorkerUnitRate.worker_id == worker.id, WorkerUnitRate.billing_basis == BILLING_SUBSCRIBER,
-                )) if subscriber else None
+                    WorkerUnitRate.worker_id == worker_id, WorkerUnitRate.billing_basis == BILLING_SUBSCRIBER,
+                )) if (subscriber and isinstance(worker_id, int)) else None
                 rate = _worker_offer_display_rate_cents(
                     worker, offer, owner_view=True, subscriber_rate_cents=subscriber_rate,
                 )
                 if rate is not None:
                     unit = "подписчика" if subscriber else "заявку"
-                    lines.insert(-2, f"Ставка · *{_hub_money(rate)} за {unit}*")
-    return "\n".join(lines), kb_main(
+                    offer_rate_line = f"{_hub_money(rate)} за {unit}"
+
+    offers_snapshot: tuple[int, int, dict] | None = None
+    if isinstance(worker_id, int):
+        try:
+            offers_snapshot = _hub_home_snapshot(worker_id)
+        except SQLAlchemyError:
+            logging.warning("Could not load offers summary for _main_menu_view", exc_info=True)
+
+    lines.append("")
+    if active_offers_count == 0:
+        summary_rows.append(["Открытые офферы", "<b>Нет открытых</b>"])
+        lines.extend([
+            "├ *Открытые офферы* · `Нет открытых`",
+            "└ Результаты завершённых проектов смотри в «Истории».",
+        ])
+    elif active_offers_count == 1:
+        offer_val = f"<b>1</b> · {html.escape(active_offer_title)}" if active_offer_title else "<b>1</b>"
+        summary_rows.append(["Открытые офферы", offer_val])
+        lines.append("├ ▣ Открытых офферов: *1*" + (f" · *{_md_escape(active_offer_title)}*" if active_offer_title else ""))
+    elif active_offers_count is not None:
+        cnt_text = fmt_count(active_offers_count)
+        summary_rows.append(["Открытые офферы", f"<b>{html.escape(cnt_text)}</b>"])
+        lines.append(f"├ ▣ Открытых офферов: *{cnt_text}*")
+    else:
+        summary_rows.append(["Открытые офферы", "<b>См. «Офферы»</b>"])
+        lines.append("├ ▣ Открой «Офферы», чтобы посмотреть проекты.")
+
+    if offer_rate_line:
+        summary_rows.append(["Ставка", f"<b>{html.escape(offer_rate_line)}</b>"])
+        lines.append(f"├ Ставка · *{offer_rate_line}*")
+
+    footer_notes: list[str] = []
+    if offers_snapshot is not None:
+        balance, pending, today = offers_snapshot
+        approx = "≈ " if today.get("period_exact") is False else ""
+        lead_count = int(today.get("lead_count", 0) or 0)
+        count_word = _fmt_count_with_word(lead_count, "заявка", "заявки", "заявок")
+        earned_money = _hub_money(today.get("total_earned_cents", 0))
+        balance_money = _hub_money(balance)
+        today_text = f"{approx}{count_word} · {approx}{earned_money}"
+        summary_rows.append(["Сегодня (Киев)", f"<b>{html.escape(today_text)}</b>"])
+        summary_rows.append(["К выплате", f"<b>{html.escape(balance_money)}</b>"])
+        lines.append(f"├ Сегодня · *{today_text}*")
+        if pending:
+            pending_money = _hub_money(today.get("pending_payout_cents", 0))
+            summary_rows.append(["На проверке", f"<b>{html.escape(pending_money)}</b>"])
+            lines.append(f"├ К выплате · *{balance_money}*")
+            lines.append(f"└ На проверке · *{pending_money}*")
+        else:
+            lines.append(f"└ К выплате · *{balance_money}*")
+        footer_notes.append("Сегодня — по времени Киева.")
+        if approx:
+            footer_notes.append("Отметка ≈ — примерное значение.")
+        if owner_account:
+            footer_notes.append("Начисления по цене заказчика.")
+    elif active_offers_count != 0:
+        if lines[-1].startswith("├ "):
+            lines[-1] = "└ " + lines[-1][2:]
+
+    rich_parts.append(_global_stats_table(
+        "Сводка раздела",
+        [("Показатель", "left"), ("Значение", "right")],
+        summary_rows,
+    ))
+    if active_offers_count == 0:
+        rich_parts.append(
+            "<blockquote>Открытых офферов пока нет — результаты завершённых проектов смотри в «Истории».</blockquote>"
+        )
+    footer_notes.append("Выбери раздел ниже.")
+    rich_parts.append(f"<footer>{' '.join(html.escape(note) for note in footer_notes)}</footer>")
+
+    lines.extend(["", "Выбери раздел ниже."])
+    plain_text = "\n".join(lines)
+    markup = kb_main(
         is_admin=bool(owner_account or teamlead_access is not None),
         active_offer_title=active_offer_title,
         show_project_top=_project_top_is_enabled(),
@@ -7516,6 +7584,7 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
             else "◇ Панель тимлида"
         ),
     )
+    return RichPanel(plain_text, "".join(rich_parts)), markup
 
 
 async def _edit_main_menu_panel(worker: Worker, *, message=None, new_message: bool = False) -> bool:
@@ -7620,8 +7689,25 @@ async def _answer_main_menu(
                 exc_info=True,
             )
     if not menu_sent:
+        from rich_ui import RichPanel, render
+
+        target_bot = getattr(message, "bot", None)
+        if isinstance(menu_text, RichPanel) and callable(target_bot):
+            if await render(
+                target_bot,
+                worker,
+                menu_text,
+                inline_menu,
+                chat_id=getattr(getattr(message, "chat", None), "id", None),
+                new_message=True,
+            ):
+                return True
         try:
-            menu_message = await message.answer(menu_text, reply_markup=inline_menu)
+            menu_message = await message.answer(
+                menu_text,
+                reply_markup=inline_menu,
+                parse_mode="Markdown" if isinstance(menu_text, RichPanel) else None,
+            )
             menu_sent = True
         except (TelegramNetworkError, TelegramServerError):
             raise

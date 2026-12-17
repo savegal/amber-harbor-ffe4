@@ -81,7 +81,18 @@ def main() -> int:
     assert "2.5 ₽ за заявку" in text
     assert "▣ Открытых офферов: *1*" in text
     assert "Выбери раздел ниже." in text
+    assert hasattr(text, "rich_html") and "<table bordered striped compact>" in text.rich_html
+    assert "<caption>Сводка раздела</caption>" in text.rich_html
     assert _rows(markup)[0] == [("→ Alpha", "offer_open:47:from:menu")]
+
+    # Zero-offer state renders table + helpful history blockquote cleanly
+    try:
+        app._main_menu_offer_state = lambda: (0, None)
+        zero_text, _ = app._main_menu_view(SimpleNamespace(tg_id=987654321))
+    finally:
+        app._main_menu_offer_state = original_offer_state
+    assert "Нет открытых" in zero_text and "Нет открытых" in zero_text.rich_html
+    assert "<blockquote>" in zero_text.rich_html
 
     print("OK: main-menu redesign checks passed")
     return 0
