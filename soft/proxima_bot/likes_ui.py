@@ -33,8 +33,111 @@ from .likes_store import (
     rub_display,
 )
 from .order_limits import volume_maximum
-from .presentation import h, keyboard, number, pagination
-from .rich_ui import HOME_BACK, disclosure, screen as _raw_screen
+from .presentation import h, keyboard, number, pagination, rich_table
+from .rich_ui import HOME_BACK, disclosure, screen as _raw_screen, stage_html
+
+
+def _clip(value: object, width: int) -> str:
+    txt = ' '.join(str(value if value is not None else '—').split())
+    if len(txt) <= width:
+        return txt
+    return txt[:max(1, width - 1)] + '…'
+
+
+def _kv_section(
+    title: str | None,
+    headers: tuple[str, str],
+    rows: list[tuple[str, object]],
+    *,
+    code_values: bool = False,
+) -> tuple[str, str]:
+    clean = [(str(k), str(v if v is not None else '—')) for k, v in rows]
+    rich = (f'<h3>{h(title)}</h3>' if title else '') + rich_table(headers, clean)
+    plain_lines = [f'<b>{h(title)}</b>'] if title else []
+    for idx, (k, v) in enumerate(clean):
+        branch = '└' if idx == len(clean) - 1 else '├'
+        val_html = f'<code>{h(v)}</code>' if code_values else f'<b>{h(v)}</b>'
+        plain_lines.append(f'{branch} {h(k)} · {val_html}')
+    return rich, '\n'.join(plain_lines)
+
+
+def _grid_section(
+    title: str | None,
+    headers: tuple[str, ...],
+    rows: list[tuple[object, ...]],
+    *,
+    empty: str = 'Пока записей нет.',
+    widths: tuple[int, ...] | None = None,
+) -> tuple[str, str]:
+    if not rows:
+        rich = (f'<h3>{h(title)}</h3>' if title else '') + f'<p>{h(empty)}</p>'
+        plain = (f'<b>{h(title)}</b>\n' if title else '') + h(empty)
+        return rich, plain
+    str_rows = [[str(c if c is not None else '—') for c in r] for r in rows]
+    rich = (f'<h3>{h(title)}</h3>' if title else '') + rich_table(headers, str_rows)
+    col_widths: list[int] = []
+    for i, hdr in enumerate(headers):
+        cap = widths[i] if (widths and i < len(widths)) else 18
+        w = min(cap, max([len(hdr), *(len(' '.join(r[i].split())) for r in str_rows)]))
+        col_widths.append(max(2, w))
+    clipped_rows = [[_clip(r[i], col_widths[i]) for i in range(len(headers))] for r in str_rows]
+    hdr_line = ' │ '.join(_clip(headers[i], col_widths[i]).ljust(col_widths[i]) for i in range(len(headers)))
+    sep_line = '─┼─'.join('─' * w for w in col_widths)
+    body_lines = [
+        ' │ '.join(r[i].ljust(col_widths[i]) for i in range(len(headers)))
+        for r in clipped_rows
+    ]
+    pre = '\n'.join([hdr_line, sep_line, *body_lines])
+    plain = (f'<b>{h(title)}</b>\n' if title else '') + f'<pre>{h(pre)}</pre>'
+    return rich, plain
+
+
+def _callout(text: str, *, prefix: str = '') -> tuple[str, str]:
+    lines = [ln.strip() for ln in str(text or '').split('\n') if ln.strip()]
+    if not lines:
+        return '', ''
+    if prefix and not lines[0].startswith(('⚠️', 'ℹ️', '✅', '❌', '🔑', '⏳')):
+        lines[0] = f'{prefix} {lines[0]}'
+    escaped = [h(ln) for ln in lines]
+    rich = '<blockquote>' + '<br>'.join(escaped) + '</blockquote>'
+    plain = '<blockquote>' + '\n'.join(escaped) + '</blockquote>'
+    return rich, plain
+
+
+def compose_screen(
+    title: str,
+    *,
+    subtitle: str = '',
+    stage: int | None = None,
+    blocks: list[tuple[str, str]] = (),
+    callouts: list[tuple[str, str]] = (),
+    footer: str = '',
+) -> tuple[str, str]:
+    """Build cohesive native Bot API 10.3 Rich + crisp standard Telegram HTML screens."""
+    rich_parts = [f'<h2>{h(title)}</h2>']
+    plain_parts = [f'<b>{h(title)}</b>']
+    if stage is not None:
+        rich_parts.append(stage_html(stage))
+        plain_parts.append(f'Шаг {stage} из 3')
+    if subtitle:
+        rich_parts.append(f'<p>{h(subtitle)}</p>')
+        plain_parts.append(h(subtitle))
+    for r_blk, p_blk in blocks:
+        if r_blk:
+            rich_parts.append(r_blk)
+        if p_blk:
+            plain_parts.append(p_blk)
+    for r_call, p_call in callouts:
+        if r_call:
+            rich_parts.append(r_call)
+        if p_call:
+            plain_parts.append(p_call)
+    if footer:
+        f_lines = [h(ln.strip()) for ln in footer.split('\n') if ln.strip()]
+        if f_lines:
+            rich_parts.append('<footer>' + '<br>'.join(f_lines) + '</footer>')
+            plain_parts.append('<i>' + '\n'.join(f_lines) + '</i>')
+    return ''.join(rich_parts), '\n\n'.join(plain_parts)
 
 
 def screen(title: str, items=(), *, subtitle: str = '', body: str = '', caption: str = '') -> tuple[str, str]:
@@ -44,17 +147,16 @@ def screen(title: str, items=(), *, subtitle: str = '', body: str = '', caption:
         for para in body.split('\n\n'):
             chunk = para.strip()
             if chunk:
-                if chunk.startswith(('<blockquote', '<details', '<pre')):
+                if chunk.startswith(('<blockquote', '<details', '<pre', '<table', '<h3')):
                     rich += chunk
                 else:
                     rich += '<p>' + chunk.replace('\n', '<br>') + '</p>'
-        plain_body = (
-            body.replace('<blockquote>', '').replace('</blockquote>', '')
-        )
-        plain += '\n\n' + plain_body
+        plain += '\n\n' + body
     if caption:
-        rich += '<footer>' + h(caption) + '</footer>'
-        plain += '\n\n' + h(caption)
+        lines = [h(ln.strip()) for ln in str(caption).split('\n') if ln.strip()]
+        if lines:
+            rich += '<footer>' + '<br>'.join(lines) + '</footer>'
+            plain += '\n\n<i>' + '\n'.join(lines) + '</i>'
     return rich, plain
 
 
@@ -180,6 +282,8 @@ class LikesUI:
             return True
         if self._secret_prompt and time.monotonic() <= self._secret_prompt[1]:
             return True
+        if self.store.pending_key_prompt(int(time.time())) is not None:
+            return True
         return bool(CP_TOKEN_RE.fullmatch(text))
 
     async def prompt_secret_key(self, kind: str, uid: int) -> None:
@@ -191,11 +295,12 @@ class LikesUI:
         placeholder = 'Ключ Boost API' if kind == 'boost' else 'Токен Crypto Pay'
         sent = await self.app.tg.send(
             uid,
-            prompt_text + '\nДля отмены отправь /cancel.',
+            prompt_text + '\nМожешь ответить на это сообщение или просто отправить ключ следующим сообщением.\nДля отмены отправь /cancel.',
             {'force_reply': True, 'input_field_placeholder': placeholder},
         )
         msg_id = sent.get('message_id') if isinstance(sent, dict) else None
-        self._secret_prompt = (kind, time.monotonic() + 300, msg_id)
+        self._secret_prompt = (kind, time.monotonic() + 600, msg_id)
+        self.store.set_pending_key_prompt(kind, expires_at=int(time.time()) + 600, msg_id=msg_id)
 
     async def receive_secret_key(self, uid: int, message: dict, *, kind_override: str | None = None) -> bool:
         if not self._owner(uid):
@@ -210,6 +315,7 @@ class LikesUI:
         reply = message.get('reply_to_message') or {}
         reply_text = reply.get('text') or ''
         kind = kind_override
+        pending_db = self.store.pending_key_prompt(int(time.time()))
         if not kind:
             if reply_text.startswith(BOOST_KEY_PROMPT):
                 kind = 'boost'
@@ -217,24 +323,28 @@ class LikesUI:
                 kind = 'cp'
             elif self._secret_prompt and time.monotonic() <= self._secret_prompt[1]:
                 kind = self._secret_prompt[0]
+            elif pending_db:
+                kind = pending_db['kind']
             elif CP_TOKEN_RE.fullmatch(text):
                 kind = 'cp'
         if not kind:
             self._secret_prompt = None
+            self.store.clear_pending_key_prompt()
             await self.app.tg.send(uid, 'Открой «Boost Likes → Настройки» и выбери токен заново.')
             return True
 
         self._secret_prompt = None
+        self.store.clear_pending_key_prompt()
         s = self.store.settings()
         try:
             if kind == 'boost':
                 await self.service.verify_and_save_boost_key(text)
-                await self.admin_settings(uid, notice='Токен Boost проверен и сохранён.')
+                await self.admin_settings(uid, notice='✅ Токен Boost проверен и сохранён.')
             else:
                 await self.service.verify_and_save_cp_key(text, network=s['cp_network'])
-                await self.admin_settings(uid, notice=f'Токен Crypto Pay ({s["cp_network"]}) проверен и сохранён.')
+                await self.admin_settings(uid, notice=f'✅ Токен Crypto Pay ({s["cp_network"]}) проверен и сохранён.')
         except BoostSwitchConfirmationRequired as exc:
-            enc_secret = self.store._cipher_provider().encrypt(text.encode('ascii'))
+            enc_secret = self.store._cipher_provider().encrypt(text.encode('utf-8'))
             tok_same = token_hex(6)
             tok_new = token_hex(6)
             info = exc.summary
@@ -246,15 +356,15 @@ class LikesUI:
                 'kind': 'boost_switch', 'secret_enc': enc_secret, 'same_account': False, 'expires': expires,
             }
             old_bal = rub_display(int(info['old_balance_k'])) if info.get('old_balance_k') is not None else '—'
-            fields = [
+            rows_tbl = [
                 ('Текущий аккаунт Boost', f'{info["old_scope"]} · {info["old_fingerprint"]} · {old_bal}'),
                 ('Новый токен', f'{info["new_fingerprint"]} · баланс {rub_display(int(info["new_balance_k"]))}'),
                 ('Текущие обязательства', rub_display(int(info['required_k']))),
             ]
-            rich, plain = screen(
+            rich, plain = compose_screen(
                 '⚠️ Подтверждение смены токена Boost',
-                fields,
-                body='Обнаружен другой токен Boost. Подтверди, это новый ключ от того же аккаунта или переключение на другой аккаунт.',
+                blocks=[_kv_section(None, ('Параметр', 'Значение'), rows_tbl)],
+                callouts=[_callout('Обнаружен другой токен Boost. Подтверди, это новый ключ от того же аккаунта или переключение на другой аккаунт.', prefix='ℹ️')],
             )
             await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard(
                 [('✓ Новый токен того же аккаунта', f'pl:adm:cfm:{tok_same}', 'primary')],
@@ -262,13 +372,19 @@ class LikesUI:
                 [('↶ Отмена', 'pl:adm:set', None)],
             ))
         except LikesStoreError as exc:
-            await self.admin_settings(uid, notice=str(exc))
+            # Keep pending state on failed attempt so owner can immediately re-send corrected token or cancel.
+            self._secret_prompt = (kind, time.monotonic() + 600, None)
+            self.store.set_pending_key_prompt(kind, expires_at=int(time.time()) + 600, msg_id=None)
+            await self.admin_settings(uid, notice=f'❌ Ключ {"Boost" if kind == "boost" else "Crypto Pay"} не принят: {exc}')
         return True
 
     def has_active_input(self, uid: int) -> bool:
         if uid in self._admin_drafts:
             return True
-        if self._owner(uid) and self._secret_prompt and time.monotonic() <= self._secret_prompt[1]:
+        if self._owner(uid) and (
+            (self._secret_prompt and time.monotonic() <= self._secret_prompt[1])
+            or self.store.pending_key_prompt(int(time.time())) is not None
+        ):
             return True
         form = self.store.get_form(uid, self._ws())
         return bool(form and form['awaiting_step'])
@@ -277,6 +393,7 @@ class LikesUI:
         self._admin_drafts.pop(uid, None)
         if self._owner(uid):
             self._secret_prompt = None
+            self.store.clear_pending_key_prompt()
         form = self.store.get_form(uid, self._ws())
         if form and form['awaiting_step']:
             self.store.clear_form_awaiting(uid, self._ws())
@@ -308,17 +425,23 @@ class LikesUI:
             rows.append([('♡ Proxima Soft · ссылки на комментарии', 'pl:soft', None)])
         rows.append([('↶ Новый заказ', 'create', None)])
 
-        text = (
-            '<blockquote><b>Proxima Likes · NEW</b>\n'
-            'Для одного главного комментария, который ты нашёл вручную. Укажи ссылку на видео и @username автора. '
-            'Подходит для заказов от 50 лайков. Оплата с отдельного баланса, без прокси и пула аккаунтов.</blockquote>\n\n'
-            '<blockquote><b>Proxima Soft</b>\n'
-            'Для главных комментариев и ответов по точным ссылкам. Используется настроенный пул аккаунтов и прокси.</blockquote>'
-        )
-        rich, plain = screen(
+        compare_rows = [
+            ('Цель', 'Видео + @username', 'Ссылка на комм.'),
+            ('Минимум', f'От {self.store.settings()["catalog_min_qty"]} лайков', 'Любой от 1'),
+            ('Баланс / прокси', 'Отдельный, без прокси', 'Аккаунты и прокси'),
+        ]
+        blocks = [
+            _grid_section(None, ('Критерий', 'Proxima Likes · NEW', 'Proxima Soft'), compare_rows, widths=(15, 19, 19)),
+        ]
+        callouts = [
+            _callout('Proxima Likes · NEW\nДля одного главного комментария, найденного вручную. Оплата с отдельного баланса без прокси и аккаунтов.'),
+            _callout('Proxima Soft\nДля главных комментариев и ответов по точным ссылкам. Используется настроенный пул аккаунтов и прокси.'),
+        ]
+        rich, plain = compose_screen(
             '♡ Лайки комментариев',
             subtitle='Выбери способ запуска лайков на комментарии.',
-            body=text,
+            blocks=blocks,
+            callouts=callouts,
         )
         await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
@@ -354,11 +477,8 @@ class LikesUI:
             ('Доступный баланс', rub_display(wallet_k)),
             ('Количество', f'От {min_q} до {max_q}'),
         ]
-        body = (
-            'Найди главный комментарий в TikTok. Пришли ссылку на видео и @username автора комментария.\n\n'
-            f'<blockquote>{AMBIGUITY_NOTE}</blockquote>'
-        )
         rows = []
+        callouts = []
         if ok:
             form = self.store.get_form(uid, self._ws())
             if form and form['canonical_video_id'] and form['normalized_username'] and form['quantity']:
@@ -367,7 +487,7 @@ class LikesUI:
             else:
                 rows.append([('＋ Создать заказ', 'pl:new', 'success')])
         else:
-            body = f'<b>Временно недоступно:</b> {h(err_msg)}\n\n' + body
+            callouts.append(_callout(err_msg, prefix='⚠️'))
         topup_ok, _ = self.store.can_create_invoices()
         bal_row = []
         if topup_ok:
@@ -377,7 +497,16 @@ class LikesUI:
         bal_row.append(('▤ Операции', 'pl:ledger:0', None))
         rows.append(bal_row)
         rows.append([('↶ Способ заказа', 'pl:menu', None)])
-        rich, plain = screen('♡ Proxima Likes · NEW', fields, body=body, caption=notice or POLICY_NOTE)
+        if notice:
+            callouts.append(_callout(notice, prefix='ℹ️'))
+        callouts.append(_callout(AMBIGUITY_NOTE, prefix='ℹ️'))
+        rich, plain = compose_screen(
+            '♡ Proxima Likes · NEW',
+            subtitle='Найди главный комментарий в TikTok, пришли ссылку на видео и @username автора.',
+            blocks=[_kv_section('Условия и баланс', ('Параметр', 'Значение'), fields)],
+            callouts=callouts,
+            footer=POLICY_NOTE,
+        )
         rich += disclosure('Точность и ограничения', f'<p>{h(AMBIGUITY_NOTE)}</p><p>{h(POLICY_NOTE)}</p>')
         await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
@@ -425,12 +554,15 @@ class LikesUI:
             if form['canonical_video_id']:
                 rows.append([('✓ Оставить текущее видео', 'pl:keep:video', 'primary')])
             rows.append([('↶ Назад', 'pl:intro', None), ('× Отменить', 'pl:cancel', None)])
-            rich, plain = screen(
-                '♡ Proxima Likes · 1 из 3',
-                fields,
+            rich, plain = compose_screen(
+                '♡ Proxima Likes',
+                stage=1,
                 subtitle='Материалы · Ссылка на видео',
-                body='Пришли HTTPS-ссылку на видео TikTok, под которым находится главный комментарий.\n\n<blockquote>Пример: https://www.tiktok.com/@author/video/7400000000000000001</blockquote>',
-                caption=error,
+                blocks=[_kv_section('Текущий выбор', ('Поле', 'Значение'), fields)] if fields else [],
+                callouts=[
+                    _callout('Пришли HTTPS-ссылку на видео TikTok, под которым находится главный комментарий.\nПример: https://www.tiktok.com/@author/video/7400000000000000001'),
+                    *([_callout(error, prefix='⚠️')] if error else []),
+                ],
             )
             return await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
@@ -442,12 +574,15 @@ class LikesUI:
             if form['normalized_username']:
                 rows.append([('✓ Оставить автора', 'pl:keep:username', 'primary')])
             rows.append([('↶ Назад', 'pl:step:video', None), ('× Отменить', 'pl:cancel', None)])
-            rich, plain = screen(
-                '♡ Proxima Likes · 2 из 3',
-                fields,
+            rich, plain = compose_screen(
+                '♡ Proxima Likes',
+                stage=2,
                 subtitle='Материалы · Автор комментария',
-                body='Пришли @username автора главного комментария.\n\n<blockquote>Пример: @comment_author</blockquote>',
-                caption=error,
+                blocks=[_kv_section('Текущий выбор', ('Поле', 'Значение'), fields)],
+                callouts=[
+                    _callout('Пришли @username автора главного комментария.\nПример: @comment_author'),
+                    *([_callout(error, prefix='⚠️')] if error else []),
+                ],
             )
             return await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
@@ -468,12 +603,15 @@ class LikesUI:
             if form['quantity'] and lo <= int(form['quantity']) <= hi:
                 rows.append([('✓ Оставить количество', 'pl:keep:qty', 'primary')])
             rows.append([('↶ Назад', 'pl:step:username', None), ('× Отменить', 'pl:cancel', None)])
-            rich, plain = screen(
-                '♡ Proxima Likes · 3 из 3',
-                fields,
+            rich, plain = compose_screen(
+                '♡ Proxima Likes',
+                stage=3,
                 subtitle='Объём · Количество лайков',
-                body=f'Выбери количество или введи своё целое число. Минимум — {number(lo)}, максимум — {number(hi)}.',
-                caption=error,
+                blocks=[_kv_section('Параметры заказа', ('Параметр', 'Значение'), fields, code_values=True)],
+                callouts=[
+                    _callout(f'Выбери количество или введи своё целое число. Минимум — {number(lo)}, максимум — {number(hi)}.'),
+                    *([_callout(error, prefix='⚠️')] if error else []),
+                ],
             )
             return await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
@@ -530,32 +668,33 @@ class LikesUI:
             quoted_service_id=int(s['service_id']),
             quoted_at=now_ts,
         )
-
         wallet_k = self.store.wallet_balance_k(uid)
         warnings = self.store.target_warnings_for_user(uid, form['canonical_video_id'], form['normalized_username'])
-        fields = [
+
+        params_tbl = [
             ('Способ', 'Proxima Likes'),
             ('Видео', self._short_video_label(form['video_url'], form['canonical_video_id'])),
             ('Автор комментария', form['display_username']),
             ('Лайков', number(qty)),
+        ]
+        pay_tbl = [
             ('Тариф', f'{rate_display(rate_k)} за 1 000'),
             ('К списанию', rub_display(total_k)),
             ('Текущий баланс', rub_display(wallet_k)),
+            (('После заказа', rub_display(wallet_k - total_k)) if wallet_k >= total_k else ('Не хватает', rub_display(total_k - wallet_k))),
         ]
-        if wallet_k >= total_k:
-            fields.append(('После заказа', rub_display(wallet_k - total_k)))
-        else:
-            fields.append(('Не хватает', rub_display(total_k - wallet_k)))
 
-        notes = [f'<blockquote>{AMBIGUITY_NOTE}</blockquote>']
+        callouts = []
         if warnings['ambiguous_ids']:
-            notes.insert(0, f'<blockquote>⚠️ Заказ №{warnings["ambiguous_ids"][0]} по этому комментарию ещё уточняется. Новый заказ на ту же цель временно недоступен до завершения проверки.</blockquote>')
+            callouts.append(_callout(f'Заказ №{warnings["ambiguous_ids"][0]} по этому комментарию ещё уточняется. Новый заказ на ту же цель временно недоступен до завершения проверки.', prefix='⚠️'))
         elif warnings['in_flight_ids']:
-            notes.insert(0, f'<blockquote>ℹ️ По этому видео и автору уже выполняется заказ №{warnings["in_flight_ids"][0]}.</blockquote>')
+            callouts.append(_callout(f'По этому видео и автору уже выполняется заказ №{warnings["in_flight_ids"][0]}.', prefix='ℹ️'))
         elif warnings['has_previous']:
-            notes.insert(0, '<blockquote>ℹ️ Ранее ты уже оформлял заказ на этого автора под этим видео.</blockquote>')
-        if repriced and not notice:
-            notice = f'Цена обновилась по актуальному тарифу: {rub_display(total_k)}. Проверь и подтверди заказ заново.'
+            callouts.append(_callout('Ранее ты уже оформлял заказ на этого автора под этим видео.', prefix='ℹ️'))
+        if notice or (repriced and not notice):
+            msg = notice or f'Цена обновилась по актуальному тарифу: {rub_display(total_k)}. Проверь и подтверди заказ заново.'
+            callouts.append(_callout(msg, prefix='ℹ️'))
+        callouts.append(_callout(AMBIGUITY_NOTE))
 
         rows = []
         if not warnings['ambiguous_ids']:
@@ -564,7 +703,16 @@ class LikesUI:
             else:
                 rows.append([(f'💳 Пополнить баланс · {rub_display(total_k - wallet_k)}', 'pl:topup:quote', 'primary')])
         rows.append([('✎ Изменить данные', 'pl:step:video', None), ('↶ Количество', 'pl:step:qty', None)])
-        rich, plain = screen('♡ Проверь заказ', fields, body='\n\n'.join(notes), caption=notice or POLICY_NOTE)
+        rich, plain = compose_screen(
+            '♡ Проверь заказ',
+            stage=3,
+            blocks=[
+                _kv_section('Параметры заказа', ('Параметр', 'Значение'), params_tbl),
+                _kv_section('Расчёт и баланс', ('Статья', 'Сумма'), pay_tbl, code_values=True),
+            ],
+            callouts=callouts,
+            footer=POLICY_NOTE,
+        )
         await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
     async def confirm_quote(self, uid: int, nonce: str) -> None:
@@ -701,7 +849,13 @@ class LikesUI:
             'Если планируешь несколько заказов, удобнее пополнить баланс один раз.'
             if (active and can_pay) else 'Состояние твоего баланса Proxima Likes.'
         )
-        rich, plain = screen('💳 Баланс Proxima Likes', fields, subtitle=subtitle, caption=notice)
+        callouts = [_callout(notice, prefix='ℹ️')] if notice else []
+        rich, plain = compose_screen(
+            '💳 Баланс Proxima Likes',
+            subtitle=subtitle,
+            blocks=[_kv_section('Состояние счёта', ('Счёт', 'Сумма'), fields, code_values=True)],
+            callouts=callouts,
+        )
         await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
     async def prompt_custom_topup(self, uid: int) -> None:
@@ -747,13 +901,18 @@ class LikesUI:
         form = self.store.get_form(uid, self._ws())
 
         if state == 'paid_waiting_coverage':
-            rich, plain = screen(
+            rich, plain = compose_screen(
                 '⏳ Оплата получена',
-                [('Сумма', rub), ('Оплачено', f'{row["paid_amount"]} {row["paid_asset"]}'.strip())],
-                body=(
-                    f'{rub} ждёт зачисления. Обычно это занимает до 15–30 минут. '
-                    'Ночью зачисление может занять время до утра. Сообщим, когда сумма появится на балансе.'
-                ),
+                blocks=[_kv_section('Детали платежа', ('Поле', 'Значение'), [
+                    ('К зачислению', rub),
+                    ('Оплачено', f'{row["paid_amount"]} {row["paid_asset"]}'.strip() or 'USDT'),
+                    ('Статус', 'Ждёт зачисления'),
+                ], code_values=True)],
+                callouts=[_callout(
+                    f'{rub} ждёт зачисления. Обычно это занимает до 15–30 минут.\n'
+                    'Ночью зачисление может занять время до утра. Сообщим, когда сумма появится на балансе.',
+                    prefix='ℹ️',
+                )],
             )
             return await self.app.tg.rich(
                 uid, rich, plain,
@@ -766,10 +925,13 @@ class LikesUI:
             if self._is_active_for_new_work(uid) and form and form['canonical_video_id'] and form['normalized_username'] and form['quantity']:
                 btns.append([('▶ Вернуться к заказу', 'pl:quote', 'success')])
             btns.append([('💳 Баланс', 'pl:wallet', None)])
-            rich, plain = screen(
+            rich, plain = compose_screen(
                 '✅ Баланс пополнен',
-                [('Зачислено', rub), ('Доступно', rub_display(bal_k))],
-                body=f'Зачислено {rub}. Доступно {rub_display(bal_k)}.',
+                blocks=[_kv_section('Итог зачисления', ('Показатель', 'Сумма'), [
+                    ('Зачислено', rub),
+                    ('Доступно сейчас', rub_display(bal_k)),
+                ], code_values=True)],
+                callouts=[_callout(f'Зачислено {rub}. Доступно {rub_display(bal_k)}.', prefix='✅')],
             )
             return await self.app.tg.rich(uid, rich, plain, keyboard(*btns))
 
@@ -780,23 +942,36 @@ class LikesUI:
             if self._is_active_for_new_work(uid):
                 btns.append([('＋ Создать новый счёт', 'pl:topup:quote' if (form and form['return_target'] == 'quote') else 'pl:topup:wallet', 'primary')])
             btns.append([('↶ Баланс', 'pl:wallet', None)])
-            rich, plain = screen(title, [('Сумма', rub)], subtitle=safe_sub)
+            rich, plain = compose_screen(
+                title,
+                blocks=[_kv_section('Счёт', ('Поле', 'Значение'), [
+                    ('Сумма', rub),
+                    ('Статус', TOPUP_STATE_LABELS.get(state, state)),
+                ], code_values=True)],
+                callouts=[_callout(safe_sub, prefix='ℹ️')],
+            )
             return await self.app.tg.rich(uid, rich, plain, keyboard(*btns))
 
         if state in ('review', 'refunded_external'):
             lbl = TOPUP_STATE_LABELS.get(state, state)
-            rich, plain = screen(
+            rich, plain = compose_screen(
                 f'💳 Счёт №{topup_id}',
-                [('Статус', lbl), ('Сумма', rub)],
-                subtitle='Платёж находится на дополнительной проверке. Обратись к администратору.',
+                blocks=[_kv_section('Детали счёта', ('Поле', 'Значение'), [
+                    ('Статус', lbl),
+                    ('Сумма', rub),
+                ], code_values=True)],
+                callouts=[_callout('Платёж находится на дополнительной проверке. Обратись к администратору.', prefix='ℹ️')],
             )
             return await self.app.tg.rich(uid, rich, plain, keyboard([('↶ Баланс', 'pl:wallet', None)]))
 
         if state in ('creating', 'creation_unknown') and not row['bot_invoice_url']:
-            rich, plain = screen(
+            rich, plain = compose_screen(
                 '⏳ Оформляем счёт на пополнение',
-                [('Сумма', rub), ('Статус', TOPUP_STATE_LABELS.get(state, state))],
-                body='Платёжный сервис ещё подтверждает счёт. Нажми «Проверить оплату» через несколько секунд.',
+                blocks=[_kv_section('Детали счёта', ('Поле', 'Значение'), [
+                    ('Сумма', rub),
+                    ('Статус', TOPUP_STATE_LABELS.get(state, state)),
+                ], code_values=True)],
+                callouts=[_callout('Платёжный сервис ещё подтверждает счёт. Нажми «Проверить оплату» через несколько секунд.', prefix='ℹ️')],
             )
             return await self.app.tg.rich(
                 uid, rich, plain,
@@ -813,10 +988,14 @@ class LikesUI:
             markup['inline_keyboard'].insert(
                 0, [{'text': '↗ Оплатить в Crypto Bot', 'url': row['bot_invoice_url'], 'style': 'success'}],
             )
-        rich, plain = screen(
+        rich, plain = compose_screen(
             '💳 Счёт на пополнение',
-            [('К зачислению', rub), ('Способ оплаты', 'USDT · Crypto Bot'), ('Действует до', exp_local)],
-            body=f'На баланс поступит {rub}. Оплата в USDT через Crypto Bot. Счёт действует до {exp_local}.',
+            blocks=[_kv_section('Параметры оплаты', ('Поле', 'Значение'), [
+                ('К зачислению', rub),
+                ('Способ оплаты', 'USDT · Crypto Bot'),
+                ('Действует до', exp_local),
+            ])],
+            callouts=[_callout(f'На баланс поступит {rub}. Оплата в USDT через Crypto Bot. Счёт действует до {exp_local}.', prefix='ℹ️')],
         )
         await self.app.tg.rich(uid, rich, plain, markup)
 
@@ -824,20 +1003,24 @@ class LikesUI:
         if self._is_blocked(uid):
             return await self.app.access(uid)
         items, more = self.store.list_ledger(uid, limit=10, offset=page * 10)
-        lines = []
+        tbl_rows = []
         for item in items:
             sign = '+' if int(item['delta_k']) > 0 else ''
             dt = self._fmt_time(item['created_at'])
             klabel = LEDGER_KIND_LABELS.get(item['kind'], item['kind'])
-            lines.append(
-                f'• <b>{sign}{rub_display(int(item["delta_k"]))}</b> · {h(klabel)} · '
-                f'{dt} · баланс {rub_display(int(item["resulting_available_k"]))}'
-            )
-        body = '\n'.join(lines) if lines else 'Операций по балансу пока нет.'
+            tbl_rows.append((
+                dt[:5] + dt[10:],
+                klabel,
+                f'{sign}{rub_display(int(item["delta_k"]))}',
+                rub_display(int(item['resulting_available_k'])),
+            ))
         nav = pagination('pl:ledger:', page, more)
         rows = [nav] if nav else []
         rows.append([('↶ Баланс', 'pl:wallet', None)])
-        rich, plain = screen('Операции по балансу', body=body)
+        rich, plain = compose_screen(
+            '▤ Операции по балансу',
+            blocks=[_grid_section(None, ('Дата', 'Операция', 'Сумма', 'Баланс'), tbl_rows, empty='Операций по балансу пока нет.', widths=(11, 16, 11, 10))],
+        )
         await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
     async def render_user_order(self, uid: int, order_id: int, *, view: str = 'all', page: int = 0, refresh: bool = False) -> None:
@@ -860,11 +1043,13 @@ class LikesUI:
         else:
             deliv_text = '—'
         refund_text = rub_display(int(order['refunded_k'])) if int(order['refunded_k']) > 0 else '—'
-        fields = [
+        order_tbl = [
             ('Способ', 'Proxima Likes'),
             ('Статус', status_label),
             ('Автор', order['display_username']),
             ('Видео', self._short_video_label(order['video_url'], order['canonical_video_id'])),
+        ]
+        pay_tbl = [
             ('Заказано', f'{number(int(order["quantity"]))} лайков'),
             ('По данным сервиса', deliv_text),
             ('Сумма заказа', rub_display(int(order['total_k']))),
@@ -879,7 +1064,14 @@ class LikesUI:
             f'bot_tasks:{page}' if self._owner(uid) else (f'tasks_page:{page}' if page else 'tasks')
         )
         rows.append([('↶ Мои заказы', back_cb, None)])
-        rich, plain = screen(f'♡ Заказ №{order_id}', fields, subtitle=self._fmt_time(order['created_at']))
+        rich, plain = compose_screen(
+            f'♡ Заказ №{order_id}',
+            subtitle=f'Создан: {self._fmt_time(order["created_at"])}',
+            blocks=[
+                _kv_section('Параметры заказа', ('Параметр', 'Значение'), order_tbl),
+                _kv_section('Выполнение и оплата', ('Показатель', 'Итог'), pay_tbl, code_values=True),
+            ],
+        )
         await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
     # ---- Worker Text Input ----
@@ -969,27 +1161,33 @@ class LikesUI:
         if not self._owner(uid):
             return
         self._admin_drafts.pop(uid, None)
+        self._secret_prompt = None
+        self.store.clear_pending_key_prompt()
         s = self.store.settings()
         cov = self.store.coverage_summary()
         bal_str = 'Не проверен'
         if cov['balance_k'] is not None:
-            bal_str = f'{rub_display(cov["balance_k"])} · проверен {self._fmt_time(cov["balance_checked_at"])}'
+            bal_str = f'{rub_display(cov["balance_k"])} · {self._fmt_time(cov["balance_checked_at"])}'
             if cov['balance_stale']:
                 bal_str += ' (устарел)'
 
-        fields = [
+        res_rows = [
             ('Баланс Boost', bal_str),
-            ('Доступно на балансах траферов', rub_display(cov['available_liability_k'])),
-            ('Зарезервировано в заказах', rub_display(cov['reserved_liability_k'])),
+            ('На балансах траферов', rub_display(cov['available_liability_k'])),
+            ('В бронях заказов', rub_display(cov['reserved_liability_k'])),
             ('Нужно держать на Boost', rub_display(cov['required_provider_k'])),
             ('Свободный резерв', rub_display(cov['free_coverage_k'])),
-            ('Оплачено, ждёт зачисления', f'{rub_display(cov["pending_topups_k"])} · {cov["pending_topups_count"]} плат.'),
-            ('Не хватает для всех зачислений', rub_display(cov['pending_shortage_k'])),
-            ('Цена траферу', f'{rate_display(int(s["retail_rate_k"]))} / 1 000'),
-            ('Тариф Boost', f'{rate_display(int(s["catalog_supplier_rate_k"]))} / 1 000' if s['catalog_supplier_rate_k'] else 'Не проверен'),
         ]
         if cov['unresolved_exposure_k'] > 0:
-            fields.append(('В отправке / неизвестно (бюджет)', rub_display(cov['unresolved_exposure_k'])))
+            res_rows.append(('В отправке / сверке', rub_display(cov['unresolved_exposure_k'])))
+
+        rate_rows = [
+            ('Ждут зачисления', f'{rub_display(cov["pending_topups_k"])} · {cov["pending_topups_count"]} плат.'),
+            ('Не хватает для зачисл.', rub_display(cov['pending_shortage_k'])),
+            ('Цена траферу', f'{rate_display(int(s["retail_rate_k"]))} / 1 000'),
+            ('Тариф Boost', f'{rate_display(int(s["catalog_supplier_rate_k"]))} / 1 000' if s['catalog_supplier_rate_k'] else 'Не проверен'),
+            ('Приём заказов', 'Включён' if s['enabled'] else 'Приостановлен'),
+        ]
 
         warnings = []
         if cov['current_shortage_k'] > 0:
@@ -999,9 +1197,15 @@ class LikesUI:
         if not cov['allocation_ready']:
             warnings.append('⚠️ Баланс Boost не проверен. Автозачисление ждёт сверки.')
         if s['balance_error']:
-            warnings.append(f'⚠️ Последняя ошибка Boost: {h(s["balance_error"])}')
+            warnings.append(f'⚠️ Последняя ошибка Boost: {s["balance_error"]}')
         if self.store.margin_requires_ack(s):
             warnings.append('⚠️ Розничная цена не превышает тариф Boost. Подтверди маржу в настройках.')
+
+        callouts = []
+        if warnings:
+            callouts.append(_callout('\n'.join(warnings)))
+        if notice:
+            callouts.append(_callout(notice, prefix='ℹ️'))
 
         rows = [
             [('Заказы', 'pl:adm:orders:all:0', 'primary'), ('Пополнения', 'pl:adm:topups:waiting:0', None)],
@@ -1009,13 +1213,22 @@ class LikesUI:
             [('Настройки', 'pl:adm:set', None), ('↻ Проверить баланс', 'pl:adm:refresh', None)],
             [('↶ Панель TikTok', 'admin', None)],
         ]
-        rich, plain = screen('♡ Boost Likes', fields, body='\n'.join(warnings), caption=notice)
+        rich, plain = compose_screen(
+            '♡ Boost Likes',
+            blocks=[
+                _kv_section('Баланс и резерв', ('Показатель', 'Сумма'), res_rows, code_values=True),
+                _kv_section('Пополнения и тарифы', ('Параметр', 'Значение'), rate_rows, code_values=True),
+            ],
+            callouts=callouts,
+        )
         await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard(*rows))
 
     async def admin_orders(self, uid: int, *, flt: str = 'all', page: int = 0, user_id: int | None = None) -> None:
         if not self._owner(uid):
             return
         self._admin_drafts.pop(uid, None)
+        self._secret_prompt = None
+        self.store.clear_pending_key_prompt()
         items, more = self.store.list_orders(user_id=user_id, owner_filter=flt, limit=10, offset=page * 10)
         if user_id is not None:
             rows = []
@@ -1027,21 +1240,26 @@ class LikesUI:
             rows = [flt_row[:3], flt_row[3:]]
             nav_prefix = f'pl:adm:orders:{flt}:'
             back_btn = ('↶ Boost Likes', 'pl:adm:dash', None)
-            title = 'Заказы Boost Likes'
-        lines = []
+            title = '▤ Заказы Boost Likes'
+        tbl_rows = []
         for it in items:
             st_label = ORDER_STATUS_LABELS.get(it['state'], it['state'])
             w_label = self.service._worker_label(int(it['user_id']))
-            lines.append(
-                f'• №{it["id"]} · {h(w_label)} · {h(it["display_username"])} · '
-                f'{number(int(it["quantity"]))} · {rub_display(int(it["total_k"]))} · {h(st_label)}'
-            )
+            tbl_rows.append((
+                f'№{it["id"]}',
+                f'{w_label} · {it["display_username"]}',
+                f'{number(int(it["quantity"]))} · {rub_display(int(it["total_k"]))}',
+                st_label,
+            ))
             rows.append([(f'№{it["id"]} · {it["display_username"]} · {st_label}', f'pl:adm:o:{it["id"]}:{flt}:{page}', None)])
         nav = pagination(nav_prefix, page, more)
         if nav:
             rows.append(nav)
         rows.append([back_btn])
-        rich, plain = screen(title, body='\n'.join(lines) or 'Заказов в этом фильтре нет.')
+        rich, plain = compose_screen(
+            title,
+            blocks=[_grid_section(None, ('№', 'Трафер · Автор', 'Кол-во / ₽', 'Статус'), tbl_rows, empty='Заказов в этом фильтре нет.', widths=(5, 13, 11, 10))],
+        )
         await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard(*rows))
 
     async def admin_order_detail(self, uid: int, order_id: int, *, flt: str = 'all', page: int = 0, notice: str = '') -> None:
@@ -1054,7 +1272,7 @@ class LikesUI:
         worker_label = self.service._worker_label(int(order['user_id']))
         deliv_str = '—'
         if order['delivered'] is not None:
-            tag = 'API' if order['delivered_provenance'] == 'reported' else ('аудит' if order['delivered_provenance'] == 'owner_verified' else '≈ оценка по статусу')
+            tag = 'API' if order['delivered_provenance'] == 'reported' else ('аудит' if order['delivered_provenance'] == 'owner_verified' else '≈ оценка')
             deliv_str = f'{number(int(order["delivered"]))} ({tag})'
         if order['charge_k'] is not None:
             cost_str = f'{rub_display(int(order["charge_k"]))} (факт)'
@@ -1073,23 +1291,30 @@ class LikesUI:
         if int(order['refunded_k']) > 0:
             price_ref += f' · возврат {rub_display(int(order["refunded_k"]))}'
 
-        fields = [
+        order_rows = [
             ('Локальный №', str(order['id'])),
-            ('Трафер и Telegram ID', f'{worker_label} · {order["user_id"]}'),
-            ('Дата и статус', f'{self._fmt_time(order["created_at"])} · {ORDER_STATUS_LABELS.get(order["state"], order["state"])}'),
-            ('Видео и @username', f'{self._short_video_label(order["video_url"], order["canonical_video_id"])} · {order["display_username"]}'),
+            ('Трафер и ID', f'{worker_label} · {order["user_id"]}'),
+            ('Создан', self._fmt_time(order['created_at'])),
+            ('Статус', ORDER_STATUS_LABELS.get(order['state'], order['state'])),
+            ('Видео', self._short_video_label(order['video_url'], order['canonical_video_id'])),
+            ('Автор', order['display_username']),
+        ]
+        fin_rows = [
             ('Запрошено', number(int(order['quantity']))),
-            ('Подтверждено API / оценка', deliv_str),
+            ('Подтверждено API', deliv_str),
             ('Цена и возврат', price_ref),
             ('Внешний ID', str(order['external_id']) if order['external_id'] is not None else '—'),
             ('Стоимость Boost', cost_str),
             ('Маржа', margin_str),
             ('Последняя сверка', self._fmt_time(order['last_checked_at'])),
         ]
+        callouts = []
         if order['review_reason'] or order['last_error']:
-            fields.append(('Причина / заметка', order['review_reason'] or order['last_error']))
+            callouts.append(_callout(f'Причина / заметка: {order["review_reason"] or order["last_error"]}', prefix='⚠️'))
         if order['settle_note']:
-            fields.append(('Решение аудита', order['settle_note']))
+            callouts.append(_callout(f'Решение аудита: {order["settle_note"]}', prefix='ℹ️'))
+        if notice:
+            callouts.append(_callout(notice, prefix='ℹ️'))
 
         rows = []
         st = order['state']
@@ -1100,7 +1325,14 @@ class LikesUI:
         if st in ('reserved', 'waiting_supplier_balance'):
             rows.append([('× Отменить и вернуть', f'pl:adm:ocxl:{order_id}:{flt}:{page}', 'danger')])
         rows.append([('↶ Заказы', f'pl:adm:orders:{flt}:{page}', None)])
-        rich, plain = screen(f'Заказ Boost Likes №{order_id}', fields, caption=notice)
+        rich, plain = compose_screen(
+            f'♡ Заказ Boost Likes №{order_id}',
+            blocks=[
+                _kv_section('Параметры заказа', ('Поле', 'Значение'), order_rows),
+                _kv_section('Выполнение и расчёт', ('Показатель', 'Итог'), fin_rows, code_values=True),
+            ],
+            callouts=callouts,
+        )
         await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard(*rows))
 
     async def admin_order_review_menu(self, uid: int, order_id: int, flt: str = 'all', page: int = 0) -> None:
@@ -1118,10 +1350,14 @@ class LikesUI:
             rows.append([('◐ Закрыть частично', f'pl:adm:ores:{order_id}:partial', None)])
             rows.append([('× Закрыть с полным возвратом', f'pl:adm:ores:{order_id}:cancel', 'danger')])
         rows.append([('↶ К заказу', f'pl:adm:o:{order_id}:{flt}:{page}', None)])
-        rich, plain = screen(
+        rich, plain = compose_screen(
             f'Сверка заказа №{order_id}',
-            [('Статус', ORDER_STATUS_LABELS.get(order['state'], order['state'])), ('Сумма', rub_display(int(order['total_k'])))],
-            body='Все финансовые решения требуют явного подтверждения и комментария аудита.',
+            blocks=[_kv_section('Сводка заказа', ('Поле', 'Значение'), [
+                ('Статус', ORDER_STATUS_LABELS.get(order['state'], order['state'])),
+                ('Сумма', rub_display(int(order['total_k']))),
+                ('Внешний ID', str(order['external_id']) if order['external_id'] is not None else '—'),
+            ], code_values=True)],
+            callouts=[_callout('Все финансовые решения требуют явного подтверждения и комментария аудита.', prefix='⚠️')],
         )
         await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard(*rows))
 
@@ -1129,6 +1365,8 @@ class LikesUI:
         if not self._owner(uid):
             return
         self._admin_drafts.pop(uid, None)
+        self._secret_prompt = None
+        self.store.clear_pending_key_prompt()
         items, more = self.store.list_topups(filter_key=flt, user_id=user_id, limit=10, offset=page * 10)
         if user_id is not None:
             rows = []
@@ -1140,15 +1378,18 @@ class LikesUI:
             rows = [flt_row[:3], flt_row[3:]]
             nav_prefix = f'pl:adm:topups:{flt}:'
             back_row = [('↶ Boost Likes', 'pl:adm:dash', None)]
-            title = 'Пополнения Proxima Likes'
-        lines = []
+            title = '💳 Пополнения Proxima Likes'
+        tbl_rows = []
         for it in items:
             w_label = self.service._worker_label(int(it['user_id']))
             st_lbl = TOPUP_STATE_LABELS.get(it['state'], it['state'])
-            net_tag = ' [TESTNET]' if it['network'] == 'testnet' else ''
-            lines.append(
-                f'• №{it["id"]}{net_tag} · {h(w_label)} · {rub_display(int(it["amount_k"]))} · {h(st_lbl)}'
-            )
+            net_tag = ' [T]' if it['network'] == 'testnet' else ''
+            tbl_rows.append((
+                f'№{it["id"]}{net_tag}',
+                w_label,
+                rub_display(int(it['amount_k'])),
+                st_lbl,
+            ))
             rows.append([(f'№{it["id"]} · {rub_display(int(it["amount_k"]))} · {st_lbl}', f'pl:adm:t:{it["id"]}:{flt}:{page}', None)])
         nav = pagination(nav_prefix, page, more)
         if nav:
@@ -1156,7 +1397,10 @@ class LikesUI:
         if user_id is None:
             rows.append([('↻ Проверить Boost и зачислить', 'pl:adm:refresh', None)])
         rows.append(back_row)
-        rich, plain = screen(title, body='\n'.join(lines) or 'Платежей в этом фильтре нет.')
+        rich, plain = compose_screen(
+            title,
+            blocks=[_grid_section(None, ('№', 'Трафер', 'Сумма', 'Статус'), tbl_rows, empty='Платежей в этом фильтре нет.', widths=(7, 11, 9, 10))],
+        )
         await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard(*rows))
 
     async def admin_topup_detail(self, uid: int, topup_id: int, *, flt: str = 'waiting', page: int = 0, notice: str = '') -> None:
@@ -1170,20 +1414,25 @@ class LikesUI:
         w_label = self.service._worker_label(int(row['user_id']))
         fee_str = f'{row["fee_amount"]} {row["fee_asset"]}'.strip() if row['fee_amount'] else 'Неизвестна'
         paid_str = f'{row["paid_amount"]} {row["paid_asset"]}'.strip() if row['paid_amount'] else '—'
-        fields = [
-            ('Трафер и Telegram ID', f'{w_label} · {row["user_id"]}'),
+        pay_rows = [
+            ('Трафер и ID', f'{w_label} · {row["user_id"]}'),
             ('Сумма в рублях', rub_display(int(row['amount_k']))),
-            ('Фактически оплачено', paid_str),
+            ('Оплачено', paid_str),
             ('Комиссия Crypto Pay', fee_str),
+        ]
+        state_rows = [
             ('ID счёта / сеть', f'{row["external_invoice_id"] or "—"} · {row["network"]}'),
             ('Оплачен', self._fmt_time(row['paid_at'])),
             ('Статус', TOPUP_STATE_LABELS.get(row['state'], row['state'])),
             ('Свободный резерв Boost', rub_display(cov['free_coverage_k'])),
         ]
+        callouts = []
         if row['review_reason']:
-            fields.append(('Причина сверки', row['review_reason']))
+            callouts.append(_callout(f'Причина сверки: {row["review_reason"]}', prefix='⚠️'))
         if row['refund_note']:
-            fields.append(('Внешний возврат', row['refund_note']))
+            callouts.append(_callout(f'Внешний возврат: {row["refund_note"]}', prefix='ℹ️'))
+        if notice:
+            callouts.append(_callout(notice, prefix='ℹ️'))
         rows = []
         if row['state'] in ('open', 'creation_unknown', 'expired'):
             rows.append([('Проверить оплату', f'pl:adm:tchk:{topup_id}:{flt}:{page}', 'primary')])
@@ -1192,29 +1441,43 @@ class LikesUI:
         if row['state'] in ('paid_waiting_coverage', 'review'):
             rows.append([('Зафиксировать внешний возврат', f'pl:adm:tref:{topup_id}', 'danger')])
         rows.append([('↶ Пополнения', f'pl:adm:topups:{flt}:{page}', None)])
-        rich, plain = screen(f'Пополнение №{topup_id}', fields, caption=notice)
+        rich, plain = compose_screen(
+            f'💳 Пополнение №{topup_id}',
+            blocks=[
+                _kv_section('Данные платежа', ('Поле', 'Значение'), pay_rows, code_values=True),
+                _kv_section('Состояние и резерв', ('Параметр', 'Значение'), state_rows, code_values=True),
+            ],
+            callouts=callouts,
+        )
         await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard(*rows))
 
     async def admin_balances(self, uid: int, *, search: str = '', page: int = 0) -> None:
         if not self._owner(uid):
             return
         self._admin_drafts.pop(uid, None)
+        self._secret_prompt = None
+        self.store.clear_pending_key_prompt()
         items, more = self.store.list_worker_wallets(search=search, limit=10, offset=page * 10)
-        lines = []
+        tbl_rows = []
         rows = [[('🔍 Поиск по ID / @handle', 'pl:adm:bsearch', 'primary')]]
         for item in items:
             lbl = '@' + item['username'].lstrip('@') if item['username'] else (item['full_name'] or f'ID {item["user_id"]}')
-            lines.append(
-                f'• {h(lbl)} (<code>{item["user_id"]}</code>) · '
-                f'доступно {rub_display(item["available_k"])} · бронь {rub_display(item["reserved_k"])}'
-            )
+            tbl_rows.append((
+                lbl,
+                str(item['user_id']),
+                rub_display(item['available_k']),
+                rub_display(item['reserved_k']),
+            ))
             rows.append([(f'{lbl} · {rub_display(item["available_k"])}', f'pl:adm:u:{item["user_id"]}', None)])
         nav = pagination('pl:adm:bals:', page, more)
         if nav:
             rows.append(nav)
         rows.append([('↶ Boost Likes', 'pl:adm:dash', None)])
-        title = f'Балансы траферов · поиск: {search}' if search else 'Балансы траферов'
-        rich, plain = screen(title, body='\n'.join(lines) or 'Балансы ещё пусты.')
+        title = f'👛 Балансы траферов · поиск: {search}' if search else '👛 Балансы траферов'
+        rich, plain = compose_screen(
+            title,
+            blocks=[_grid_section(None, ('Трафер', 'ID', 'Доступно', 'Бронь'), tbl_rows, empty='Балансы ещё пусты.', widths=(11, 10, 9, 9))],
+        )
         await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard(*rows))
 
     async def admin_worker_card(self, uid: int, target_uid: int, *, notice: str = '') -> None:
@@ -1224,18 +1487,21 @@ class LikesUI:
         summary = self.store.wallet_summary(target_uid)
         w_label = self.service._worker_label(target_uid)
         fields = [
-            ('Трафер', f'{w_label} · {target_uid}'),
+            ('Трафер и ID', f'{w_label} · {target_uid}'),
             ('Доступно', rub_display(summary['available_k'])),
             ('Зарезервировано', rub_display(summary['reserved_k'])),
             ('Оплачено и ждёт', rub_display(summary['pending_topup_k'])),
-            ('Зачислено за всё время', rub_display(summary['credited_total_k'])),
+            ('Зачислено всего', rub_display(summary['credited_total_k'])),
             ('Потрачено на заказы', rub_display(summary['spent_orders_k'])),
             ('Возвраты', rub_display(summary['refunded_total_k'])),
         ]
         ledger, _ = self.store.list_ledger(target_uid, limit=5, offset=0)
-        lines = [
-            f'• {self._fmt_time(l["created_at"])} · {LEDGER_KIND_LABELS.get(l["kind"], l["kind"])} · '
-            f'{("+" if l["delta_k"] > 0 else "") + rub_display(int(l["delta_k"]))}'
+        led_rows = [
+            (
+                self._fmt_time(l['created_at'])[:5] + self._fmt_time(l['created_at'])[10:],
+                LEDGER_KIND_LABELS.get(l['kind'], l['kind']),
+                ('+' if l['delta_k'] > 0 else '') + rub_display(int(l['delta_k'])),
+            )
             for l in ledger
         ]
         rows = [
@@ -1243,7 +1509,15 @@ class LikesUI:
             [('Операции', f'pl:adm:ul:{target_uid}:0', None), ('Заказы', f'pl:adm:uo:{target_uid}:0', None), ('Пополнения', f'pl:adm:ut:{target_uid}:0', None)],
             [('↶ Балансы траферов', 'pl:adm:bals:0', None)],
         ]
-        rich, plain = screen(f'Баланс · {w_label}', fields, body='\n'.join(lines) or 'Нет операций.', caption=notice)
+        callouts = [_callout(notice, prefix='ℹ️')] if notice else []
+        rich, plain = compose_screen(
+            f'💳 Баланс · {w_label}',
+            blocks=[
+                _kv_section('Финансовая сводка', ('Показатель', 'Сумма'), fields, code_values=True),
+                _grid_section('Последние операции', ('Дата', 'Операция', 'Сумма'), led_rows, empty='Нет операций.', widths=(11, 14, 10)),
+            ],
+            callouts=callouts,
+        )
         await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard(*rows))
 
     async def admin_worker_ledger(self, uid: int, target_uid: int, *, page: int = 0) -> None:
@@ -1251,62 +1525,79 @@ class LikesUI:
             return
         w_label = self.service._worker_label(target_uid)
         items, more = self.store.list_ledger(target_uid, limit=10, offset=page * 10)
-        lines = []
+        tbl_rows = []
+        notes = []
         for item in items:
             sign = '+' if int(item['delta_k']) > 0 else ''
             dt = self._fmt_time(item['created_at'])
             klabel = LEDGER_KIND_LABELS.get(item['kind'], item['kind'])
-            lines.append(
-                f'• <b>{sign}{rub_display(int(item["delta_k"]))}</b> · {h(klabel)} · '
-                f'{dt} · баланс {rub_display(int(item["resulting_available_k"]))}'
-                + (f' ({h(item["reason"])})' if item['reason'] else '')
-            )
+            tbl_rows.append((
+                dt[:5] + dt[10:],
+                klabel,
+                f'{sign}{rub_display(int(item["delta_k"]))}',
+                rub_display(int(item['resulting_available_k'])),
+            ))
+            if item['reason']:
+                notes.append(f'{dt}: {item["reason"]}')
         nav = pagination(f'pl:adm:ul:{target_uid}:', page, more)
         rows = [nav] if nav else []
         rows.append([('↶ К балансу трафера', f'pl:adm:u:{target_uid}', None)])
-        rich, plain = screen(f'Операции · {w_label}', body='\n'.join(lines) or 'Операций пока нет.')
+        callouts = [_callout('\n'.join(notes[:5]), prefix='ℹ️')] if notes else []
+        rich, plain = compose_screen(
+            f'▤ Операции · {w_label}',
+            blocks=[_grid_section(None, ('Дата', 'Операция', 'Сумма', 'Баланс'), tbl_rows, empty='Операций пока нет.', widths=(11, 13, 10, 9))],
+            callouts=callouts,
+        )
         await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard(*rows))
 
     async def admin_statistics(self, uid: int, *, period: str = 'today') -> None:
         if not self._owner(uid):
             return
         self._admin_drafts.pop(uid, None)
+        self._secret_prompt = None
+        self.store.clear_pending_key_prompt()
         stats = self.store.statistics(period=period, timezone_name=self.app.cfg.timezone_name)
-        deliv_str = f'{number(stats["delivered_reported"])} (API) / ≈ {number(stats["delivered_estimated"])} (оценка)'
+        deliv_str = f'{number(stats["delivered_reported"])} API / ≈ {number(stats["delivered_estimated"])}'
         paid_str = f'{stats["paid_topups_count"]} · {rub_display(stats["paid_topups_rub_k"])}'
         if stats['paid_by_asset']:
             paid_str += ' (' + ', '.join(f'{v} {k}' for k, v in stats['paid_by_asset'].items()) + ')'
         cost_str = f'{rub_display(stats["confirmed_cost_k"])} факт'
         if stats['estimated_cost_k'] > 0:
-            cost_str += f' + ≈ {rub_display(stats["estimated_cost_k"])} оценка'
+            cost_str += f' + ≈ {rub_display(stats["estimated_cost_k"])} оц.'
         if stats['missing_cost_orders'] > 0:
-            cost_str += f' (нет данных по {stats["missing_cost_orders"]})'
-        margin_str = f'{rub_display(stats["confirmed_margin_k"])} факт / ≈ {rub_display(stats["indicative_margin_k"])} с оценкой'
+            cost_str += f' (без данных: {stats["missing_cost_orders"]})'
+        margin_str = f'{rub_display(stats["confirmed_margin_k"])} факт / ≈ {rub_display(stats["indicative_margin_k"])}'
         fees_str = ', '.join(f'{v} {k}' for k, v in stats['fees_by_asset'].items()) if stats['fees_by_asset'] else 'Нет данных'
-        review_str = (
-            f'Заказы: {stats["review_orders_count"]} ({rub_display(stats["review_orders_k"])}) · '
-            f'Пополнения: {stats["review_topups_count"]} ({rub_display(stats["review_topups_k"])})'
-        )
-        fields = [
+
+        vol_rows = [
             ('Создано заказов', number(stats['created_orders'])),
             ('Заказано лайков', number(stats['ordered_likes'])),
-            ('Подтверждено API / оценка', deliv_str),
-            ('Оплачены пополнения', paid_str),
-            ('Зачислено на балансы', f'{stats["credited_count"]} · {rub_display(stats["credited_k"])}'),
-            ('Сумма заказов до возвратов', rub_display(stats['turnover_k'])),
-            ('Возвраты по заказам', rub_display(stats['refunds_k'])),
-            ('Выручка по закрытым заказам', rub_display(stats['revenue_k'])),
+            ('Подтверждено / оц.', deliv_str),
+            ('Оплачены пополн.', paid_str),
+            ('Зачислено траферам', f'{stats["credited_count"]} · {rub_display(stats["credited_k"])}'),
+        ]
+        fin_rows = [
+            ('Оборот до возвратов', rub_display(stats['turnover_k'])),
+            ('Возвраты', rub_display(stats['refunds_k'])),
+            ('Выручка закрытых', rub_display(stats['revenue_k'])),
             ('Себестоимость Boost', cost_str),
-            ('Валовая маржа без комиссий', margin_str),
-            ('Известные комиссии Crypto Pay', fees_str),
-            ('К сверке · заказы и суммы', review_str),
+            ('Валовая маржа', margin_str),
+            ('Комиссии Crypto Pay', fees_str),
+        ]
+        rev_rows = [
+            ('Заказы к сверке', f'{stats["review_orders_count"]} · {rub_display(stats["review_orders_k"])}'),
+            ('Пополнения к сверке', f'{stats["review_topups_count"]} · {rub_display(stats["review_topups_k"])}'),
         ]
         p_row = [(label, f'pl:adm:stats:{key}', 'primary' if key == period else None) for key, label in STATS_PERIODS]
         rows = [p_row, [('↶ Boost Likes', 'pl:adm:dash', None)]]
-        rich, plain = screen(
-            f'Оборот и маржа · {stats["period_label"]}',
-            fields,
+        rich, plain = compose_screen(
+            f'📊 Оборот и маржа · {stats["period_label"]}',
             subtitle=f'Часовой пояс: {stats["timezone"]}',
+            blocks=[
+                _kv_section('Заказы и пополнения', ('Показатель', 'Значение'), vol_rows, code_values=True),
+                _kv_section('Выручка и маржа', ('Показатель', 'Сумма'), fin_rows, code_values=True),
+                _kv_section('Требуют сверки', ('Раздел', 'Объём'), rev_rows, code_values=True),
+            ],
         )
         await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard(*rows))
 
@@ -1314,6 +1605,7 @@ class LikesUI:
         if not self._owner(uid):
             return
         self._admin_drafts.pop(uid, None)
+        now_ts = int(time.time())
         s = self.store.settings()
         boost_meta = self.store.credential_meta(s['boost_cred_rev'])
         cp_meta = self.store.credential_meta(s['cp_cred_rev'])
@@ -1323,29 +1615,47 @@ class LikesUI:
         cat_range = f'{number(int(s["catalog_min_qty"]))} – {number(int(s["catalog_max_qty"]))}'
         sup_rate = f'{rate_display(int(s["catalog_supplier_rate_k"]))} / 1 000' if s['catalog_supplier_rate_k'] else 'Не проверен'
         last_check = max(int(s['catalog_checked_at'] or 0), int(s['cp_checked_at'] or 0))
-        fields = [
+        tariffs_rows = [
             ('Приём заказов', 'Включён' if s['enabled'] else 'Приостановлен'),
-            ('Цена за 1 000 для трафера', f'{rate_display(int(s["retail_rate_k"]))}'),
-            ('Тариф поставщика · по каталогу', sup_rate),
-            ('Минимум и максимум · по каталогу', cat_range),
-            ('Лимит Proxima Soft на комментарий', str(soft_cap)),
+            ('Цена траферу', f'{rate_display(int(s["retail_rate_k"]))} / 1 000'),
+            ('Тариф Boost', sup_rate),
+            ('Объём (каталог)', cat_range),
+            ('Лимит Proxima Soft', f'{soft_cap} на комм.'),
+        ]
+        conn_rows = [
             ('API Boost', boost_state),
             ('API Crypto Pay', cp_state),
             ('Сеть Crypto Pay', s['cp_network']),
-            ('Последняя проверка API', self._fmt_time(last_check)),
+            ('Проверка API', self._fmt_time(last_check)),
         ]
-        toggle_label = '⏸ Приостановить новые заказы' if s['enabled'] else '▶ Включить приём заказов'
+        toggle_label = '⏸ Приостановить заказы' if s['enabled'] else '▶ Включить приём заказов'
         other_net = 'testnet' if s['cp_network'] == 'mainnet' else 'mainnet'
         rows = [
             [('Цена для трафера', 'pl:adm:srate', None), ('Предел Proxima Soft', 'adm:vfield:likesPerItem', None)],
             [('Токен Boost', 'pl:adm:sboost', None), ('Токен Crypto Pay', 'pl:adm:scp', None)],
-            [('Проверить подключения', 'pl:adm:stest', 'primary'), (f'Сеть → {other_net}', f'pl:adm:snet:{other_net}', None)],
+            [('↻ Проверить API', 'pl:adm:stest', 'primary'), (f'Сеть → {other_net}', f'pl:adm:snet:{other_net}', None)],
         ]
+        callouts = []
+        pending_db = self.store.pending_key_prompt(now_ts)
+        if pending_db and pending_db.get('kind') in ('boost', 'cp'):
+            kname = 'API-ключ Boost' if pending_db['kind'] == 'boost' else 'токен Crypto Pay'
+            callouts.append(_callout(f'Ожидается {kname}. Просто отправь его следующим сообщением в этот чат.', prefix='🔑'))
+            rows.append([('× Отменить ввод токена', 'pl:adm:scxl', None)])
         if self.store.margin_requires_ack(s):
+            callouts.append(_callout('Розничная цена не превышает тариф Boost. Подтверди маржу перед включением приёма.', prefix='⚠️'))
             rows.append([('⚠️ Подтвердить текущую маржу', 'pl:adm:sack', 'danger')])
+        if notice:
+            callouts.append(_callout(notice, prefix='ℹ️'))
         rows.append([(toggle_label, 'pl:adm:stoggle', None)])
         rows.append([('↶ Boost Likes', 'pl:adm:dash', None)])
-        rich, plain = screen('⚙️ Boost Likes · настройки', fields, caption=notice)
+        rich, plain = compose_screen(
+            '⚙️ Boost Likes · настройки',
+            blocks=[
+                _kv_section('Тарифы и лимиты', ('Параметр', 'Значение'), tariffs_rows),
+                _kv_section('Подключения и сеть', ('Сервис', 'Состояние'), conn_rows),
+            ],
+            callouts=callouts,
+        )
         await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard(*rows))
 
     # ---- Owner Text Input & Confirmations ----
@@ -1715,11 +2025,15 @@ class LikesUI:
                 return await self.admin_order_review_menu(uid, oid, flt=flt, page=page)
             return await self.admin_order_detail(uid, oid, flt=flt, page=page)
         if sub == 'obind' and len(parts) > 1 and parts[1].isdigit():
+            self._secret_prompt = None
+            self.store.clear_pending_key_prompt()
             oid = int(parts[1])
             self._admin_drafts[uid] = {'kind': 'obind', 'order_id': oid}
             rich, plain = screen(f'Привязать внешний ID · №{oid}', subtitle='Отправь числовой ID заказа Boost из панели поставщика.')
             return await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard([('↶ Назад', f'pl:adm:o:{oid}', None)]))
         if sub == 'ores' and len(parts) > 2 and parts[1].isdigit():
+            self._secret_prompt = None
+            self.store.clear_pending_key_prompt()
             oid = int(parts[1])
             outcome = parts[2]
             if outcome not in ('cancel', 'complete', 'partial'):
@@ -1748,6 +2062,8 @@ class LikesUI:
                     notice = 'Статус оплаты проверен в Crypto Pay.'
             return await self.admin_topup_detail(uid, tid, flt=flt, page=page, notice=notice)
         if sub == 'tref' and len(parts) > 1 and parts[1].isdigit():
+            self._secret_prompt = None
+            self.store.clear_pending_key_prompt()
             tid = int(parts[1])
             self._admin_drafts[uid] = {'kind': 'topup_refund', 'topup_id': tid}
             rich, plain = screen(f'Внешний возврат · №{tid}', subtitle='Введи комментарий аудита (ссылка/номер возврата). Баланс трафера не будет увеличен.')
@@ -1756,6 +2072,8 @@ class LikesUI:
             page = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
             return await self.admin_balances(uid, page=page)
         if sub == 'bsearch':
+            self._secret_prompt = None
+            self.store.clear_pending_key_prompt()
             self._admin_drafts[uid] = {'kind': 'bsearch'}
             rich, plain = screen('Поиск трафера', subtitle='Отправь Telegram ID или @username трафера.')
             return await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard([('↶ Назад', 'pl:adm:bals:0', None)]))
@@ -1771,6 +2089,8 @@ class LikesUI:
             page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
             return await self.admin_topups(uid, flt='all', page=page, user_id=int(parts[1]))
         if sub == 'uadj' and len(parts) > 1 and parts[1].isdigit():
+            self._secret_prompt = None
+            self.store.clear_pending_key_prompt()
             target_uid = int(parts[1])
             self._admin_drafts[uid] = {'kind': 'uadj', 'target_uid': target_uid, 'step': 'amount'}
             rich, plain = screen('Корректировка баланса', subtitle='Отправь сумму в рублях со знаком, например +100 или -50.50.')
@@ -1781,14 +2101,24 @@ class LikesUI:
         if sub == 'set':
             return await self.admin_settings(uid)
         if sub == 'srate':
+            self._secret_prompt = None
+            self.store.clear_pending_key_prompt()
             self._admin_drafts[uid] = {'kind': 'rate'}
             s = self.store.settings()
-            rich, plain = screen('Цена за 1 000 лайков', [('Сейчас', rate_display(int(s['retail_rate_k'])))], subtitle='Введи новую розничную цену в рублях (например: 50 или 49.50).')
+            rich, plain = compose_screen(
+                'Цена за 1 000 лайков',
+                blocks=[_kv_section('Текущий тариф', ('Поле', 'Значение'), [('Сейчас', rate_display(int(s['retail_rate_k'])))], code_values=True)],
+                callouts=[_callout('Введи новую розничную цену в рублях (например: 50 или 49.50).', prefix='ℹ️')],
+            )
             return await self.app.tg.rich(uid, rich, plain, self.app.owner_keyboard([('↶ Назад', 'pl:adm:set', None)]))
         if sub == 'sboost':
             return await self.prompt_secret_key('boost', uid)
         if sub == 'scp':
             return await self.prompt_secret_key('cp', uid)
+        if sub == 'scxl':
+            self._secret_prompt = None
+            self.store.clear_pending_key_prompt()
+            return await self.admin_settings(uid, notice='Ввод токена отменён.')
         if sub == 'snet' and len(parts) > 1 and parts[1] in ('mainnet', 'testnet'):
             self.store.set_cp_network(parts[1], now_ts)
             return await self.admin_settings(uid, notice=f'Выбрана сеть Crypto Pay: {parts[1]}. Вставь токен для этой сети и включи приём.')
@@ -1825,7 +2155,7 @@ class LikesUI:
             if kind == 'boost_switch':
                 if spec.get('expires') and time.monotonic() > float(spec['expires']):
                     return await self.admin_settings(uid, notice='Запрос смены токена Boost устарел. Отправь ключ заново.')
-                secret = self.store._cipher_provider().decrypt(bytes(spec['secret_enc'])).decode('ascii')
+                secret = self.store._cipher_provider().decrypt(bytes(spec['secret_enc'])).decode('utf-8')
                 await self.service.verify_and_save_boost_key(
                     secret, confirm_switch=True, same_account=bool(spec.get('same_account')),
                 )

@@ -317,18 +317,24 @@ def _looks_like_tiktok_comment_likes_service(item: dict) -> bool:
 
 
 def _floor_kopecks(value: object) -> int:
-    if isinstance(value, (bool, float)) or value is None:
+    if isinstance(value, bool) or value is None:
         raise ValueError('Invalid decimal value')
-    dec = Decimal(str(value).strip())
+    try:
+        dec = Decimal(str(value).strip().replace(',', '.'))
+    except (InvalidOperation, ValueError):
+        raise ValueError('Invalid decimal value') from None
     if not dec.is_finite() or dec < 0:
         raise ValueError('Invalid decimal value')
     return int((dec * 100).to_integral_value(rounding=ROUND_FLOOR))
 
 
 def _ceil_or_half_up_kopecks(value: object) -> int:
-    if isinstance(value, (bool, float)) or value is None:
+    if isinstance(value, bool) or value is None:
         raise ValueError('Invalid decimal value')
-    dec = Decimal(str(value).strip())
+    try:
+        dec = Decimal(str(value).strip().replace(',', '.'))
+    except (InvalidOperation, ValueError):
+        raise ValueError('Invalid decimal value') from None
     if not dec.is_finite() or dec < 0:
         raise ValueError('Invalid decimal value')
     return int((dec * 100).to_integral_value(rounding=ROUND_HALF_UP))
@@ -485,7 +491,14 @@ class BoostClient:
                 await asyncio.sleep(0.4 * (attempt + 1))
                 continue
             if not 200 <= status < 300:
-                raise BoostApiError(f'Boost вернул HTTP {status}')
+                detail = ''
+                try:
+                    err_obj = json.loads(text)
+                    if isinstance(err_obj, dict) and err_obj.get('error'):
+                        detail = ': ' + redact_likes_text(str(err_obj['error']), extra_secret=token)[:120]
+                except ValueError:
+                    pass
+                raise BoostApiError(f'Boost вернул HTTP {status}{detail}')
             try:
                 data = json.loads(text)
             except ValueError:
@@ -525,7 +538,8 @@ class BoostClient:
         if curr != 'RUB':
             raise BoostApiError(f'Неожиданная валюта услуги Boost: {curr}. Ожидается RUB.')
         try:
-            rate_k = exact_rub_k(str(target.get('rate') if target.get('rate') is not None else target.get('price')))
+            raw_rate = target.get('rate') if target.get('rate') is not None else target.get('price')
+            rate_k = _ceil_or_half_up_kopecks(raw_rate)
             min_qty = int(target['min'])
             max_qty = int(target['max'])
         except (KeyError, TypeError, ValueError):

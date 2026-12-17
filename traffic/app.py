@@ -6569,6 +6569,23 @@ async def _route_hub_input(update: types.Update, state: FSMContext | None) -> bo
     if callback and state is not None and await state.get_state():
         await event.answer("Открыта форма в «Офферах». Для перехода выбери TikTok в меню.", show_alert=True)
         return True
+    reply = None if callback else getattr(event, "reply_to_message", None)
+    reply_text = str(getattr(reply, "text", None) or getattr(reply, "caption", None) or "")
+    is_soft_key_reply = bool(
+        not callback
+        and is_owner(uid)
+        and reply is not None
+        and getattr(getattr(reply, "from_user", None), "is_bot", False)
+        and reply_text.startswith((
+            "🔑 Отправь новый API-ключ Boost",
+            "🔑 Отправь API-токен приложения Crypto Pay",
+            "🔑 Отправь новый ключ",
+            "🔑 Вставь",
+        ))
+    )
+    if is_soft_key_reply:
+        await _forward_hub_event_to_soft(event, worker, hub_update=update, state=state, switch_section=True)
+        return True
     if traffic_form:
         if command and command not in {"/cancel", "/stats", "/approve", "/version"}:
             await event.answer("Сначала закончи ввод или отправь /cancel.")

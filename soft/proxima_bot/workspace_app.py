@@ -654,6 +654,7 @@ class WorkspaceApp:
         if actor == self.cfg.owner_id:
             self.key_input = self.rocket_key_input = self.flash_key_input = self.likes_key_input = None
             self.key_confirmation = None
+            self.likes_store.clear_pending_key_prompt()
 
     def can_user_enter_soft(self, actor: int, update: dict | None = None) -> bool:
         """Verify entry to Soft: Hub mode uses verified Traffic entitlement (fail-closed)."""
@@ -1300,17 +1301,20 @@ class WorkspaceApp:
             self.flash_key_input=None
 
     async def prompt_likes_key(self, workspace: str, kind: str, uid: int) -> None:
-        if uid != self.cfg.owner_id or self.registry.selected(uid, self.cfg.owner_id) != workspace:
+        if uid != self.cfg.owner_id:
             return
         self.key_input = self.rocket_key_input = self.flash_key_input = None
+        target_ws = workspace if workspace in self.cabinets else self.registry.selected(uid, self.cfg.owner_id)
         prompt_text = BOOST_KEY_PROMPT if kind == 'boost' else CP_KEY_PROMPT
         placeholder = 'Ключ Boost API' if kind == 'boost' else 'Токен Crypto Pay'
-        prompt = await self.cabinets[workspace].app.tg.send(
+        prompt = await self.cabinets[target_ws].app.tg.send(
             uid,
-            prompt_text + '\nДля отмены отправь /cancel.',
+            prompt_text + '\nМожешь ответить на это сообщение или просто отправить ключ следующим сообщением.\nДля отмены отправь /cancel.',
             {'force_reply': True, 'input_field_placeholder': placeholder},
         )
-        self.likes_key_input = (kind, time.monotonic() + 300, prompt['message_id'])
+        msg_id = prompt.get('message_id') if isinstance(prompt, dict) else None
+        self.likes_key_input = (kind, time.monotonic() + 600, msg_id)
+        self.likes_store.set_pending_key_prompt(kind, expires_at=int(time.time()) + 600, msg_id=msg_id)
 
     def is_likes_key_message(self, uid: int, message: dict) -> bool:
         if uid != self.cfg.owner_id or (message.get('chat') or {}).get('type') != 'private':
@@ -1326,6 +1330,9 @@ class WorkspaceApp:
             return True
         if self.likes_key_input and time.monotonic() <= self.likes_key_input[1]:
             return True
+        pending_db = self.likes_store.pending_key_prompt(int(time.time()))
+        if pending_db is not None:
+            return True
         return bool(CP_TOKEN_RE.fullmatch(text))
 
     async def receive_likes_key(self, uid: int, message: dict) -> None:
@@ -1334,6 +1341,10 @@ class WorkspaceApp:
         selected = self.registry.selected(uid, self.cfg.owner_id)
         pending = self.likes_key_input
         kind_override = pending[0] if (pending and time.monotonic() <= pending[1]) else None
+        if not kind_override:
+            pending_db = self.likes_store.pending_key_prompt(int(time.time()))
+            if pending_db:
+                kind_override = pending_db['kind']
         self.likes_key_input = None
         await self.cabinets[selected].app.likes_ui.receive_secret_key(uid, message, kind_override=kind_override)
 
@@ -1397,11 +1408,16 @@ class WorkspaceApp:
         chat = message.get('chat') or {}
         if type(actor) is not int or not 0<actor<=MAX_USER_ID or chat.get('type') != 'private' or chat.get('id') != actor:
             return
+        data = str(query.get('data','')) if query else ''
         if query and actor==self.cfg.owner_id:
             self.rocket_key_input=None
             self.flash_key_input=None
-            self.likes_key_input=None
-        data = str(query.get('data','')) if query else ''
+            cb_inner = data
+            if cb_inner.startswith('wc:'):
+                cb_inner = (self.registry.callback_route(cb_inner) or (None, cb_inner))[1]
+            if not cb_inner.startswith(('pl:adm:sboost', 'pl:adm:scp', 'pl:adm:stest', 'pl:adm:set')):
+                self.likes_key_input = None
+                self.likes_store.clear_pending_key_prompt()
         origin = None
         if query and data.startswith(ENTRY_ROUTE):
             return await self.entry_callback(actor,profile,query,data)
@@ -1447,6 +1463,8 @@ class WorkspaceApp:
                 self.rocket_key_input=None
                 self.flash_key_input=None
                 self.likes_key_input=None
+                if text in ('/cancel', '/start', '/home', MAIN_MENU_TEXT):
+                    self.likes_store.clear_pending_key_prompt()
             words = text.split(maxsplit=1)
             if words:
                 command = words[0].split('@', 1)[0].lower()

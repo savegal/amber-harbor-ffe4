@@ -2695,3 +2695,37 @@ class LikesStore:
             'review_topups_count': int(review_topups_count),
             'review_topups_k': int(review_topups_k),
         }
+
+    # ---- Pending Secret Key Intake State ----
+
+    def set_pending_key_prompt(self, kind: str, *, expires_at: int, msg_id: int | None = None) -> None:
+        if kind not in ('boost', 'cp'):
+            raise ValueError('Invalid secret prompt kind')
+        payload = json.dumps(
+            {'kind': kind, 'expires_at': int(expires_at), 'msg_id': int(msg_id) if type(msg_id) is int else None},
+            ensure_ascii=False,
+        )
+        with self.db._write_transaction():
+            self.conn.execute(
+                "INSERT OR REPLACE INTO metadata(key, value) VALUES ('likes_pending_key', ?)",
+                (payload,),
+            )
+
+    def pending_key_prompt(self, now_ts: int | None = None) -> dict | None:
+        row = self.conn.execute("SELECT value FROM metadata WHERE key='likes_pending_key'").fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row['value'])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get('kind') not in ('boost', 'cp'):
+            return None
+        ts = int(now_ts if now_ts is not None else time.time())
+        if int(data.get('expires_at') or 0) < ts:
+            return None
+        return data
+
+    def clear_pending_key_prompt(self) -> None:
+        with self.db._write_transaction():
+            self.conn.execute("DELETE FROM metadata WHERE key='likes_pending_key'")

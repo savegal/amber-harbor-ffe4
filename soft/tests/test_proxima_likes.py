@@ -1513,3 +1513,375 @@ def test_prelaunch_critical_fixes_regression():
         app.db.close()
 
     asyncio.run(run())
+
+
+# 16. Hub Boost Token Intake Persistence, Error Retention, Cancel & Numeric Float Parsing
+def test_boost_key_hub_flow_persistence_and_errors(tmp_path):
+    from proxima_bot.likes_api import (
+        BoostApiError,
+        BoostClient,
+        _ceil_or_half_up_kopecks,
+        _floor_kopecks,
+    )
+
+    assert _floor_kopecks(250.5) == 25050
+    assert _floor_kopecks('250,55') == 25055
+    assert _ceil_or_half_up_kopecks('45.125') == 4513
+    assert _ceil_or_half_up_kopecks(45.5) == 4550
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes):
+            self.status = status
+            self._body = body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def read(self):
+            return self._body
+
+        async def text(self):
+            return self._body.decode('utf-8')
+
+    class _FakeSession:
+        def __init__(self, responder):
+            self._responder = responder
+
+        def get(self, url, params=None, **_kw):
+            return self._responder(url, params or {})
+
+    async def check_direct_boost_client():
+        def resp_401(_url, _params):
+            return _FakeResp(401, b'{"error": "Invalid API key"}')
+
+        client_err = BoostClient(_FakeSession(resp_401))
+        with pytest.raises(BoostApiError) as ei:
+            await client_err.balance('bad_key')
+        assert '401' in str(ei.value) and 'Invalid API key' in str(ei.value)
+
+        def resp_float(_url, params):
+            if params.get('action') == 'balance':
+                return _FakeResp(200, b'{"balance": 1500.00, "currency": "RUB"}')
+            return _FakeResp(200, json.dumps([{
+                'service': 7, 'name': 'TikTok Comment Likes', 'category': 'TikTok',
+                'rate': 45.125, 'min': 50, 'max': 1000, 'currency': 'RUB',
+            }]).encode())
+
+        client_ok = BoostClient(_FakeSession(resp_float))
+        bal = await client_ok.balance('good_key')
+        assert bal == (150000, 'RUB')
+        picked = await client_ok.validated_comment_likes_service('good_key', service_id=7)
+        assert picked['rate_k'] == 4513 and picked['service_id'] == 7
+
+    asyncio.run(check_direct_boost_client())
+
+    async def run():
+        db_path = str(tmp_path / 'hub_boost_keys.sqlite3')
+        tg = Transport()
+        db1 = ExtendedStore(db_path, timezone_name='Asia/Jerusalem')
+        ws1 = WorkspaceApp(Config('bot_tok', 'up_tok', OWNER, hub_mode=True, timezone_name='Asia/Jerusalem'), db1, tg, None)
+        boost = FakeBoost('500.00')
+        cp = FakeCryptoPay()
+        ws1.likes_service.boost = boost
+        ws1.likes_service.crypto_pay = cp
+
+        async def allow_all(_uid):
+            return True
+
+        ws1.hub_entitled = allow_all
+        inbox1 = UpdateInbox(ws1)
+
+        async def _drain(inbox):
+            rows = inbox.ready(20)
+            for row in rows:
+                await inbox.process(row)
+
+        def _hub_push(inbox, upd: dict):
+            payload = dict(upd)
+            payload['_hub_access'] = {
+                'tg_id': OWNER, 'allowed': True, 'soft_access': True,
+                'is_approved': True, 'is_blocked': False, 'is_owner': True,
+            }
+            return inbox.persist_hub_update(payload)
+
+        def _last_payload() -> dict:
+            return tg.calls[-1][1]
+
+        def _last_text() -> str:
+            p = _last_payload()
+            return str(p.get('text') or (p.get('rich_message') or {}).get('html') or '')
+
+        def _btn_cb(label_part: str) -> str:
+            kb = _last_payload().get('reply_markup') or {}
+            for row in kb.get('inline_keyboard', []):
+                for btn in row:
+                    if label_part in str(btn.get('text') or ''):
+                        return btn['callback_data']
+            raise AssertionError(f'Button {label_part!r} not found in {kb}')
+
+        try:
+            # 1) Render settings -> click Токен Boost -> click Проверить API (`pl:adm:stest`) via real Hub wc: tokens
+            await ws1.cabinets['main'].app.likes_ui.admin_settings(OWNER)
+            boost_cb = _btn_cb('Токен Boost')
+            chk_cb = _btn_cb('Проверить API')
+
+            _hub_push(inbox1, {'update_id': 502, 'callback_query': {
+                'id': 'cb502', 'from': {'id': OWNER}, 'message': {'chat': {'id': OWNER, 'type': 'private'}, 'message_id': 2},
+                'data': boost_cb,
+            }})
+            await _drain(inbox1)
+            assert (ws1.likes_store.pending_key_prompt() or {}).get('kind') == 'boost'
+
+            _hub_push(inbox1, {'update_id': 503, 'callback_query': {
+                'id': 'cb503', 'from': {'id': OWNER}, 'message': {'chat': {'id': OWNER, 'type': 'private'}, 'message_id': 3},
+                'data': chk_cb,
+            }})
+            await _drain(inbox1)
+            # Pending Boost prompt must stay armed across Settings checks and show cancel button!
+            assert (ws1.likes_store.pending_key_prompt() or {}).get('kind') == 'boost'
+            last_text = _last_text()
+            assert 'Boost:' in last_text and 'Crypto Pay:' in last_text
+            assert 'Ожидается API-ключ Boost' in last_text
+            cxl_cb = _btn_cb('Отменить ввод токена')
+
+            # 2) Rejected Boost key keeps prompt armed and surfaces HTTP detail
+            orig_balance = boost.balance
+            async def bad_balance(key):
+                if key == 'wrong_key_1':
+                    raise BoostApiError('Boost вернул HTTP 401: Invalid API key')
+                return await orig_balance(key)
+            boost.balance = bad_balance
+
+            _hub_push(inbox1, {'update_id': 504, 'message': {
+                'message_id': 504, 'chat': {'id': OWNER, 'type': 'private'}, 'from': {'id': OWNER},
+                'text': 'wrong_key_1',
+            }})
+            await _drain(inbox1)
+            assert 'Ключ Boost не принят' in _last_text() and 'Invalid API key' in _last_text()
+            assert (ws1.likes_store.pending_key_prompt() or {}).get('kind') == 'boost'
+
+            # 3) Plain message WITHOUT reply_to_message, wrapped in backticks + Boost URL, is accepted & extracted!
+            raw_wrapped = '`https://boost-project.pro/api/v1?key=new_boost_token_987`'
+            _hub_push(inbox1, {'update_id': 505, 'message': {
+                'message_id': 505, 'chat': {'id': OWNER, 'type': 'private'}, 'from': {'id': OWNER},
+                'text': raw_wrapped,
+            }})
+            stored_row = ws1.db.conn.execute('SELECT payload FROM telegram_inbox WHERE update_id=505').fetchone()
+            assert 'new_boost_token_987' not in stored_row['payload']
+            await _drain(inbox1)
+            assert ws1.likes_store.pending_key_prompt() is None
+            assert ws1.likes_store.decrypt_credential(ws1.likes_store.settings()['boost_cred_rev'])[1] == 'new_boost_token_987'
+            assert 'Настроен' in _last_text()
+
+            # 4) Cancel button `pl:adm:scxl` disarms prompt cleanly
+            boost_cb2 = _btn_cb('Токен Boost')
+            chk_cb2 = _btn_cb('Проверить API')
+            _hub_push(inbox1, {'update_id': 506, 'callback_query': {
+                'id': 'cb506', 'from': {'id': OWNER}, 'message': {'chat': {'id': OWNER, 'type': 'private'}, 'message_id': 4},
+                'data': boost_cb2,
+            }})
+            await _drain(inbox1)
+            _hub_push(inbox1, {'update_id': 507, 'callback_query': {
+                'id': 'cb507', 'from': {'id': OWNER}, 'message': {'chat': {'id': OWNER, 'type': 'private'}, 'message_id': 5},
+                'data': chk_cb2,
+            }})
+            await _drain(inbox1)
+            assert (ws1.likes_store.pending_key_prompt() or {}).get('kind') == 'boost'
+            cxl_cb2 = _btn_cb('Отменить ввод токена')
+            _hub_push(inbox1, {'update_id': 508, 'callback_query': {
+                'id': 'cb508', 'from': {'id': OWNER}, 'message': {'chat': {'id': OWNER, 'type': 'private'}, 'message_id': 6},
+                'data': cxl_cb2,
+            }})
+            await _drain(inbox1)
+            assert ws1.likes_store.pending_key_prompt() is None
+            assert 'Ввод токена отменён' in _last_text()
+
+            # 5) Restart persistence: arm Boost prompt -> close ws1 -> fresh ws2 accepts plain Boost key!
+            boost_cb3 = _btn_cb('Токен Boost')
+            _hub_push(inbox1, {'update_id': 509, 'callback_query': {
+                'id': 'cb509', 'from': {'id': OWNER}, 'message': {'chat': {'id': OWNER, 'type': 'private'}, 'message_id': 7},
+                'data': boost_cb3,
+            }})
+            await _drain(inbox1)
+            assert (ws1.likes_store.pending_key_prompt() or {}).get('kind') == 'boost'
+        finally:
+            await ws1.close()
+            db1.close()
+
+        db2 = ExtendedStore(db_path, timezone_name='Asia/Jerusalem')
+        ws2 = WorkspaceApp(Config('bot_tok', 'up_tok', OWNER, hub_mode=True, timezone_name='Asia/Jerusalem'), db2, tg, None)
+        ws2.likes_service.boost = boost
+        ws2.likes_service.crypto_pay = cp
+        ws2.hub_entitled = allow_all
+        inbox2 = UpdateInbox(ws2)
+        try:
+            assert (ws2.likes_store.pending_key_prompt() or {}).get('kind') == 'boost'
+            _hub_push(inbox2, {'update_id': 510, 'message': {
+                'message_id': 510, 'chat': {'id': OWNER, 'type': 'private'}, 'from': {'id': OWNER},
+                'text': 'restarted_boost_secret_456',
+            }})
+            await _drain(inbox2)
+            assert 'Подтверждение смены токена Boost' in _last_text()
+            assert ws2.likes_store.pending_key_prompt() is None
+            confirm_switch_cb = _btn_cb('Новый токен того же аккаунта')
+            _hub_push(inbox2, {'update_id': 511, 'callback_query': {
+                'id': 'cb511', 'from': {'id': OWNER}, 'message': {'chat': {'id': OWNER, 'type': 'private'}, 'message_id': 8},
+                'data': confirm_switch_cb,
+            }})
+            await _drain(inbox2)
+            assert ws2.likes_store.decrypt_credential(ws2.likes_store.settings()['boost_cred_rev'])[1] == 'restarted_boost_secret_456'
+            assert ws2.likes_store.pending_key_prompt() is None
+        finally:
+            await ws2.close()
+            db2.close()
+
+    asyncio.run(run())
+
+
+# 17. Rich & Plain Tables, Callouts, Balanced HTML & Worker Term Hygiene
+def test_ui_tables_callouts_and_html_balance():
+    from html.parser import HTMLParser
+    from proxima_bot.api import Telegram
+
+    FORBIDDEN_WORKER_TERMS = ('boost', 'поставщик', 'внешн', 'каталог', 'поставщ')
+
+    class _HTMLValidator(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.stack = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag not in ('br', 'hr'):
+                self.stack.append(tag)
+
+        def handle_endtag(self, tag):
+            assert self.stack and self.stack[-1] == tag, f'Unbalanced </{tag}> with stack {self.stack}'
+            self.stack.pop()
+
+    class DualMockSession:
+        def __init__(self):
+            self.requests = []
+
+        def post(self, url, json=None, **kw):
+            self.requests.append((url.rsplit('/', 1)[-1], json))
+            idx = len(self.requests)
+            payload_bytes = json_dumps_bytes({'ok': True, 'result': {'message_id': idx}})
+
+            class Content:
+                async def iter_chunked(self, _n):
+                    yield payload_bytes
+
+            class Resp:
+                status = 200
+                headers = {}
+                content = Content()
+
+                async def __aenter__(self_inner):
+                    return self_inner
+
+                async def __aexit__(self_inner, *a):
+                    pass
+
+            return Resp()
+
+    def json_dumps_bytes(obj):
+        return json.dumps(obj).encode()
+
+    async def run_mode(*, rich_enabled: bool):
+        db = ExtendedStore(':memory:', timezone_name='Asia/Jerusalem')
+        sess = DualMockSession()
+        tg = Telegram(sess, 'tok')
+        tg._rich_supported = rich_enabled
+        ws = WorkspaceApp(Config('bot_tok', 'up_tok', OWNER, hub_mode=True, timezone_name='Asia/Jerusalem'), db, tg, None)
+        boost = FakeBoost('500.00')
+        cp = FakeCryptoPay()
+        ws.likes_service.boost = boost
+        ws.likes_service.crypto_pay = cp
+
+        async def allow_all(_uid):
+            return True
+
+        ws.hub_entitled = allow_all
+        try:
+            db.grant(U1, 10)
+            db.assign(U1, 'acc1')
+            db.touch_user(U1, 'Worker', 'One', 'w1')
+            c = ws.cabinets['main'].app
+            c.tg._rich_supported = rich_enabled
+            await ws.likes_service.verify_and_save_boost_key('boost_key_tbl_123')
+            await ws.likes_service.verify_and_save_cp_key('12345:AAFakeCryptoTokenTbl1234567890', network='mainnet')
+            ws.likes_store.set_enabled(True, 1000)
+            snap = {'cred_rev': ws.likes_store.settings()['boost_cred_rev'], 'balance_k': 50000, 'currency': 'RUB'}
+            ws.likes_store.admin_adjust_wallet(U1, 20000, action_id='tbl-seed', actor_id=OWNER, reason='Подарок траферу', snapshot=snap, now_ts=1000)
+
+            inv = await ws.likes_service.create_topup_invoice(U1, 'main', 10000)
+            o, _ = ws.likes_store.create_order_reservation(
+                uid=U1, origin_workspace='main', confirm_nonce='tbl-ord',
+                video_url=VIDEO, canonical_video_id='7400000000000000001',
+                normalized_username='tbl_user', display_username='@tbl_user',
+                quantity=50, expected_quote_revision=ws.likes_store.settings()['quote_revision'],
+                expected_rate_k=5000, expected_total_k=250, expected_service_id=5, now_ts=1000,
+            )
+
+            worker_start = len(sess.requests)
+            for route in [
+                'create', 'new:commentlike', 'pl:menu', 'pl:intro', 'pl:new',
+                'pl:step:video', 'pl:wallet', 'pl:topup:intro', f'pl:inv:{inv["id"]}',
+                'pl:ledger:0', f'pl:o:{o["id"]}:all:0',
+            ]:
+                await c.callback(U1, {'data': route})
+            await c.handle({'update_id': 701, 'message': {'message_id': 701, 'chat': {'id': U1, 'type': 'private'}, 'from': {'id': U1}, 'text': VIDEO}})
+            await c.handle({'update_id': 702, 'message': {'message_id': 702, 'chat': {'id': U1, 'type': 'private'}, 'from': {'id': U1}, 'text': '@tbl_user'}})
+            await c.callback(U1, {'data': 'pl:pickq:50'})
+
+            owner_start = len(sess.requests)
+            for route in [
+                'pl:adm:dash', 'pl:adm:orders:all:0', f'pl:adm:o:{o["id"]}:all:0',
+                f'pl:adm:orev:{o["id"]}:all:0', 'pl:adm:topups:open:0', f'pl:adm:t:{inv["id"]}:open:0',
+                'pl:adm:bals:0', f'pl:adm:u:{U1}', f'pl:adm:ul:{U1}:0',
+                'pl:adm:stats:today', 'pl:adm:set', 'pl:adm:stest', 'pl:adm:srate',
+            ]:
+                await c.callback(OWNER, {'data': route})
+
+            assert sess.requests
+            saw_rich_table = False
+            saw_plain_table = False
+            for idx, (method, payload) in enumerate(sess.requests):
+                if 'text' in payload:
+                    txt = payload['text']
+                    assert len(txt) <= 4096
+                    v = _HTMLValidator()
+                    v.feed(txt)
+                    v.close()
+                    assert not v.stack, f'Unclosed tags {v.stack} in {method}: {txt}'
+                    if '├' in txt or '<pre>' in txt:
+                        saw_plain_table = True
+                    if worker_start <= idx < owner_start and payload.get('chat_id') == U1:
+                        low = txt.lower()
+                        for forbidden in FORBIDDEN_WORKER_TERMS:
+                            assert forbidden not in low, f'Forbidden term {forbidden} in worker screen: {txt}'
+                rich_html = (payload.get('rich_message') or {}).get('html', '')
+                if rich_html:
+                    v = _HTMLValidator()
+                    v.feed(rich_html)
+                    v.close()
+                    assert not v.stack, f'Unclosed rich tags {v.stack} in {method}: {rich_html}'
+                    if '<table' in rich_html:
+                        saw_rich_table = True
+                    if worker_start <= idx < owner_start and payload.get('chat_id') == U1:
+                        low = rich_html.lower()
+                        for forbidden in FORBIDDEN_WORKER_TERMS:
+                            assert forbidden not in low, f'Forbidden term {forbidden} in worker rich screen: {rich_html}'
+            if rich_enabled:
+                assert saw_rich_table
+            else:
+                assert saw_plain_table, f'No plain table found; methods={[m for m, _ in sess.requests[:6]]}, samples={[p for _, p in sess.requests[:2]]}'
+        finally:
+            await ws.close()
+            db.close()
+
+    asyncio.run(run_mode(rich_enabled=True))
+    asyncio.run(run_mode(rich_enabled=False))

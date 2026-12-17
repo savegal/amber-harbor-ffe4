@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from secrets import token_hex
+from urllib.parse import parse_qs, urlparse
 
 from .likes_api import (
     BoostApiError,
@@ -35,6 +36,18 @@ from .presentation import h, keyboard
 
 log = logging.getLogger(__name__)
 CATALOG_REFRESH_SECONDS = 60
+
+
+def _normalize_boost_secret(raw: str) -> str:
+    clean = (raw or '').strip()
+    if len(clean) >= 2 and clean[0] == clean[-1] and clean[0] in ('`', '"', "'"):
+        clean = clean[1:-1].strip()
+    if 'key=' in clean and (clean.startswith(('http://', 'https://', '?', 'key=')) or 'boost' in clean.lower()):
+        parsed = urlparse(clean if '://' in clean else ('https://boost.local/?' + clean.lstrip('?')))
+        vals = parse_qs(parsed.query).get('key')
+        if vals and vals[0].strip():
+            clean = vals[0].strip()
+    return clean
 
 
 class LikesService:
@@ -105,9 +118,9 @@ class LikesService:
         confirm_switch: bool = False,
         same_account: bool = False,
     ) -> dict:
-        clean = (secret or '').strip()
+        clean = _normalize_boost_secret(secret)
         if not clean or len(clean) < 6 or any(ch.isspace() for ch in clean):
-            raise LikesStoreError('Ключ Boost не должен содержать пробелов.')
+            raise LikesStoreError('Ключ Boost не должен содержать пробелов и должен быть длиной от 6 символов.')
         s = self.store.settings()
         try:
             bal_k, curr = await self.boost.balance(clean)
