@@ -7,6 +7,7 @@ from aiogram.types import (
     InputMediaVideo,
     Message,
 )
+from utils import dump_telegram_json
 
 MEDIA_MODELS = {
     "photo": InputMediaPhoto,
@@ -38,7 +39,7 @@ def make_piece(message: Message) -> dict:
         or message.model_extra.get("rich_message")
     ):
         raise ValueError("Защищённые, платные и rich-сообщения пока не поддерживаются.")
-    data = message.model_dump(mode="json", exclude_none=True)
+    data = dump_telegram_json(message, by_alias=False)
     kind = ""
     kwargs = {}
     if message.text is not None:

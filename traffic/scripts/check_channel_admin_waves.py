@@ -67,6 +67,29 @@ def scan(end):
     return waves.scan(app._queue_admin_notifications_tx, OWNERS, now=sample_time(end))
 
 
+def scan_with_competing_commit(end):
+    if db.engine.dialect.name != "sqlite":
+        return scan(end)
+    read_counts = waves._counts
+    concurrent_commit = False
+
+    def counts_with_competing_writer(s, channel_id, *args, **kwargs):
+        nonlocal concurrent_commit
+        result = read_counts(s, channel_id, *args, **kwargs)
+        if channel_id == FIRST and not concurrent_commit:
+            concurrent_commit = True
+            # Commit from a separate connection while the sampler holds its
+            # WAL read snapshot and hasn't persisted the wave.
+            with db.session() as writer, writer.begin():
+                writer.add(db.Setting(key=f"wave_competing_writer:{end}", value="committed"))
+        return result
+
+    with patch.object(waves, "_counts", side_effect=counts_with_competing_writer):
+        delivered = scan(end)
+    assert concurrent_commit
+    return delivered
+
+
 def add_open(s, channel, start, *, title="Канал"):
     s.add(db.Offer(title=title, channel_id=channel, start_at=waves._time(start), description="", is_open=True))
 
@@ -372,6 +395,11 @@ def check_sensitivity_and_ingestion():
         teamlead = SimpleNamespace(tg_id=919100, display_name="Teamlead")
         assert "ca:wstart" in surface_buttons(app._main_menu_view(owner)[1])
         assert "ca:wstart" not in surface_buttons(app._main_menu_view(teamlead)[1])
+        with (patch.object(app._funnel_ui, "profile_status", side_effect=SQLAlchemyError("temporary failure")),
+              patch.object(app.logging, "warning") as warning):
+            available = surface_buttons(app._main_menu_view(owner)[1])
+            assert "ca:wstart" in available and "fb:home" not in available
+            warning.assert_called_once()
     async def check_access():
         for action in ("wstart", "wlist:0", "warchive", f"wnow:{quick}", f"waves:{quick}:60:0", f"wave:{episode.id}:{steady}:60:0",
                        f"wconfig:{quick}:60", "wmode:max:0:60", "waveset:0:0:60:0"):
@@ -578,7 +606,7 @@ def check():
             waves.scan(app._queue_admin_notifications_tx, OWNERS, now=sample_time(BASE), cursor=cursor)
     assert len({call.args[0] for call in sample.call_args_list}) == 2
 
-    delivered = scan(BASE)
+    delivered = scan_with_competing_commit(BASE)
     assert len(delivered) == 3 * len(OWNERS)
     assert scan(BASE) == []
     with db.session() as s:
@@ -609,7 +637,9 @@ def check():
     with db.session() as s, s.begin():
         insert(s, FIRST, BASE, 30)
         insert(s, FIRST, BASE + 1, 30)
-    assert scan(BASE + 2) == []  # The first wave is still active after a separate scan.
+    assert scan_with_competing_commit(BASE + 2) == []  # The active wave survives a second write conflict.
+    with db.session() as s:
+        assert s.get(db.ChannelAdminRequestWave, FIRST).sampled_through == BASE + 2
     assert scan(BASE + 5) == []  # Three quiet two-minute buckets rearm it.
     with db.session() as s, s.begin():
         # A previously long peak can still dominate the full 90-minute history.

@@ -24,7 +24,7 @@ import greeting_campaigns as campaigns
 import greeting_service as greetings
 from blacklist_exports import export_blacklist_csv, export_blacklist_txt
 from teamlead_access import is_owner
-from visual_media import send_visual, upload_reference
+from visual_media import resolve_upload_reference, send_visual, upload_reference, visual_label
 
 router = Router(name="greeting_admin")
 _EXPORT_TASKS: dict[int, asyncio.Task] = {}
@@ -248,7 +248,7 @@ async def _projects(target, page: int = 0) -> None:
 async def _variants(target) -> None:
     data = await asyncio.to_thread(greetings.snapshot)
     lines = ["→ <b>Варианты приветствия</b>", "",
-             "Каждый вариант хранит собственное фото или GIF и URL-кнопку. Выбор идёт равномерным циклом."]
+             "Каждый вариант хранит собственное фото, видео или GIF и URL-кнопку. Выбор идёт равномерным циклом."]
     rows = []
     for number, variant in enumerate(data["variants"], 1):
         extras = (" ▨" if variant["photo"] else "") + (" →" if variant["button_url"] else "")
@@ -267,7 +267,7 @@ async def _variant_detail(target, variant_id: int) -> None:
         await _variants(target)
         return
     text = (f"→ <b>Вариант #{variant_id}</b>\n\n{_h(variant['text'])}\n\n"
-            f"Фото / GIF: {'✓' if variant['photo'] else '—'}\n"
+            f"Медиа: {visual_label(variant['photo']) if variant['photo'] else '—'}\n"
             f"Кнопка: {_h(variant['button_text']) if variant['button_text'] else '—'}\n"
             f"URL: {_h(variant['button_url']) if variant['button_url'] else '—'}")
     await _show(target, text, _kb(
@@ -691,7 +691,7 @@ async def greeting_callback(c: CallbackQuery, state: FSMContext) -> None:
             await state.set_state(GreetingInput.waiting)
             await state.update_data(action=f"variant_{kind}", variant_id=variant_id)
             prompt = {"text": "Отправьте новый текст варианта.",
-                      "photo": "Отправьте фото или GIF-анимацию, не как документ. Для удаления напишите /remove.",
+                      "photo": "Отправьте фото, видео MP4 или GIF-анимацию (можно файлом до 20 МБ). Для удаления напишите /remove.",
                       "button": "Отправьте: Название | https://ссылка. Для удаления напишите /remove."}[kind]
             await _show(c, prompt, _kb(("← Вариант", f"gr:variant:{variant_id}")))
         elif action == "delete":
@@ -809,12 +809,12 @@ async def greeting_callback(c: CallbackQuery, state: FSMContext) -> None:
                 await state.clear()
                 await state.set_state(GreetingInput.waiting)
                 await state.update_data(action="campaign_text")
-                await _show(c, "Отправьте текст рассылки. Затем можно добавить фото или GIF и URL-кнопку.",
+                await _show(c, "Отправьте текст рассылки. Затем можно добавить фото, видео MP4 или GIF и URL-кнопку.",
                             _kb(("← Назад", "gr:campaigns")))
             elif parts[2] == "photo":
                 await state.set_state(GreetingInput.waiting)
                 await state.update_data(action="campaign_photo")
-                await _show(c, "Отправьте фото или GIF-анимацию, не как документ, либо напишите /skip.",
+                await _show(c, "Отправьте фото, видео MP4 или GIF-анимацию (можно файлом до 20 МБ), либо напишите /skip.",
                             _kb(("← Назад", "gr:campaigns")))
             elif parts[2] == "button":
                 await state.set_state(GreetingInput.waiting)
@@ -936,9 +936,9 @@ async def greeting_input(m: Message, state: FSMContext) -> None:
             if action == "variant_text":
                 variant["text"] = raw
             elif action == "variant_photo":
-                variant["photo"] = "" if raw == "/remove" else (upload_reference(m) or "")
+                variant["photo"] = "" if raw == "/remove" else (await resolve_upload_reference(getattr(m, "bot", None), m) or "")
                 if not variant["photo"] and raw != "/remove":
-                    raise ValueError("Отправьте фото или GIF-анимацию, не как документ, либо /remove.")
+                    raise ValueError("Отправьте фото, видео MP4 или GIF-анимацию (можно файлом до 20 МБ), либо /remove.")
             elif action == "variant_button":
                 if raw == "/remove":
                     variant["button_text"], variant["button_url"] = "", ""
@@ -958,12 +958,12 @@ async def greeting_input(m: Message, state: FSMContext) -> None:
             campaigns.validate_content(raw)
             await state.update_data(action="campaign_photo", text=raw, photo="", button_text="", button_url="",
                                     audience=None, preview_token=None)
-            await _show(m, "Теперь отправьте фото или GIF-анимацию, не как документ, либо /skip.",
+            await _show(m, "Теперь отправьте фото, видео MP4 или GIF-анимацию (можно файлом до 20 МБ), либо /skip.",
                         _kb(("→ Без вложения", "gr:campaign:button")))
         elif action == "campaign_photo":
-            photo = "" if raw == "/skip" else (upload_reference(m) or "")
+            photo = "" if raw == "/skip" else (await resolve_upload_reference(getattr(m, "bot", None), m) or "")
             if not photo and raw != "/skip":
-                raise ValueError("Отправьте фото или GIF-анимацию, не как документ, либо /skip.")
+                raise ValueError("Отправьте фото, видео MP4 или GIF-анимацию (можно файлом до 20 МБ), либо /skip.")
             campaigns.validate_content(saved.get("text", ""), photo)
             await state.update_data(action="campaign_button", photo=photo, audience=None, preview_token=None)
             await _show(m, "Теперь отправьте URL-кнопку: Название | https://ссылка или /skip.",

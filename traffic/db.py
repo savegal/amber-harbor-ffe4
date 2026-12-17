@@ -295,6 +295,22 @@ class HubPhotoForward(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
 
 
+class HubPrivateUpdate(Base):
+    """Encrypted Telegram receipts awaiting per-chat dispatch."""
+    __tablename__ = "hub_private_updates"
+
+    bot_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    update_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    payload: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_hub_private_updates_dispatch", "bot_id", "status", "chat_id", "update_id"),
+    )
+
+
 class HubForward(Base):
     __tablename__ = "hub_forwards"
 
@@ -3118,6 +3134,7 @@ def init_db():
     # Register the isolated automation tables for CLI migrations as well as app startup.
     import autoresponder_models  # noqa: F401
     import recruitment_models  # noqa: F401
+    import funnel_models  # noqa: F401
     Base.metadata.create_all(engine)
     # ÐšÐ Ð˜Ð¢Ð˜Ð§Ð Ðž: Ð£Ð±ÐµÐ¶Ð´Ð°ÐµÐ¼Ñ Ñ , Ñ‡Ñ‚Ð¾ WAL mode Ð²ÐºÐ»ÑŽÑ‡ÐµÐ½ Ð´Ð»Ñ  Ñ Ð¸Ð½Ñ…Ñ€Ð¾Ð½Ð½Ð¾Ð³Ð¾ engine
     if is_sqlite_database:
@@ -3137,6 +3154,7 @@ async def async_init_db():
     """
     import autoresponder_models  # noqa: F401
     import recruitment_models  # noqa: F401
+    import funnel_models  # noqa: F401
     async with async_engine.begin() as conn:
         # Ð’ÐºÐ»ÑŽÑ‡Ð°ÐµÐ¼ WAL mode Ð´Ð»Ñ async engine
         if is_sqlite_database:
@@ -3209,6 +3227,42 @@ async def async_session():
         except Exception:
             await session.rollback()
             raise
+
+
+def begin_sqlite_immediate(session_obj) -> None:
+    """Reserve SQLite's writer lock before the first read in a mutating session."""
+    bind = session_obj.get_bind() if hasattr(session_obj, "get_bind") else None
+    if bind is None or str(getattr(bind.dialect, "name", "")).lower() != "sqlite":
+        return
+    connection = session_obj.connection()
+    raw = getattr(connection, "connection", None)
+    driver = getattr(raw, "driver_connection", None)
+    if not bool(getattr(driver, "in_transaction", False)):
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
+def is_db_lock_error(exc: Exception) -> bool:
+    """Recognize transient lock/deadlock errors without retrying unrelated failures."""
+    original = getattr(exc, "orig", None)
+    sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+    if sqlstate:
+        return str(sqlstate) in {"40P01", "40001", "55P03"}
+    message = str(original or exc).lower()
+    return any(phrase in message for phrase in (
+        "database is locked", "database table is locked", "database schema is locked",
+    ))
+
+
+def run_with_db_lock_retry(operation, *, max_attempts: int = 6):
+    """Retry a self-contained DB transaction on transient SQLite/PG lock conflicts."""
+    attempts = max(int(max_attempts), 1)
+    for attempt in range(1, attempts + 1):
+        try:
+            return operation()
+        except OperationalError as exc:
+            if attempt >= attempts or not is_db_lock_error(exc):
+                raise
+            time.sleep(min(1.0, 0.05 * (2 ** min(attempt - 1, 4))))
 
 
 def _migrate_worker_offer_links_remove_unique():
@@ -4615,6 +4669,7 @@ def ensure_schema():
             init_db()  # also enables WAL for the sync engine
             _migrate_pairing_owner_approval()
             _migrate_recruitment_funnel_columns()
+            _migrate_funnel_columns()
             _migrate_team_group_leave_reason_text()
             _ensure_team_group_history_index()
             _ensure_lead_count_calculation_revision_row()
@@ -4784,6 +4839,36 @@ def _migrate_recruitment_funnel_columns() -> None:
             "CREATE INDEX IF NOT EXISTS idx_team_group_requests_auto "
             "ON team_group_join_requests (group_id, status, auto_state, requested_at)"
         )
+
+
+def _migrate_funnel_columns() -> None:
+    """Add funnel reminder/broadcast tracking columns to existing databases."""
+    timestamp_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name == "postgresql" else "DATETIME"
+    specifications = {
+        "funnel_viewers": {
+            "reminder_kind": "VARCHAR(24) NOT NULL DEFAULT ''",
+            "reminder_stage": "INTEGER NOT NULL DEFAULT -1",
+            "reminder_media_sent": "BOOLEAN NOT NULL DEFAULT FALSE",
+        },
+        "funnel_broadcasts": {
+            "run_id": "INTEGER NOT NULL DEFAULT 1",
+        },
+        "funnel_broadcast_deliveries": {
+            "remaining_text": "TEXT",
+        },
+        "funnel_outbox": {
+            "updated_at": timestamp_type,
+        },
+    }
+    with engine.begin() as connection:
+        inspector = inspect(connection)
+        for table, definitions in specifications.items():
+            if not inspector.has_table(table):
+                continue
+            existing = {column["name"] for column in inspector.get_columns(table)}
+            for name, definition in definitions.items():
+                if name not in existing:
+                    connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
 
 def _migrate_lead_ingest_order_column() -> None:

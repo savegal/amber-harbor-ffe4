@@ -79,7 +79,15 @@ def test_home_preserves_order_draft_through_settings_and_requires_explicit_resum
             assert app.saved_order_defaults(7)['fetch_count']==25
             await app.handle({'message':{'text':MAIN_MENU_TEXT,'chat':{'type':'private','id':7},'from':{'id':7}}})
             assert app.db.draft(7)['mode']=='suspended_order'
-            assert {'wiz_continue','create'}<=actions(app.tg.calls[-1][1])
+            payload = app.tg.calls[-1][1]
+            assert {'wiz_continue','create'}<=actions(payload)
+            if rich:
+                body = payload['rich_message']['html']
+                assert body.index('data="create"') < body.index('data="wiz_continue"') < body.index('<table')
+                assert {'create','wiz_continue'}.isdisjoint(keyboard_callbacks(payload))
+            else:
+                first_row = payload['reply_markup']['inline_keyboard'][0]
+                assert [button['callback_data'] for button in first_row] == ['create', 'wiz_continue']
             await app.input_draft(7,'Этот текст не относится к заказу')
             assert app.db.draft(7)['mode']=='suspended_order'
             await app.callback(7,{'data':'wiz_continue'})
@@ -630,7 +638,7 @@ def test_restricted_modes_hide_and_block_member_access_but_keep_owner_access():
             await app.tools_menu(7)
             tool_actions=validate_rich(app.tg.calls[-1][1])
             assert {'new:fetch','new:feedwarm'}.isdisjoint(tool_actions)
-            assert tool_actions=={'stats','schedules','traffic','order_help','home'}
+            assert tool_actions=={'stats','schedules','traffic','order_help','proxies','home'}
 
             await app.create(7)
             create_actions=validate_rich(app.tg.calls[-1][1])

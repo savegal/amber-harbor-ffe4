@@ -51,10 +51,10 @@ def main() -> int:
         has_transition=True,
         transition_available=False,
     )
-    assert "transition:menu" in _callbacks(existing_profile)
+    assert "transition:menu:profile" in _callbacks(existing_profile)
     assert "profile:edit_usdt" in _callbacks(existing_profile)
     empty_profile = kb_profile_edit(has_transition=False, transition_available=False)
-    assert "transition:menu" not in _callbacks(empty_profile)
+    assert all(not callback.startswith("transition:menu") for callback in _callbacks(empty_profile))
     disabled_menu = _callbacks(app._transition_menu_markup(
         {"id": 1, "version": 2, "post_url": "https://t.me/test/1"},
         automation_enabled=False,

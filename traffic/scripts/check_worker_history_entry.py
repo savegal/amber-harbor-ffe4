@@ -36,6 +36,9 @@ class State:
     def __init__(self):
         self.data = {"unfinished_wallet_form": True}
 
+    async def get_state(self):
+        return "WorkerProfileForm:wallet"
+
     async def clear(self):
         self.data.clear()
 

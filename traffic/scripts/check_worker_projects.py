@@ -18,6 +18,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import app
+import db
 from db import Base, FinancialAdjustment, Lead, Offer, OfferWorkerFinal, Payment, PaymentItem, PaymentProjectClaim, Worker
 
 
@@ -111,10 +112,12 @@ def main() -> int:
             ])
 
         original_session = app.session
+        original_session_factory = db.SessionLocal
         original_is_admin = app.is_admin
         original_has_permission = app.has_permission
         try:
             app.session = lambda: Session()
+            db.SessionLocal = Session
             app.is_admin = lambda _tg_id: True
             app.has_permission = lambda _tg_id, _permission: True
 
@@ -136,6 +139,7 @@ def main() -> int:
             assert f"adm_w:{worker.id}:pg:3" in callbacks
         finally:
             app.session = original_session
+            db.SessionLocal = original_session_factory
             app.is_admin = original_is_admin
             app.has_permission = original_has_permission
             engine.dispose()

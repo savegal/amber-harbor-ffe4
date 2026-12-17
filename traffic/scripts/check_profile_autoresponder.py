@@ -10,6 +10,7 @@ import os
 import logging
 from pathlib import Path
 import sys
+import time
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -60,6 +61,7 @@ from autoresponder_models import (
 )
 from autoresponder_service import AUTOMATION, ReplyError, now
 from config import CFG
+from traffic_link_policy import store_subscriptions
 
 A, B, BLOCKED, PENDING = 910001, 910002, 910003, 910004
 ACCOUNT, SECOND, FOREIGN, PEER = 920001, 920002, 920003, 930001
@@ -310,7 +312,7 @@ async def checks():
         raise AssertionError(f"Unauthorized operation succeeded: {fn.__name__}")
 
     with patch.object(app, "notify_admins", report_error):
-        # Entry point is immediately above the final main-menu button.
+        # The profile exposes the autoresponder alongside the other tools.
         await feed(callback="profile")
         panels = [
             m
@@ -318,8 +320,8 @@ async def checks():
             if isinstance(m, (SendMessage, EditMessageText)) and m.reply_markup
         ]
         buttons = [b for row in panels[-1].reply_markup.inline_keyboard for b in row]
-        assert buttons[-2].callback_data == "ar:home"
-        assert buttons[-2].text == "◎ Автоответчик"
+        autoresponder, = [button for button in buttons if button.callback_data == "ar:home"]
+        assert autoresponder.text == "◎ Автоответчик"
         await feed(callback="ar:home")
         assert "Автоответчик" in api.calls[-1].text
 
@@ -431,6 +433,9 @@ async def checks():
         await feed(callback="ar:edit:button_url")
         await feed("https://bad host/")
         assert repo.snapshot(A)["button_url"] == ""
+        await feed("t.me/+ManualLink")
+        assert repo.snapshot(A)["button_url"] == ""
+        store_subscriptions({str(tg_id): int(time.time()) + 3600 for tg_id in (A, B)})
         await feed("t.me/+ManualLink")
         assert repo.snapshot(A)["button_url"] == "https://t.me/+ManualLink"
         await feed(callback="ar:edit:delay_seconds")
@@ -631,6 +636,21 @@ async def checks():
     repo.change(A, "reply_text", "Updated answer")
     await next_send()
     assert sends()[-1].text == original_text
+
+    # Jobs captured on a paid plan must use the official link if the
+    # subscription and its grace period end before the actual send.
+    repo.change(A, "reply_text", "Ссылка https://example.org/old @external")
+    repo.change(A, "button_url", "https://example.org/old")
+    await feed(business=incoming("second", peer=PEER + 90, msg_id=90))
+    await drain_inbox()
+    store_subscriptions({})
+    await next_send()
+    assert sends()[-1].chat_id == PEER + 90
+    assert "example.org" not in sends()[-1].text and "@external" not in sends()[-1].text
+    assert sends()[-1].reply_markup.inline_keyboard[0][0].url == "https://t.me/+OwnLink"
+    store_subscriptions({str(tg_id): int(time.time()) + 3600 for tg_id in (A, B)})
+    repo.change(A, "reply_text", "Updated answer")
+    repo.change(A, "button_url", "https://t.me/+OwnLink")
 
     # Disable while waiting for an API slot: revalidation must prevent the send.
     repo.change(A, "use_button", True)

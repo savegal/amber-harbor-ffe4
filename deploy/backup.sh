@@ -14,7 +14,7 @@ staging=$(mktemp -d "$backup_root/.proxima-hub-$stamp.XXXXXX")
 destination="$backup_root/${staging##*/.}"
 running=$(docker compose ps --services --status running)
 restart=()
-for service in traffic soft; do
+for service in traffic soft funnel_bots; do
     if grep -Fxq "$service" <<< "$running"; then
         restart+=("$service")
     fi

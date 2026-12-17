@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -16,6 +15,7 @@ os.environ["APP_ENV"] = "development"
 os.environ.setdefault("BOT_TOKEN", "123456:TESTTOKEN")
 
 import app  # noqa: E402
+import db  # noqa: E402
 from keyboards import build_pagination_row, kb_back, kb_main, kb_paginated  # noqa: E402
 from texts import OFFERS_EMPTY, HISTORY_EMPTY, HISTORY_OPS_EMPTY  # noqa: E402
 
@@ -25,18 +25,23 @@ def rows(markup):
 
 
 def main() -> int:
-    with patch.object(app, "_main_menu_offer_state", return_value=(1, 47)), \
-            patch.object(app, "_project_top_is_enabled", return_value=True), \
+    db.init_db()
+    with db.session() as s, s.begin():
+        worker = db.Worker(tg_id=123, display_name="Траффер_1", username="traffer1", is_approved=True)
+        offer = db.Offer(title="Тестовый оффер", channel_id=-1004700000000, description="")
+        s.add_all((worker, offer))
+        s.flush()
+        offer_id = offer.id
+    with patch.object(app, "_project_top_is_enabled", return_value=True), \
             patch.object(app, "is_owner", return_value=False), \
             patch.object(app, "load_teamlead_access", return_value=None):
-        text, markup = app._main_menu_view(
-            SimpleNamespace(tg_id=123, display_name="Траффер_1", username="traffer1"),
-        )
-    assert "Привет, *Траффер\\_1*!" in text
+        text, markup = app._main_menu_view(worker)
+    assert text.startswith(f"*{app.BTN_HUB_OFFERS}*")
     assert "Выбери раздел ниже." in text
-    assert rows(markup)[0] == [("→ Открыть текущий оффер", "offer_open:47:from:menu")]
+    assert rows(markup)[0] == [("→ Тестовый оффер", f"offer_open:{offer_id}:from:menu")]
+    assert any(("◈ Бот-воронка", "fb:home") in row for row in rows(markup))
     assert rows(kb_main(is_admin=False, active_offers_count=0))[2] == [
-        ("≡ История", "history"), ("₽ Выплата", "payout"),
+        ("≡ История", "history"), ("₽ Выплата", "payout:traffic"),
     ]
 
     items = list(range(13))

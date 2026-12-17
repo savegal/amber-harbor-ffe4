@@ -24,6 +24,33 @@ def _buttons(markup) -> list[tuple[str, str]]:
 
 
 def main() -> int:
+    from unittest.mock import patch
+    import hub_navigation
+    from hub_navigation import Trail, is_back, readable
+
+    root = Trail().next("hub:main", 42, back=False, reset=True)
+    first = root.next("offers:page:2", 42, back=False, reset=False)
+    paged = first.next("offers:page:3", 42, back=False, reset=False)
+    switched = paged.next("hub:soft", 43, back=False, reset=False)
+    assert switched.previous == ("hub:main", "offers:page:3")
+    assert switched.next(switched.previous[-1], 43, back=True, reset=False).previous == ("hub:main",)
+    assert switched.next("hub:main", 43, back=False, reset=True).previous == ()
+    assert readable("adm_payments:pending:3") == "adm_payments:pending:3"
+    assert readable("payout:confirm:3") is None
+    assert readable("adm_payments:approve:3") is None
+    assert readable("adm_soft_toggle:5:0:2:confirm") is None
+    assert readable("adm_link_perm_edit:5") is None
+    assert is_back("◇ ‹ К списку") and not is_back("← Ранее")
+    settings = {}
+    with (patch.object(hub_navigation, "get_setting", side_effect=settings.get),
+          patch.object(hub_navigation, "set_setting", side_effect=settings.__setitem__)):
+        awaiting = switched.next("wc:r:" + "a" * 32, 43, back=False, reset=False, pending_update=80)
+        hub_navigation.acknowledge_delivery(100, 79, 45)
+        hub_navigation.save(100, awaiting)
+        assert hub_navigation.load(100) == awaiting
+        hub_navigation.acknowledge_delivery(100, 80, 46)
+        restored = hub_navigation.load(100)
+        assert restored.message_id == 46 and restored.previous == awaiting.previous
     offer_id = 731
 
     # An admin using the ordinary offer catalogue must remain in that

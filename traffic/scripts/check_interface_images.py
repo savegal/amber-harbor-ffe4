@@ -9,6 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import EditMessageMedia, SendPhoto
+
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
@@ -36,11 +39,14 @@ class _FakePanelBot:
 
     async def send_photo(self, **_kwargs):
         self.photo_attempts += 1
-        raise RuntimeError("bad Telegram file_id")
+        raise TelegramBadRequest(method=SendPhoto(chat_id=1001, photo="broken"), message="bad Telegram file_id")
 
     async def edit_message_media(self, **_kwargs):
         self.photo_attempts += 1
-        raise RuntimeError("bad Telegram file_id")
+        raise TelegramBadRequest(
+            method=EditMessageMedia(chat_id=1001, message_id=501, media=_kwargs["media"]),
+            message="bad Telegram file_id",
+        )
 
     async def edit_message_text(self, **_kwargs):
         self.text_edits += 1
@@ -177,7 +183,7 @@ def main() -> int:
 
         # A broken saved Telegram file_id must result in the regular text menu.
         app._main_menu_view = lambda _worker: ("⌂ Menu", "inline-menu")
-        app._main_menu_photo_file_id = lambda: "broken-file-id"
+        app._save_interface_image_slot("offers", file_id="broken-file-id", visible=True)
 
         class FakeIncomingMessage:
             def __init__(self) -> None:
@@ -186,7 +192,10 @@ def main() -> int:
 
             async def answer_photo(self, **_kwargs):
                 self.photo_attempts += 1
-                raise RuntimeError("Telegram rejected photo")
+                raise TelegramBadRequest(
+                    method=SendPhoto(chat_id=1001, photo="broken-file-id"),
+                    message="wrong file identifier",
+                )
 
             async def answer(self, text, reply_markup=None, **_kwargs):
                 self.text_answers.append((text, reply_markup))
@@ -205,7 +214,7 @@ def main() -> int:
         # /start installs the persistent bottom keyboard through a short
         # visible message. Deleting it can hide the reply button on clients.
         # The actual menu arrives once with its final inline controls.
-        app._main_menu_photo_file_id = lambda: None
+        app._save_interface_image_slot("offers", file_id="broken-file-id", visible=False)
 
         class FakeBootstrapMenu:
             chat = SimpleNamespace(id=1001)
@@ -236,24 +245,26 @@ def main() -> int:
                 return SimpleNamespace(chat=SimpleNamespace(id=1001), message_id=502)
 
         bootstrap_incoming = FakeBootstrapIncoming()
-        asyncio.run(
-            app._answer_main_menu(
-                bootstrap_incoming,
-                SimpleNamespace(id=1, tg_id=1001),
-                install_bottom_keyboard=True,
+        with patch.object(app, "set_ui_state") as remember:
+            asyncio.run(
+                app._answer_main_menu(
+                    bootstrap_incoming,
+                    SimpleNamespace(id=1, tg_id=1001),
+                    install_bottom_keyboard=True,
+                )
             )
-        )
+        remember.assert_called_once_with(1, {"chat_id": 1001, "last_message_id": 502})
         assert len(bootstrap_incoming.answers) == 2
         installer_text, installer_markup = bootstrap_incoming.answers[0]
         assert installer_text == "⌂ Кнопка «Главное меню» доступна под полем ввода."
-        assert installer_markup.keyboard[0][0].text == "⌂ Главное меню"
+        assert installer_markup.keyboard[0][0].text == "🏠 Меню"
         assert bootstrap_incoming.answers[-1] == ("⌂ Menu", "inline-menu")
         assert bootstrap_incoming.bootstrap.edit_attempts == 0
         assert bootstrap_incoming.bootstrap.deleted is False
 
         # A configured menu photo follows the same atomic path: the visible
         # photo already contains its final inline controls when it appears.
-        app._main_menu_photo_file_id = lambda: "valid-photo"
+        app._save_interface_image_slot("offers", file_id="valid-photo", visible=True)
 
         class FakePhotoIncoming(FakeBootstrapIncoming):
             def __init__(self) -> None:
@@ -265,13 +276,15 @@ def main() -> int:
                 return SimpleNamespace(chat=SimpleNamespace(id=1001), message_id=503)
 
         photo_incoming = FakePhotoIncoming()
-        asyncio.run(
-            app._answer_main_menu(
-                photo_incoming,
-                SimpleNamespace(id=1, tg_id=1001),
-                install_bottom_keyboard=True,
+        with patch.object(app, "set_ui_state") as remember:
+            asyncio.run(
+                app._answer_main_menu(
+                    photo_incoming,
+                    SimpleNamespace(id=1, tg_id=1001),
+                    install_bottom_keyboard=True,
+                )
             )
-        )
+        remember.assert_called_once_with(1, {"chat_id": 1001, "last_message_id": 503})
         assert len(photo_incoming.answers) == 1
         assert len(photo_incoming.photo_calls) == 1
         assert photo_incoming.photo_calls[0]["photo"] == "valid-photo"
@@ -362,7 +375,7 @@ def main() -> int:
                 photo="broken-file-id",
             )
         )
-        assert shown_as_photo is False
+        assert shown_as_photo is True
         assert panel_bot.photo_attempts == 1
         assert panel_bot.text_edits == 1
         assert remembered[-1][1] == {
@@ -461,7 +474,7 @@ def main() -> int:
                 photo="valid-file-id",
             )
         )
-        assert shown_as_photo is False
+        assert shown_as_photo is True
         assert long_panel_bot.photo_attempts == 0
         assert long_panel_bot.text_edits == 1
     finally:

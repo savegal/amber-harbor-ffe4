@@ -9,6 +9,8 @@ from aiogram.fsm.context import FSMContext
 
 from keyboards import kb_back, kb_profile_edit, kb_profile_usdt_wallets
 from config import CFG
+from funnel_hub_ui import profile_status as _funnel_profile_status
+from hub_features import HUB_FEATURES
 from notifier_control import read_control_tx
 from db import (
     Worker,
@@ -27,6 +29,7 @@ from utils import (
     usdt_network_label,
     valid_usdt_address,
 )
+from autoresponder_service import traffer_autoresponder_feature_enabled_tx
 from transition_runtime import automation_enabled, worker_transition_summary
 from texts import ACCESS_DENIED, BRAND_NAME, PENDING
 
@@ -80,7 +83,7 @@ def _worker_notifier_snapshot(worker_id: int) -> tuple[str, bool, str | None]:
         subscription = s.get(TrafferNotifierSubscription, int(worker_id))
         if subscription is not None:
             candidate = str(subscription.mode or "off").strip().lower()
-            mode = candidate if candidate in {"off", "every", "first"} else "off"
+            mode = candidate if candidate in {"off", "every", "first", "all", "offer"} else "off"
             connected = subscription.notifier_chat_id is not None
     username = str(control.get("username") or get_setting("lead_notifier_bot_username", "") or "").strip().lstrip("@")
     notifier_url = (
@@ -156,13 +159,19 @@ async def cb_profile_menu(
         wallet_lines.append(f"{branch} {usdt_network_label(network)}{preferred_mark}: {value}")
     transition_available = automation_enabled()
     transition = worker_transition_summary(int(w.id))
-    notifier_mode, notifier_connected, notifier_url = _worker_notifier_snapshot(int(w.id))
+    notifier_mode, notifier_connected, notifier_url = (
+        _worker_notifier_snapshot(int(w.id)) if HUB_FEATURES.lead_notifier_ui else ("off", False, None)
+    )
     with session() as s:
-        notifier_globally_enabled = read_control_tx(s)["enabled"]
+        notifier_globally_enabled = HUB_FEATURES.lead_notifier_ui and read_control_tx(s)["enabled"]
+        autoresponder_available = traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
+        funnel_status = _funnel_profile_status(s, w.id)
     notifier_mode_label = {
         "off": "выключены",
         "every": "каждая заявка",
         "first": "только первая заявка в каждом оффере",
+        "all": "мои заявки и заявки всех трафферов",
+        "offer": "все заявки открытых офферов",
     }[notifier_mode]
     notifier_connection_label = (
         "подключён"
@@ -192,6 +201,14 @@ async def cb_profile_menu(
             f"{transition_line}"
         )
 
+    notifier_section = (
+        "◎ *Уведомления о заявках*\n"
+        + ("• Администратор отключил уведомления. Самостоятельно включить их пока нельзя.\n" if not notifier_globally_enabled else "")
+        + f"• Режим: {notifier_mode_label}\n"
+        f"• Отдельный бот: {notifier_connection_label}\n\n"
+        if HUB_FEATURES.lead_notifier_ui else ""
+    )
+    funnel_section = f"◈ *Бот-воронка* · {funnel_status}\n\n" if funnel_status else ""
     text = (
         f"◎ *Профиль · {BRAND_NAME}*\n\n"
         "*Аккаунт*\n"
@@ -201,11 +218,7 @@ async def cb_profile_menu(
         "◇ *USDT-кошельки*\n"
         f"{'\n'.join(wallet_lines)}"
         f"{transition_section}\n\n"
-        "◎ *Уведомления о заявках*\n"
-        + ("• Администратор отключил уведомления. Самостоятельно включить их пока нельзя.\n" if not notifier_globally_enabled else "")
-        +
-        f"• Режим: {notifier_mode_label}\n"
-        f"• Отдельный бот: {notifier_connection_label}\n\n"
+        f"{notifier_section}{funnel_section}"
         "✦ Звездой отмечена сеть, которую бот предложит первой при выплате.\n"
         "Имя и username берутся из Telegram."
     )
@@ -217,8 +230,10 @@ async def cb_profile_menu(
             has_usdt=bool(preferred_address),
             has_transition=bool(transition),
             transition_available=transition_available,
+            autoresponder_available=autoresponder_available,
             notifier_url=notifier_url,
             notifier_connected=notifier_connected,
+            funnel_available=funnel_status is not None,
         ),
         parse_mode="Markdown",
         message=c.message,

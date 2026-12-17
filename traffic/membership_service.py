@@ -41,6 +41,7 @@ from db import (
     WorkerUnitLimit,
     WorkerUnitRate,
     WorkerUnitRateHistory,
+    begin_sqlite_immediate,
 )
 from audience_collection import record_capture_tx
 from greeting_service import capture_event_tx, observe_admin_tx
@@ -1899,6 +1900,7 @@ def accept_membership_event(session_factory, **raw: Any) -> dict[str, Any]:
     try:
         with session_factory() as s:
             with s.begin():
+                begin_sqlite_immediate(s)
                 accepted = _accept_membership_event_tx(s, **prepared)
     except IntegrityError:
         # A concurrent consumer can win the event-key uniqueness race. Read

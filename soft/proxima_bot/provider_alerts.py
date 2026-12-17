@@ -89,9 +89,10 @@ def report_diagnostics(report:dict)->list[tuple[str,str]]:
 
 
 class ProviderAlerts:
-    def __init__(self, tg:Telegram, owner_id:int):
+    def __init__(self, tg:Telegram, owner_id:int, *, outbox=None):
         self.tg = tg
         self.owner_id = owner_id
+        self.outbox = outbox
         self.pending:asyncio.Queue[tuple[str,dict|None]] = asyncio.Queue(maxsize=QUEUE_LIMIT)
         self.recent:OrderedDict[tuple,float] = OrderedDict()
 
@@ -99,11 +100,18 @@ class ProviderAlerts:
         now = time.monotonic()
         while self.recent and now-next(iter(self.recent.values()))>=REPEAT_SECONDS:
             self.recent.popitem(last=False)
-        if key in self.recent or self.pending.full():return
+        if key in self.recent or (self.outbox is None and self.pending.full()):return
         # Bound memory even if many distinct requests fail during the cooldown.
         if len(self.recent)>=QUEUE_LIMIT*4:self.recent.popitem(last=False)
         self.recent[key] = now
-        self.pending.put_nowait((message, markup))
+        if self.outbox is not None:
+            from hashlib import sha256
+            digest = sha256(repr(key).encode()).hexdigest()
+            self.outbox.enqueue(f"provider:{digest}:{int(time.time()) // REPEAT_SECONDS}",
+                                self.owner_id, "operations", "Диагностика TikTok",
+                                text=soft_notice(message), markup=markup)
+        else:
+            self.pending.put_nowait((message, markup))
 
     def request(self, cabinet:str, method:str, path:str, error:ApiError, *, task_id:str='',
                 markup:dict|None=None, extra_lines:tuple[str,...]=())->None:

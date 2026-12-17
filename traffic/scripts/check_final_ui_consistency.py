@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,10 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+os.environ.update(DATABASE_URL="sqlite:///:memory:", APP_ENV="development", PROXIMA_DISABLE_DOTENV="true")
+
 import app
+import db
 import features_ext
 from keyboards import kb_approval, kb_paginated
 from texts import (
@@ -56,6 +60,7 @@ def _callback_handlers_without_direct_answer(source_path: Path) -> set[str]:
 
 
 def main() -> int:
+    db.init_db()
     # One formatter must cover small, teen, large and signed Russian counters.
     cases = {
         0: "0 заявок",
@@ -220,6 +225,7 @@ def main() -> int:
     # Every callback either answers directly or is one of the audited aliases/delegates.
     expected_delegates = {
         "cb_offer_take",
+        "cb_hub_switch",
         "cb_my_stats",
         "cb_my_stats_daily",
         "adm_global",

@@ -40,7 +40,7 @@ def main() -> int:
         import app
         import db
         import keyboards
-        from texts import BTN_MAIN_MENU
+        from texts import BTN_HUB_OFFERS, BTN_HUB_TIKTOK
 
         db.ensure_schema()
 
@@ -67,17 +67,16 @@ def main() -> int:
                 _, kb_s = app._main_menu_view(softy)
                 _, kb_t = app._main_menu_view(tronly)
                 _, kb_o = app._main_menu_view(owner)
-                assert ("◆ TikTok · Proxima Soft", "hub:soft") in _flat_cbs(kb_s)
-                assert ("◆ TikTok · Proxima Soft", "hub:soft") in _flat_cbs(kb_o)
+                assert (BTN_HUB_TIKTOK, "hub:soft") in _flat_cbs(kb_s)
+                assert (BTN_HUB_TIKTOK, "hub:soft") in _flat_cbs(kb_o)
                 assert all(cb != "hub:soft" for _, cb in _flat_cbs(kb_t))
 
                 # 2. kb_bottom_main_menu formats
                 default_rows = [[b.text for b in row] for row in keyboards.kb_bottom_main_menu().keyboard]
                 tr_soft_rows = [[b.text for b in row] for row in keyboards.kb_bottom_main_menu(show_soft=True, in_soft=False).keyboard]
                 in_soft_rows = [[b.text for b in row] for row in keyboards.kb_bottom_main_menu(show_soft=True, in_soft=True).keyboard]
-                assert default_rows == [[BTN_MAIN_MENU]]
-                assert tr_soft_rows == [[BTN_MAIN_MENU, "◆ TikTok"]]
-                assert in_soft_rows == [[BTN_MAIN_MENU, "◆ Офферы"]]
+                assert default_rows == [["🏠 Меню", BTN_HUB_OFFERS]]
+                assert tr_soft_rows == in_soft_rows == [["🏠 Меню"], [BTN_HUB_OFFERS, BTN_HUB_TIKTOK]]
 
                 # 3. _admin_menu_view shows hub:soft_admin ONLY to owner
                 _, adm_owner = app._admin_menu_view(9001)
@@ -90,6 +89,9 @@ def main() -> int:
                 res_t = app._render_offer_links(app.bot, tronly, offer_id, force_refresh=True)
                 assert ("◆ Открыть Proxima Soft", "hub:soft") in _flat_cbs(res_s["kb"])
                 assert all(cb != "hub:soft" for _, cb in _flat_cbs(res_t["kb"]))
+                for worker in (softy, owner):
+                    links = app._render_offer_links(app.bot, worker, offer_id, offer_page=-1, force_refresh=True)
+                    assert ("‹ К офферу", f"offer_open:{offer_id}:from:menu") in _flat_cbs(links["kb"])
 
             # 5. Soft batch image & wizard callbacks match Soft router filter (never lost as stale)
             assert app._is_soft_callback_data("images:batch:comments:abc") is True
@@ -106,12 +108,14 @@ def main() -> int:
                     w.last_section = "soft"
                 cb_adm_soft = SimpleNamespace(id="cb_a1", data="admin", from_user=owner_u, message=c_msg, answer=AsyncMock())
                 with (
-                    patch.object(app, "_hub_open_traffic", new=AsyncMock(return_value=True)) as switch_mock,
+                    patch.object(app, "_leave_hub_soft", new=AsyncMock()) as suspend,
                     patch.object(app, "edit_panel", new=AsyncMock()) as ep_mock,
                 ):
                     await app.cb_admin(cb_adm_soft)
-                    switch_mock.assert_awaited_once_with(cb_adm_soft, state=None, admin=True)
-                    assert ep_mock.await_count == 0
+                    suspend.assert_awaited_once()
+                    ep_mock.assert_awaited_once()
+                    assert "Панель владельца" in ep_mock.await_args.args[2]
+                    assert app._load_hub_worker(9001).last_section == "traffic"
 
                 with db.session() as s, s.begin():
                     w = s.scalar(db.select(db.Worker).where(db.Worker.tg_id == 9001))
@@ -128,19 +132,17 @@ def main() -> int:
                 message = SimpleNamespace(from_user=owner_u, chat=Chat(id=9001, type="private"), answer=AsyncMock())
                 context = FSMContext(app.dp.storage, StorageKey(bot_id=app.bot.id, chat_id=9001, user_id=9001))
                 with (
-                    patch.object(app, "_hub_open_traffic", AsyncMock()) as traffic_menu,
+                    patch.object(app, "_open_hub_main_menu", AsyncMock()) as home_menu,
                     patch.object(app, "_hub_open_soft", AsyncMock(return_value=True)) as soft_menu,
-                    patch.object(app, "_answer_main_menu", AsyncMock()) as traffic_button_menu,
                 ):
                     await app.cmd_menu(message, context)
                     await app.bottom_main_menu(message, context)
-                    traffic_menu.assert_awaited_once()
-                    traffic_button_menu.assert_awaited_once()
-                    soft_menu.assert_not_awaited()
+                    assert home_menu.await_count == 2
                     app._set_worker_last_section_sync(9001, "soft")
                     await app.cmd_menu(message, context)
                     await app.bottom_main_menu(message, context)
-                    assert soft_menu.await_count == 2
+                    assert home_menu.await_count == 4
+                    soft_menu.assert_not_awaited()
 
                 await context.set_state(app.PayForm.usdt)
                 query = Update.model_validate({"update_id": 5000, "callback_query": {
@@ -151,9 +153,16 @@ def main() -> int:
                     "message_id": 10, "date": 1700000000, "chat": {"id": 9001, "type": "private"},
                     "from": owner_u.model_dump(), "text": "Новый ввод Soft",
                 }})
-                with patch.object(app, "_forward_update_to_soft", AsyncMock(return_value=(True, None))) as forward:
-                    assert await app._route_hub_input(query, context)
-                    assert await context.get_state() is None
+                with (
+                    patch.object(app, "_forward_update_to_soft", AsyncMock(return_value=(True, None))) as forward,
+                    patch.object(app.bot.session, "make_request", AsyncMock(return_value=True)),
+                ):
+                    assert await app._route_hub_input(query.model_copy(update={
+                        "callback_query": query.callback_query.as_(app.bot),
+                    }), context)
+                    assert await context.get_state() == app.PayForm.usdt.state
+                    forward.assert_not_awaited()
+                    await context.clear()
                     assert await app._route_hub_input(text, context)
                     assert forward.await_args.args[0]["message"]["text"] == "Новый ввод Soft"
 
@@ -163,6 +172,102 @@ def main() -> int:
                     assert app._resolve_hub_worker_section(owner, owner_ids=[9001]) == "traffic"
                     for panel in (app._main_menu_view(owner), app._admin_menu_view(9001)):
                         assert all(not cb.startswith("hub:soft") for _, cb in _flat_cbs(panel[1]))
+
+                # 7. Hub Menu ("🏠 Меню") renders data in Rich tables and keeps inline buttons untouched.
+                owner = app._load_hub_worker(9001)
+                with (
+                    patch.object(app, "_fetch_soft_member_summary", AsyncMock(return_value={
+                        "active_orders": 1, "queued_orders": 2,
+                        "account_count": 140, "available_accounts": 102,
+                        "subscription_label": "владелец <test>",
+                        "is_active": True, "is_blocked": False,
+                        "has_draft": False, "can_create_order": True,
+                    })),
+                    patch.object(app, "_hub_home_snapshot", return_value=(
+                        15000, 1, {"lead_count": 3, "total_earned_cents": 45000, "pending_payout_cents": 5000, "period_exact": True},
+                    )),
+                    patch.object(app, "_main_menu_photo_file_id", return_value=None),
+                    patch.object(app, "_read_hub_draft", return_value=None),
+                    patch.object(app, "edit_panel", AsyncMock()) as menu_edit,
+                ):
+                    await app._open_hub_main_menu(message, owner, context)
+                    panel_arg = menu_edit.await_args.args[2]
+                    markup_arg = menu_edit.await_args.args[3]
+                    assert hasattr(panel_arg, "rich_html")
+                    assert "<h2>Proxima Hub</h2>" in panel_arg.rich_html
+                    assert panel_arg.rich_html.count("<table bordered striped compact>") == 2
+                    assert "<caption>🎬 Кабинет TikTok</caption>" in panel_arg.rich_html
+                    assert "<caption>💼 Офферы и доход</caption>" in panel_arg.rich_html
+                    assert "владелец &lt;test&gt;" in panel_arg.rich_html
+                    assert "<b>102</b> из 140 активны" in panel_arg.rich_html
+                    assert "Выплаты на проверке" in panel_arg.rich_html
+                    assert "Начисления по цене заказчика." in panel_arg.rich_html
+                    assert "Сегодня по Киеву" in str(panel_arg)
+                    assert _flat_cbs(markup_arg) == [
+                        ("＋ Новый заказ", "hub:soft:create"),
+                        (BTN_HUB_TIKTOK, "hub:soft"),
+                        (BTN_HUB_OFFERS, "hub:traffic"),
+                        ("▤ Моя статистика", "my_stats:overview:pg:0:h"),
+                        ("₽ Выплаты", "hub:funds"),
+                        ("◎ Профиль", "profile"),
+                        ("? Помощь", "hub:help"),
+                        ("◈ Панель владельца", "hub:owner"),
+                    ]
+
+                # Traffic-only worker menu & unavailable summary fallbacks
+                tr_panel = app._hub_main_menu_panel(
+                    tronly, has_soft=False, summary=None,
+                    offers_snapshot=(2500, 0, {"lead_count": 0, "total_earned_cents": 0, "period_exact": False}),
+                )
+                assert tr_panel.rich_html.count("<table bordered striped compact>") == 1
+                assert "<caption>💼 Офферы и доход</caption>" in tr_panel.rich_html
+                assert "Отметка ≈ — примерное значение." in tr_panel.rich_html
+                assert "Начисления по цене заказчика" not in tr_panel.rich_html
+                unavail_panel = app._hub_main_menu_panel(
+                    softy, has_soft=True, summary=None, offers_snapshot=None,
+                )
+                assert "<h3>🎬 Кабинет TikTok</h3><p>Сводка временно недоступна.</p>" in unavail_panel.rich_html
+                assert "<h3>💼 Офферы и доход</h3><p>Сводка временно недоступна.</p>" in unavail_panel.rich_html
+
+                # Rich render recovers via SendRichMessage when EditRichMessage rejects media change
+                import rich_ui as _rich_ui
+                from aiogram.exceptions import TelegramBadRequest
+                from aiogram.types import Message as _TgMsg
+
+                sent_methods = []
+                async def fake_bot(method):
+                    sent_methods.append(method.__api_method__)
+                    if method.__api_method__ == "editMessageText":
+                        raise TelegramBadRequest(method=method, message="Bad Request: message has no media")
+                    return _TgMsg.model_validate({
+                        "message_id": 777, "date": 1700000000,
+                        "chat": {"id": 9001, "type": "private"}, "text": "ok",
+                    })
+                fake_bot.delete_message = AsyncMock()
+                assert await _rich_ui.render(
+                    fake_bot, owner, tr_panel, None,
+                    message=_TgMsg.model_validate({
+                        "message_id": 700, "date": 1700000000,
+                        "chat": {"id": 9001, "type": "private"}, "text": "prev",
+                    }),
+                    photo="photo_file_id_123",
+                ) is True
+                assert sent_methods == ["editMessageText", "sendRichMessage"]
+                fake_bot.delete_message.assert_awaited_once_with(chat_id=9001, message_id=700)
+
+                # /start always sends a fresh menu message rather than editing a scrolled-up ui_state panel.
+                app._set_worker_last_section_sync(9001, "traffic")
+                start_msg = SimpleNamespace(
+                    from_user=owner_u, chat=Chat(id=9001, type="private"), text="/start", answer=AsyncMock(),
+                )
+                with (
+                    patch.object(app, "_get_bot_username", AsyncMock(return_value="testbot")),
+                    patch.object(app, "_install_hub_keyboard", AsyncMock()),
+                    patch.object(app, "_open_hub_main_menu", AsyncMock()) as start_menu,
+                ):
+                    await app.on_start(start_msg, context)
+                    start_menu.assert_awaited_once()
+                    assert start_menu.await_args.kwargs.get("new_message") is True
 
             asyncio.run(run())
         finally:

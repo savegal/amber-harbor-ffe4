@@ -139,11 +139,8 @@ async def checks():
           patch.object(app, "_get_bot_username", username)):
         try:
             calls = await feed("/start")
-            assert len(calls) == 2 and all(isinstance(call, SendMessage) for call in calls)
-            assert calls[0].reply_markup.is_persistent
-            assert calls[0].reply_markup.keyboard[0][0].text == app._BTN_NOTIFIER_MODE
-            assert "Режим задаёт администратор" not in calls[0].text
-            assert {button.callback_data for row in calls[1].reply_markup.inline_keyboard for button in row} == {
+            assert len(calls) == 1 and isinstance(calls[0], SendMessage)
+            assert {button.callback_data for row in calls[0].reply_markup.inline_keyboard for button in row} == {
                 "notifier:mode:every", "notifier:mode:first", "notifier:mode:off", "notifier:mode"}
             assert subscription().mode == "off" and subscription().notifier_chat_id == A
             assert isinstance((await feed(app._BTN_NOTIFIER_MODE))[0], SendMessage)
@@ -152,7 +149,7 @@ async def checks():
             calls = await feed(data="notifier:mode:every")
             assert isinstance(calls[0], AnswerCallbackQuery) and isinstance(calls[-1], EditMessageText)
             assert subscription().mode == "every"
-            print("OK real /start, persistent Mode button, command and callback routing", flush=True)
+            print("OK one setup screen, command and callback routing", flush=True)
 
             raw = [enqueue(), enqueue()]
             assert all(raw)

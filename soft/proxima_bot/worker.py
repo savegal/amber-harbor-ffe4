@@ -20,7 +20,7 @@ from .db import (QUEUED_POOL_CHANGE, RECONCILE_HOLD_CODES, TERMINAL_STATES, UNKN
 from .config import Config, TOKORA_TASK_SLOTS
 from .operations import VALID_ID
 from .brand import soft_notice
-from .presentation import h, public_system_text
+from .presentation import h, keyboard, public_system_text
 from .provider_alerts import request_diagnostic
 from .proxy_traffic import (assign_personal_proxies, ensure_proxy_workspace_idle, personal_account_has_proxy, personal_proxy_inventory,
                             proxy_row_status, shared_proxy_remaining, verify_shared_proxy_inventory)
@@ -112,7 +112,7 @@ class Worker:
         self.report_task_error = report_task_error
         self.report_launch_error = report_launch_error
         self.managed_proxies = managed_proxies
-        self.warned:dict[str,float]={}
+        self.warned:dict[tuple[str,str],float]={}
         self.next_dispatch_at=0.0
         self.next_reconcile_at=0.0
         self.next_account_check_at=0.0
@@ -126,8 +126,9 @@ class Worker:
 
     async def alert(self, code:str,task_id:str='',detail:str='')->None:
         timestamp=time.monotonic()
-        if timestamp-self.warned.get(code,float('-inf'))<ALERT_REPEAT_SECONDS:return
-        self.warned[code]=timestamp
+        key = (code, task_id)
+        if timestamp-self.warned.get(key,float('-inf'))<ALERT_REPEAT_SECONDS:return
+        self.warned[key]=timestamp
         text='<b>Диагностика</b>\nНужна проверка · <code>'+h(public_system_text(code)[:100])+'</code>'
         if code=='reconcile_scope_unknown':
             text+='\n'+h(UNKNOWN_TASK_POOL)
@@ -144,9 +145,17 @@ class Worker:
         if detail:
             text+='\n'+h(public_system_text(detail)[:250])
         if task_id:text+='\nЗаказ: <code>'+h(task_id)+'</code> · /admin'
+        outbox = getattr(self, 'notification_outbox', None)
+        if outbox is not None:
+            route = f"ws:adm-job:{self.notification_workspace}:{task_id}"
+            markup = keyboard([("Открыть заказ", route, "primary")]) if task_id else None
+            outbox.enqueue(f"worker:{self.notification_workspace}:{code}:{task_id}:{now() // ALERT_REPEAT_SECONDS}",
+                           self.config.owner_id, "operations", "Диагностика заказа", text=soft_notice(text),
+                           markup=markup, workspace=self.notification_workspace)
+            return
         try:await asyncio.wait_for(self.tg.send(self.config.owner_id,soft_notice(text)),timeout=5)
         except Exception:
-            self.warned[code]=time.monotonic()-ALERT_REPEAT_SECONDS+ALERT_RETRY_SECONDS
+            self.warned[key]=time.monotonic()-ALERT_REPEAT_SECONDS+ALERT_RETRY_SECONDS
             log.exception('Failed to deliver admin alert')
 
     async def check_proxy_balance(self)->None:

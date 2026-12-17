@@ -445,6 +445,7 @@ _CALLBACK_PERMISSION_BY_HEAD: dict[str, str] = {
     "adm_worker_find": "workers.view",
     "adm_worker_find_cancel": "workers.view",
     "adm_w": "workers.view",
+    "adm_wr": "workers.view",
     "adm_worker_profile_open": "workers.view",
     "adm_worker_profile": "workers.view",
     "adm_worker_profile_by_tg": "workers.view",

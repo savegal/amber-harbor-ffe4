@@ -49,7 +49,11 @@ def access_web_app(token: str, owner_ids: Collection[int]) -> web.Application:
     def lookup(tg_id: int) -> dict:
         with session() as s:
             worker = s.scalar(select(Worker).where(Worker.tg_id == tg_id))
-            return {**build_hub_access_claim(worker, tg_id=tg_id, owner_ids=owner_ids), **_member_profile(worker)}
+            return {
+                **build_hub_access_claim(worker, tg_id=tg_id, owner_ids=owner_ids),
+                **_member_profile(worker),
+                "soft_access_revision": int(worker.soft_access_revision) if worker else 0,
+            }
 
     async def access(request: web.Request) -> web.Response:
         require_auth(request)
@@ -70,8 +74,33 @@ def access_web_app(token: str, owner_ids: Collection[int]) -> web.Application:
         require_auth(request)
         return web.json_response({"members": await asyncio.to_thread(list_members)})
 
+    async def notification_policy(request: web.Request) -> web.Response:
+        require_auth(request)
+        raw_id = request.match_info["tg_id"]
+        if not raw_id.isascii() or not raw_id.isdigit() or len(raw_id) > 19 or not 0 < int(raw_id) < 2**63:
+            raise web.HTTPBadRequest()
+        from hub_notifications import policy_for
+        return web.json_response(await asyncio.to_thread(policy_for, int(raw_id)))
+
+    async def navigation_delivery(request: web.Request) -> web.Response:
+        require_auth(request)
+        from hub_navigation import acknowledge_delivery
+        try:
+            data = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest() from None
+        fields = ("tg_id", "update_id", "message_id")
+        if not isinstance(data, dict) or any(
+            type(data.get(field)) is not int or not 0 < data[field] < 2**63 for field in fields
+        ):
+            raise web.HTTPBadRequest()
+        await asyncio.to_thread(acknowledge_delivery, *(data[field] for field in fields))
+        return web.json_response({"ok": True})
+
     app = web.Application()
+    app.router.add_post("/internal/hub/navigation-delivery", navigation_delivery)
     app.router.add_get("/internal/hub/access/{tg_id}", access)
+    app.router.add_get("/internal/hub/notification-policy/{tg_id}", notification_policy)
     app.router.add_get("/internal/hub/members", members)
     return app
 
@@ -193,6 +222,19 @@ async def fetch_soft_member_summary(
     return payload if status == 200 else None
 
 
+async def fetch_traffic_link_subscriptions() -> dict[str, int] | None:
+    status, payload, _ = await _request_json(
+        "GET", "/internal/hub/traffic-link-subscriptions", timeout_seconds=5
+    )
+    subscriptions = (payload or {}).get("subscriptions")
+    if status == 200 and isinstance(subscriptions, dict) and all(
+        key.isascii() and key.isdecimal() and type(expiry) is int and expiry > 0
+        for key, expiry in subscriptions.items()
+    ):
+        return subscriptions
+    return None
+
+
 async def forward_update_to_soft(
     update_dict: dict[str, Any],
     hub_access: dict[str, Any],
@@ -218,6 +260,7 @@ async def dispatch_soft_action(
     payload: dict[str, Any],
     *,
     timeout_seconds: float | None = None,
+    result: dict[str, Any] | None = None,
 ) -> tuple[bool, str | None]:
     """Invoke a synchronous Soft UI action across the internal Hub bridge."""
     body = {"action": str(action), **payload}
@@ -228,8 +271,10 @@ async def dispatch_soft_action(
         timeout_seconds=timeout_seconds,
     )
     if status == 200 and resp and resp.get("ok"):
+        if result is not None:
+            result.update(resp)
         return True, None
-    return False, err or "soft_error"
+    return False, (resp or {}).get("error") or err or "soft_error"
 
 
 async def open_soft_member_profile(
@@ -247,3 +292,41 @@ async def open_soft_member_profile(
         timeout_seconds=timeout_seconds,
     )
     return ok
+
+
+
+async def fetch_soft_notifications(
+    tg_id: int, *, page=0, notice_id=None, mark=False, offset=None, through_id=None,
+) -> dict | None:
+    uri = f"/internal/hub/notifications/{int(tg_id)}"
+    if mark:
+        status, payload, _ = await _request_json("POST", uri, json_body={"read": True}, timeout_seconds=2)
+    elif notice_id is not None:
+        status, payload, _ = await _request_json("GET", f"{uri}?id={int(notice_id)}", timeout_seconds=2)
+    else:
+        query = f"page={int(page)}" if offset is None else f"offset={int(offset)}"
+        if through_id is not None:
+            query += f"&through_id={int(through_id)}"
+        status, payload, _ = await _request_json("GET", f"{uri}?{query}", timeout_seconds=2)
+    return payload if status == 200 else None
+
+
+
+async def fetch_soft_owner_summary() -> dict | None:
+    status, payload, _ = await _request_json("GET", "/internal/hub/health", timeout_seconds=1.5)
+    return payload if status == 200 else None
+
+
+async def fetch_soft_delivery_summary() -> dict | None:
+    status, payload, _ = await _request_json("GET", "/internal/hub/health", timeout_seconds=1.5)
+    return payload.get("delivery") if status == 200 and payload else None
+
+
+
+async def grant_soft_subscription(*, owner_tg_id: int, tg_id: int, revision: int, workspace: str,
+                                  days: int) -> tuple[dict | None, str | None]:
+    status, payload, error = await _request_json("POST", "/internal/hub/action", json_body={
+        "action": "grant_subscription", "owner_tg_id": owner_tg_id, "tg_id": tg_id,
+        "revision": revision, "workspace": workspace, "days": days,
+    }, timeout_seconds=9)
+    return (payload, None) if status == 200 and payload and payload.get("ok") else (None, error)

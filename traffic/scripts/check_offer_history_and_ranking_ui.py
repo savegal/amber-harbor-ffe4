@@ -363,7 +363,7 @@ def main() -> int:
                 for button in row
             ]
             assert ("✦ Топ", card_top_callback) in card_buttons
-            assert ("‹ Назад", "menu") in card_buttons
+            assert ("‹ Назад", "hub:traffic") in card_buttons
 
             app._project_top_is_enabled = lambda: False
             asyncio.run(

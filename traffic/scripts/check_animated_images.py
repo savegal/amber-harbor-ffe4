@@ -29,6 +29,7 @@ import greeting_campaigns
 import greeting_runtime
 import greeting_service
 import greeting_ui
+from hub_features import HubFeatures
 import utils
 from visual_media import ANIMATION_PREFIX, split_reference, upload_reference
 
@@ -112,8 +113,8 @@ async def checks():
             fields[kind] = dict(
                 file_id=value,
                 file_unique_id="unique",
-                file_name="file.gif",
-                mime_type="image/gif",
+                file_name="file.bin",
+                mime_type="application/octet-stream",
             )
         else:
             fields["text"] = value
@@ -126,14 +127,17 @@ async def checks():
     assert split_reference(gif) == ("animation", "gif-file-id")
     assert split_reference("old-photo") == ("photo", "old-photo")
 
-    with patch.object(app, "bot", bot):
-        for slot in ("main_menu", "profile", "history"):
+    with (
+        patch.object(app, "bot", bot),
+        patch.object(greeting_campaigns, "HUB_FEATURES", HubFeatures(greetings=True)),
+    ):
+        for slot in ("main_menu", "offers", "profile", "history"):
             await state.set_state(app.AdminInterfaceImageFlow.waiting_image)
             await state.set_data(dict(interface_image_slot=slot))
             await app.adm_images_upload_input(incoming(), state)
             assert await state.get_state() is None
             assert app._interface_image_photo_file_id(slot) == gif
-            # A GIF sent as a plain document is rejected without losing the
+            # An unsupported document is rejected without losing the
             # previous attachment or leaving the upload state.
             await state.set_state(app.AdminInterfaceImageFlow.waiting_image)
             await state.set_data(dict(interface_image_slot=slot))
@@ -213,7 +217,7 @@ async def checks():
             await utils.edit_panel(
                 bot, worker, "Complete fallback", photo=gif, message=incoming("text")
             )
-            is False
+            is True
         )
         assert isinstance(api.calls[-1], EditMessageText)
         before = len(api.calls)
@@ -222,12 +226,13 @@ async def checks():
             await utils.edit_panel(
                 bot, worker, text, photo=gif, message=incoming("text")
             )
-            is False
+            is True
         )
         assert not any(isinstance(m, SendAnimation) for m in api.calls[before:])
         assert api.calls[-1].text == text
-        await utils.reset_panel(bot, OWNER, worker, "Reset GIF", photo=gif)
-        assert isinstance(api.calls[-1], SendAnimation)
+        assert await utils.reset_panel(bot, OWNER, worker, "Reset GIF", photo=gif)
+        assert isinstance(api.calls[-2], SendAnimation)
+        assert isinstance(api.calls[-1], DeleteMessage)
 
         def media_callback(data):
             return CallbackQuery.model_validate(

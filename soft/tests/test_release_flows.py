@@ -213,19 +213,28 @@ def test_cover_document_is_converted_and_stale_remove_preserves_the_replacement(
     asyncio.run(run())
 
 
-def test_start_home_sends_cover_and_buttons_without_requesting_live_metrics():
+@pytest.mark.parametrize('supports_rich', [True, False])
+def test_start_home_sends_cover_and_buttons_without_requesting_live_metrics(supports_rich):
     async def run():
         app=new_app()
-        app.tg=TelegramTransport(supports_rich=False)
+        app.tg=TelegramTransport(supports_rich=supports_rich)
         app.get_main_menu_data=AsyncMock(side_effect=AssertionError('Unexpected provider request'))
         try:
             app.db.conn.execute('INSERT INTO metadata VALUES (?,?)',(app.cover_key('home'),'video:start-video'))
             await app.show_home(99,quick=True)
             app.get_main_menu_data.assert_not_awaited()
-            method,data=app.tg.calls[0]
-            assert method=='sendVideo' and data['video']=='start-video'
+            method,data=app.tg.calls[-1]
             assert any(b.get('callback_data')=='accounts' for row in data['reply_markup']['inline_keyboard'] for b in row)
-            assert all(name!='sendRichMessage' for name,_ in app.tg.calls)
+            if supports_rich:
+                assert [name for name,_ in app.tg.calls] == ['sendRichMessage']
+                body = data['rich_message']['html']
+                assert body.index('data="create"') < body.index('<table')
+                assert data['rich_message']['media'][0]['media']['media'] == 'start-video'
+                assert all(b.get('callback_data')!='create' for row in data['reply_markup']['inline_keyboard'] for b in row)
+            else:
+                assert [name for name,_ in app.tg.calls] == ['sendRichMessage', 'sendVideo']
+                assert method=='sendVideo' and data['video']=='start-video'
+                assert data['reply_markup']['inline_keyboard'][0][0]['callback_data']=='create'
         finally:
             app.db.close()
     asyncio.run(run())
@@ -455,3 +464,50 @@ def test_schema_validation_handles_refs_utf8_and_file_operations():
         operation_plan('postAccountsImportFile',{},upload_type='application/octet-stream')
     result = operation_plan('postAccountsImportFile',{},local=True,upload_type='application/octet-stream')
     assert result['path'] == '/v1/accounts/import/file'
+
+
+def test_silent_mp4_cover_document_converted_to_animation_and_rich_404_cached():
+    async def run():
+        app = new_app()
+        app.tg = TelegramTransport(supports_rich=False)
+        app.tg.fetch_upload = AsyncMock(return_value=(b'\x00\x00\x00\x14ftypisom', 'clip.mp4'))
+        app.tg.upload_cover_file = AsyncMock(return_value={'animation': {'file_id': 'anim-cover'}})
+        try:
+            await app.callback(99, {'data': 'home_cover:upload'})
+            await app.handle({'message': {'chat': {'type': 'private', 'id': 99}, 'from': {'id': 99},
+                                          'document': {'file_id': 'doc-mp4', 'file_name': 'clip.mp4',
+                                                       'mime_type': 'video/mp4'}}})
+            assert app.home_cover() == ('animation', 'anim-cover')
+        finally:
+            app.db.close()
+
+        from aiohttp import web
+        import aiohttp
+        from proxima_bot.api import Telegram
+
+        calls = []
+
+        async def handler(request):
+            calls.append(request.path.rsplit('/', 1)[-1])
+            if request.path.endswith('/sendRichMessage'):
+                return web.json_response({'ok': False, 'error_code': 404, 'description': 'Not Found'}, status=404)
+            return web.json_response({'ok': True, 'result': {'message_id': 55}})
+
+        srv = web.Application()
+        srv.router.add_route('*', '/{tail:.*}', handler)
+        runner = web.AppRunner(srv)
+        await runner.setup()
+        site = web.TCPSite(runner, '127.0.0.1', 0)
+        await site.start()
+        port = runner.addresses[0][1]
+        try:
+            async with aiohttp.ClientSession() as session:
+                tg = Telegram(session, 'test')
+                tg.base = f'http://127.0.0.1:{port}/bot-test/'
+                await tg.rich(7, '<p>one</p>', 'one', media_file=('video', 'v1'))
+                await tg.rich(7, '<p>two</p>', 'two', media_file=('video', 'v2'))
+            assert calls == ['sendRichMessage', 'sendVideo', 'sendVideo']
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(run())

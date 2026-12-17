@@ -182,6 +182,37 @@ services:
         max-size: 10m
         max-file: "3"
 
+  funnel_bots:
+    build:
+      context: ./traffic
+    command: ["python", "funnel_runner.py"]
+    restart: unless-stopped
+    environment:
+      PROXIMA_DISABLE_DOTENV: "true"
+      APP_ENV: production
+      ALLOW_SQLITE_IN_PRODUCTION: "false"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-proxima_traffic}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-proxima_traffic}
+      BOT_TOKEN: ${BOT_TOKEN:?set BOT_TOKEN in .env}
+      ADMIN_IDS: ${ADMIN_IDS:?set ADMIN_IDS in .env}
+      SOFT_OWNER_ID: ${SOFT_OWNER_ID:?set SOFT_OWNER_ID in .env}
+      DB_POOL_SIZE: "5"
+      DB_MAX_OVERFLOW: "0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      traffic:
+        condition: service_started
+    networks:
+      - hub_internal
+    healthcheck:
+      disable: true
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
 networks:
   hub_internal:
     driver: bridge

@@ -101,6 +101,11 @@ async def early_loss_and_urgent_dispatch(bot, api, engine):
 async def checks():
     api = fixture.fixture.API()
     bot = Bot(os.environ["BOT_TOKEN"], session=api)
+    with patch.object(fixture.fixture.app, "bot", bot):
+        await check_session(bot, api)
+
+
+async def check_session(bot, api):
     engine = Automation(repo)
     engine.pacer.wait = fixture.no_wait
     fixture.bind(api, 11801, 21801, "access-ban")
@@ -117,18 +122,28 @@ async def checks():
     fixture.capture("access-ban", 31802, 2)
     token = repo.new_pairing(11801)
     await fixture.feed(bot, 999, f"adm_w:{wid}:pg:2")
+    rights, = (
+        button.callback_data for row in card(api).reply_markup.inline_keyboard for button in row
+        if (button.callback_data or "").startswith("adm_wr:")
+    )
+    assert rights == f"adm_wr:{wid}:pg:2"
+    await fixture.feed(bot, 999, rights)
     ban = access_button(card(api))
     assert ban.text == "⊘ Запретить автоответчик"
-    assert "Автоответчик: *разрешён*" in card(api).text
+    assert "Автоответчик · разрешён" in card(api).text
     assert ban.callback_data.endswith(":pg:2")
     # Both the UI handler and the repository must reject unauthorized callers.
     await fixture.feed(bot, 11802, ban.callback_data)
     denied(lambda: repo.set_worker_access(11802, wid, True, 0))
     assert repo.snapshot(11801)["enabled"]
     await fixture.feed(bot, 999, ban.callback_data)
+    confirm = access_button(card(api))
+    assert confirm.callback_data == ban.callback_data + ":confirm"
+    assert repo.snapshot(11801)["enabled"]
+    await fixture.feed(bot, 999, confirm.callback_data)
     allow = access_button(card(api))
     assert allow.text == "✓ Разрешить автоответчик"
-    assert "запрещён администратором" in card(api).text
+    assert "Автоответчик · запрещён" in card(api).text
     assert allow.callback_data.endswith(":pg:2")
     with db.session() as s:
         assert s.get(ReplyWorkerAccess, wid).denied
@@ -169,7 +184,7 @@ async def checks():
     assert not repo.snapshot(11801)["enabled"], "Lifting a ban must not start replies"
     assert repo.snapshot(11801)["button_url"] == "https://t.me/test"
     # Repeated stale clicks cannot reverse a newer administrator decision.
-    await fixture.feed(bot, 999, ban.callback_data)
+    await fixture.feed(bot, 999, confirm.callback_data)
     assert "уже изменён" in api.calls[-1].text
     repo.change(11801, "enabled", True)
     await fixture.apply_all(bot, engine)

@@ -247,15 +247,15 @@ def _check(url):
         signature = app._build_payout_preview_signature(s, owner.id, [offers["partial"].id])
     text, total, _ = app._render_payout_preview(owner, [offers["partial"].id], WALLET)
     state = State({"total": "3", "sel": [offers["partial"].id], "preview_text": text,
-                   "preview_signature": signature, "wallets_snapshot": [{"network": "trc20", "address": WALLET}]})
-    with patch.object(app, "edit_panel", capture), patch.object(app, "notify_admins", AsyncMock(return_value=1)):
-        callback = Callback("pyt_send")
+                   "preview_signature": signature, "payout_preview_id": "pricing-check", "wallets_snapshot": [{"network": "trc20", "address": WALLET}]})
+    with patch.object(app, "edit_panel", capture), patch.object(app, "_deliver_admin_notification_ids", AsyncMock(return_value=1)):
+        callback = Callback("pyt_send:pricing-check")
         asyncio.run(app.payout_send(callback, state))
         assert callback.answers[-1][1].get("show_alert")
         with db.session() as s:
             assert set(s.scalars(select(db.Payment.id)).all()) == before_ids
         state.data["total"] = str(total)
-        asyncio.run(app.payout_send(Callback("pyt_send"), state))
+        asyncio.run(app.payout_send(Callback("pyt_send:pricing-check"), state))
     with db.session() as s:
         new_ids = set(s.scalars(select(db.Payment.id)).all()) - before_ids
         assert len(new_ids) == 1

@@ -199,6 +199,11 @@ class PaymentsMixin:
             CREATE INDEX IF NOT EXISTS payment_check ON payment_invoices(state,checked_at);
         ''')
         with self.db._write_transaction():
+            for table in ("subscription_payment_alerts", "proxy_sale_alerts"):
+                columns = {row['name'] for row in self.db.conn.execute(f'PRAGMA table_info({table})')}
+                if 'delivery_state' not in columns:
+                    self.db.conn.execute(f"ALTER TABLE {table} ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'pending'")
+                    self.db.conn.execute(f"UPDATE {table} SET delivery_state='sent' WHERE sent_at>0")
             columns={row['name'] for row in self.db.conn.execute('PRAGMA table_info(payment_invoices)')}
             if 'creation_attempt_at' not in columns:
                 self.db.conn.execute('ALTER TABLE payment_invoices ADD COLUMN creation_attempt_at INTEGER NOT NULL DEFAULT 0')
@@ -573,27 +578,44 @@ class PaymentsMixin:
             await self.notify_subscription_payments()
             await self.notify_flash_sales()
 
-    async def subscription_payment_message(self,row,*,interactive=False):
-        client_id=row['client_id']
-        async with self.invoice_locks.setdefault(client_id,asyncio.Lock()):
-            if not interactive:
-                alert=self.db.conn.execute('SELECT sent_at,retry_at FROM subscription_payment_alerts WHERE client_id=?',
-                                           (client_id,)).fetchone()
-                if not alert or alert['sent_at'] or alert['retry_at']>now():return
+    async def subscription_payment_message(self, row, *, interactive=False):
+        client_id = row['client_id']
+        async with self.invoice_locks.setdefault(client_id, asyncio.Lock()):
+            alert = self.db.conn.execute(
+                'SELECT sent_at,retry_at,delivery_state FROM subscription_payment_alerts WHERE client_id=?',
+                (client_id,),
+            ).fetchone()
+            if not interactive and (not alert or alert['delivery_state'] != 'pending' or alert['retry_at'] > now()):
+                return
+            outbox = getattr(self, 'notification_outbox', None)
+            notice_key = f'subscription-payment:{client_id}'
+            if not interactive and outbox is not None:
+                text, markup = self.subscription_notice(row['user_id'], paid_term=plan_term(row['days']))
+                outbox.enqueue(notice_key, row['user_id'], 'access', 'Подписка оплачена',
+                               text=text, markup=markup, workspace=self.notification_workspace)
+                self.db.conn.execute("UPDATE subscription_payment_alerts SET delivery_state='queued' WHERE client_id=?", (client_id,))
+                return
             try:
-                await self.subscription_ready(row['user_id'],paid_term=plan_term(row['days']))
+                await self.subscription_ready(row['user_id'], paid_term=plan_term(row['days']))
             except TelegramError as exc:
-                if interactive:raise
-                if exc.code not in (403,404):
+                if interactive:
+                    raise
+                if exc.code in (403, 404):
+                    self.db.conn.execute("UPDATE subscription_payment_alerts SET delivery_state='undeliverable' WHERE client_id=?", (client_id,))
+                else:
                     self.db.conn.execute('UPDATE subscription_payment_alerts SET retry_at=? WHERE client_id=?',
-                                         (now()+max(60,exc.retry_after),client_id))
-                    return
-            self.db.conn.execute('UPDATE subscription_payment_alerts SET sent_at=? WHERE client_id=?',(now(),client_id))
+                                         (now() + max(60, exc.retry_after), client_id))
+                return
+            self.db.conn.execute("UPDATE subscription_payment_alerts SET sent_at=?,delivery_state='sent' WHERE client_id=?",
+                                 (now(), client_id))
+            if outbox is not None:
+                outbox.conn.execute("UPDATE hub_notifications SET status='sent' WHERE event_key=? AND status='pending'", (notice_key,))
 
     async def notify_subscription_payments(self):
-        rows=self.db.conn.execute('''SELECT p.client_id,p.user_id,p.days FROM subscription_payment_alerts a
+        rows = self.db.conn.execute("""SELECT p.client_id,p.user_id,p.days FROM subscription_payment_alerts a
             JOIN payment_invoices p ON p.client_id=a.client_id
-            WHERE a.sent_at=0 AND a.retry_at<=? ORDER BY p.paid_at,p.client_id LIMIT 20''',(now(),)).fetchall()
+            WHERE a.delivery_state='pending' AND a.retry_at<=? ORDER BY p.paid_at,p.client_id LIMIT 20""",
+            (now(),)).fetchall()
         for row in rows:
             await self.subscription_payment_message(row)
 
@@ -608,7 +630,7 @@ class PaymentsMixin:
     async def notify_proxy_sales(self):
         invoices=self.db.conn.execute('''SELECT p.client_id,p.user_id,p.proxy_bytes,p.amount
             FROM proxy_sale_alerts a JOIN payment_invoices p ON p.client_id=a.client_id
-            WHERE a.sent_at=0 AND a.retry_at<=? ORDER BY p.paid_at,p.client_id LIMIT 10''',(now(),)).fetchall()
+            WHERE a.delivery_state='pending' AND a.retry_at<=? ORDER BY p.paid_at,p.client_id LIMIT 10''',(now(),)).fetchall()
         if not invoices:
             return
         capacity,committed=await self.shared_proxy_stock()
@@ -630,14 +652,22 @@ class PaymentsMixin:
                      f'{h(format_proxy_bytes(invoice["proxy_bytes"]))} · <b>{h(invoice["amount"])} USDT</b>\n'
                      f'Оплаченный остаток трафера · {h(format_proxy_bytes(self.db.proxy_overview(uid)["credit"]))}\n\n'
                      f'{location}{stock}')
+            markup = keyboard([('Общий запас', route or 'traffic:stock', 'primary'),
+                               ('Трафик покупателя', f'{route}:{uid}' if route else f'traffic:member:{uid}', None)])
+            outbox = getattr(self, 'notification_outbox', None)
+            if outbox is not None:
+                outbox.enqueue(f"proxy-payment:{invoice['client_id']}", self.cfg.owner_id, "access",
+                               "Куплен пакет прокси", text=soft_notice(message), markup=markup,
+                               workspace=self.notification_workspace)
+                self.db.conn.execute("UPDATE proxy_sale_alerts SET delivery_state='queued' WHERE client_id=?",
+                                     (invoice['client_id'],))
+                continue
             try:
-                await self.tg.send(self.cfg.owner_id,soft_notice(message),keyboard(
-                    [('Общий запас',route or 'traffic:stock','primary'),
-                     ('Трафик покупателя',f'{route}:{uid}' if route else f'traffic:member:{uid}',None)]))
+                await self.tg.send(self.cfg.owner_id, soft_notice(message), markup)
             except TelegramError:
                 self.db.conn.execute('UPDATE proxy_sale_alerts SET retry_at=? WHERE client_id=?',(now()+60,invoice['client_id']))
             else:
-                self.db.conn.execute('UPDATE proxy_sale_alerts SET sent_at=? WHERE client_id=?',(now(),invoice['client_id']))
+                self.db.conn.execute("UPDATE proxy_sale_alerts SET sent_at=?,delivery_state='sent' WHERE client_id=?",(now(),invoice['client_id']))
 
     async def payments_callback(self, uid, action):
         product=next((product for product,prefix in INVOICE_PREFIXES.items()

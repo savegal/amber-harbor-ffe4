@@ -6,7 +6,7 @@ import asyncio
 import html
 import logging
 import re
-from urllib.parse import urlparse
+from traffic_link_policy import manual_url as normalize_url, message_link_targets
 from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, F, Router
@@ -25,7 +25,19 @@ from aiogram.types import (
     Update,
 )
 
-from autoresponder_service import AUTOMATION, ReplyError, _worker, run_db, run_ingress_db
+from autoresponder_service import (
+    AUTOMATION,
+    GLOBAL_DISABLED_TEXT,
+    HELPER_GLOBAL_DISABLED_TEXT,
+    ReplyError,
+    _worker,
+    run_db,
+    run_ingress_db,
+    traffer_autoresponder_feature_enabled,
+    traffer_autoresponder_feature_enabled_tx,
+    traffers_autoresponder_enabled,
+    traffers_autoresponder_enabled_tx,
+)
 from db import session
 from utils import edit_panel
 from rich_ui import RichPanel, details, disabled_button
@@ -86,37 +98,6 @@ def source_label(source):
         "broadcast": "Рассылка",
         "request": "Пост по условию",
     }.get(source, "Сообщение")
-
-
-def normalize_url(raw):
-    value = raw.strip()
-    if not value or len(value) > 2048 or any(c.isspace() or ord(c) < 32 for c in value):
-        return None
-    if "://" not in value:
-        value = "https://" + value
-    try:
-        p = urlparse(value)
-        hostname, port = p.hostname, p.port
-    except ValueError:
-        return None
-    if len(value) > 2048 or p.scheme not in {"http", "https"} or not hostname:
-        return None
-    if (
-        p.username is not None
-        or p.password is not None
-        or port == 0
-        or p.netloc.endswith(":")
-    ):
-        return None
-    return value
-
-
-METHOD_NOTICE = (
-    "<b>Только для шестого способа</b>\n"
-    'Сначала полностью изучите <a href="https://t.me/c/4430969931/870">описание шестого способа</a> '
-    "и разберитесь в его логике и возможностях. Затем подключайте рабочий аккаунт и начинайте работу.\n"
-    "Если вы выбрали другой способ, подключать аккаунт не нужно."
-)
 
 
 def dashboard(data):
@@ -256,8 +237,7 @@ def helper_text():
         "Вернитесь в основной аккаунт: нажмите «Проверить подключение», затем «Подтвердить аккаунт».\n\n"
         "<b>5. Настройте и включите</b>\n"
         "Добавьте текст и ссылку, откройте «Пример ответа» и включите автоответ. После привязки он остаётся на паузе.\n\n"
-        "Основной аккаунт траффера подключать нельзя. Ссылка действует 10 минут; истекла — создайте новую.\n\n"
-        f"{METHOD_NOTICE}"
+        "Основной аккаунт траффера подключать нельзя. Ссылка действует 10 минут; истекла — создайте новую."
     )
     return structured_html_post(text)
 
@@ -309,10 +289,27 @@ class AutomationIngressMiddleware(BaseMiddleware):
                     parse_mode="HTML",
                 )
             except ReplyError as exc:
-                await message.answer(str(exc), parse_mode=None)
+                blocked_text = None
+                try:
+                    if await run_ingress_db(
+                        AUTOMATION.repo.helper_globally_blocked, user.id
+                    ):
+                        blocked_text = HELPER_GLOBAL_DISABLED_TEXT
+                except Exception:
+                    LOG.warning(
+                        "[autoresponder] Helper block check failed during pairing link",
+                        exc_info=True,
+                    )
+                await message.answer(blocked_text or str(exc), parse_mode=None)
             return None
         try:
             helper = await run_ingress_db(AUTOMATION.repo.helper_account, user.id)
+            helper_blocked = bool(
+                helper
+                and await run_ingress_db(
+                    AUTOMATION.repo.helper_globally_blocked, user.id
+                )
+            )
         except Exception:
             # The main bot keeps its own access checks. A failure of this
             # optional routing hint must not consume ordinary main updates.
@@ -322,6 +319,12 @@ class AutomationIngressMiddleware(BaseMiddleware):
             )
             return await handler(event, data)
         if helper:
+            if helper_blocked:
+                if message:
+                    await message.answer(HELPER_GLOBAL_DISABLED_TEXT, parse_mode=None)
+                elif callback:
+                    await callback.answer(HELPER_GLOBAL_DISABLED_TEXT, show_alert=True)
+                return None
             if message:
                 await message.answer(helper_text(), parse_mode="HTML")
             elif callback:
@@ -367,6 +370,7 @@ async def action(c: CallbackQuery, state: FSMContext):
         try:
             access = await run_db(AUTOMATION.repo.access_state, c.from_user.id)
         except ReplyError:
+            await state.clear()
             return await c.answer(str(exc), show_alert=True)
         if access["denied"]:
             await state.clear()
@@ -382,7 +386,9 @@ async def action(c: CallbackQuery, state: FSMContext):
             prompts = {
                 "reply_text": "Отправьте текст автоответа — до 4096 знаков.",
                 "button_text": "Отправьте текст кнопки — до 64 знаков.",
-                "button_url": "Отправьте ссылку HTTP/HTTPS. Можно выбрать свою ссылку из оффера.",
+                "button_url": (
+                    "Отправьте свою ссылку из оффера. Любые ссылки HTTP/HTTPS доступны с подпиской TikTok Soft."
+                ),
                 "delay_seconds": "Отправьте задержку от 0 до 60 секунд целым числом.",
             }
             if data[2] not in prompts:
@@ -545,7 +551,6 @@ async def action(c: CallbackQuery, state: FSMContext):
             url = f"https://t.me/{me.username}?start=ar_{raw}"
             text = (
                 "◎ <b>Подключить рабочий аккаунт</b>\n\n"
-                f"{METHOD_NOTICE}\n\n"
                 "1. Скопируйте ссылку ниже и откройте её с рабочего аккаунта.\n"
                 "Основной аккаунт траффера подключать нельзя — нужен отдельный рабочий аккаунт.\n"
                 "2. На рабочем аккаунте подключите <b>@"
@@ -749,6 +754,10 @@ async def action(c: CallbackQuery, state: FSMContext):
             raise ReplyError("Кнопка недействительна. Откройте автоответчик заново.")
         await show(c.message, c.from_user.id)
     except (ReplyError, ValueError) as exc:
+        if not await run_ingress_db(traffer_autoresponder_feature_enabled, c.from_user.id):
+            await state.clear()
+            await c.message.answer(GLOBAL_DISABLED_TEXT, parse_mode=None)
+            return
         await show(
             c.message,
             c.from_user.id,
@@ -767,6 +776,11 @@ async def action(c: CallbackQuery, state: FSMContext):
 @router.message(StateFilter(ReplyInput.value), Command("cancel"))
 async def cancel_input(message: Message, state: FSMContext):
     await state.clear()
+    if message.from_user and not await run_ingress_db(
+        traffer_autoresponder_feature_enabled, message.from_user.id
+    ):
+        await message.answer(GLOBAL_DISABLED_TEXT, parse_mode=None)
+        return
     await show(message, message.from_user.id)
 
 
@@ -774,11 +788,18 @@ async def cancel_input(message: Message, state: FSMContext):
 async def save_input(message: Message, state: FSMContext):
     if message.chat.type != "private" or not message.from_user:
         return
+    if not await run_ingress_db(
+        traffer_autoresponder_feature_enabled, message.from_user.id
+    ):
+        await state.clear()
+        await message.answer(GLOBAL_DISABLED_TEXT, parse_mode=None)
+        return
     field = (await state.get_data()).get("ar_field")
     value = (message.text or "").strip()
+    targets = list(message_link_targets(message))
     try:
         if field == "button_url":
-            value = normalize_url(value)
+            value = normalize_url(targets[0] if len(targets) == 1 else value)
             if value is None:
                 raise ReplyError("Отправьте корректную ссылку HTTP/HTTPS без пробелов.")
         elif field == "delay_seconds":
@@ -791,6 +812,8 @@ async def save_input(message: Message, state: FSMContext):
                 raise ReplyError("Задержка — целое число от 0 до 60 секунд.")
             value = int(value)
         elif field in {"reply_text", "button_text"}:
+            if targets:
+                value = "\n".join([value, *dict.fromkeys(targets)])
             limit = 4096 if field == "reply_text" else 64
             if not value or len(value.encode("utf-16-le")) // 2 > limit:
                 raise ReplyError(f"Отправьте непустой текст до {limit} знаков.")
@@ -798,6 +821,12 @@ async def save_input(message: Message, state: FSMContext):
             raise ReplyError("Форма устарела. Откройте настройку заново.")
         await run_db(AUTOMATION.repo.change, message.from_user.id, field, value)
     except ReplyError as exc:
+        if not await run_ingress_db(
+            traffer_autoresponder_feature_enabled, message.from_user.id
+        ):
+            await state.clear()
+            await message.answer(GLOBAL_DISABLED_TEXT, parse_mode=None)
+            return
         await message.answer(
             str(exc),
             parse_mode=None,

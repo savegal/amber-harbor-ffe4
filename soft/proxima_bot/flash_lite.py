@@ -11,6 +11,7 @@ from .flash import FLASH_LITE_GATEWAY, FlashError
 from .personal_proxies import parse_personal_proxies
 from .operations import VALID_ID
 from .presentation import keyboard
+from .brand import soft_notice
 from .proxy_traffic import (BIND_BATCH, LITE_CHECKING, LITE_EXHAUSTED, LITE_FAILED, LITE_HOLDS,
                             PROXY_CHECK, PROXY_LIST, assign_personal_proxies,
                             ensure_proxy_workspace_idle, personal_account_has_proxy,
@@ -286,11 +287,18 @@ class ManagedLiteProxies:
             return
         text = ('На привязанном прокси закончился трафик.' if reason == LITE_EXHAUSTED
                 else 'Один или несколько привязанных прокси не работают.')
-        try:
-            await self.app.tg.send(uid, f'<b>Заказ ждёт прокси</b>\n\n{text} Замена — только после твоего подтверждения.',
-                keyboard([('Проверить и выбрать замену', 'pp:lite-replace', 'primary')]))
-        except TelegramError:
-            return
+        message = soft_notice(f'<b>Заказ ждёт прокси</b>\n\n{text} Замена возможна после твоего подтверждения.')
+        markup = keyboard([('Проверить и выбрать замену', 'pp:lite-replace', 'primary')])
+        outbox = getattr(self.app, 'notification_outbox', None)
+        if outbox is not None:
+            workspace = self.app.notification_workspace
+            outbox.enqueue(f"hold:{workspace}:{uid}:{reason}:{now() // (6 * 3600)}", uid, "orders",
+                           "Заказ ждёт прокси", text=message, markup=markup, workspace=workspace)
+        else:
+            try:
+                await self.app.tg.send(uid, message, markup)
+            except TelegramError:
+                return
         self.db.conn.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)', (key, str(now())))
 
     def task_hold(self, task_id):

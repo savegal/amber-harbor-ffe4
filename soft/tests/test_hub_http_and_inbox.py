@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import aiohttp
@@ -86,10 +87,31 @@ def test_hub_http_auth_single_poller_replay_and_sensitive_input_redaction(tmp_pa
                     assert r.status == 200
                 async with http.get(f'{base}/internal/hub/health') as r:
                     assert r.status == 401
+                async with http.get(f'{base}/internal/hub/traffic-link-subscriptions') as r:
+                    assert r.status == 401
+                store.register(MEMBER + 1)
+                store.register(MEMBER + 2)
+                timestamp = int(time.time())
+                store.conn.execute("UPDATE users SET expires_at=? WHERE user_id=?", (timestamp - 30, MEMBER + 1))
+                store.conn.execute("UPDATE users SET expires_at=?, blocked=1 WHERE user_id=?", (timestamp + 7200, MEMBER + 2))
+                store.conn.commit()
+                async with http.get(f'{base}/internal/hub/traffic-link-subscriptions', headers={'X-Hub-Token': TOKEN}) as r:
+                    assert r.status == 200
+                    subscriptions = (await r.json())['subscriptions']
+                    assert subscriptions[str(MEMBER)] > timestamp
+                    assert subscriptions[str(MEMBER + 1)] == timestamp - 30
+                    assert str(MEMBER + 2) not in subscriptions
                 async with http.get(f'{base}/internal/hub/health', headers={'X-Hub-Token': 'wrong'}) as r:
                     assert r.status == 401
                 async with http.get(f'{base}/internal/hub/health', headers={'X-Hub-Token': TOKEN}) as r:
-                    assert r.status == 200 and (await r.json())['hub_mode'] is True
+                    payload = await r.json()
+                    assert r.status == 200 and payload['hub_mode'] is True
+                    assert payload['queues'][0]['status'] == 'Выключен в .env'
+                cab = app.cabinets['main'].app
+                cab.db.set_dispatch_paused(True)
+                async with http.get(f'{base}/internal/hub/health', headers={'X-Hub-Token': TOKEN}) as r:
+                    assert r.status == 200 and (await r.json())['queues'][0]['status'] == 'На паузе'
+                cab.db.set_dispatch_paused(False)
 
                 # 2. Read-only member summary returns active subscription + workspace
                 async with http.get(
@@ -152,7 +174,56 @@ def test_hub_http_auth_single_poller_replay_and_sensitive_input_redaction(tmp_pa
                     headers={'X-Hub-Token': TOKEN},
                     json={'action': 'open_home', 'tg_id': MEMBER, 'hub_access': ok_upd['_hub_access'], 'profile': {'first_name': 'Mem'}},
                 ) as r:
-                    assert r.status == 200
+                    assert r.status == 200 and (await r.json())['message_id'] > 0
+                from unittest.mock import AsyncMock, patch
+
+                # An uncached home returns promptly. The refresh updates that exact message.
+                cache_key = f'user:{MEMBER}'
+                cab._home_stats_cache.pop(cache_key, None)
+                claim = ok_upd['_hub_access']
+                async def action(payload):
+                    async with http.post(f'{base}/internal/hub/action', headers={'X-Hub-Token': TOKEN},
+                                         json=payload) as response:
+                        assert response.status == 200, await response.text()
+                        return await response.json()
+
+                with patch.object(cab, 'get_main_menu_data', wraps=cab.get_main_menu_data) as load:
+                    opened = await action({'action': 'open_home', 'tg_id': MEMBER, 'hub_access': claim, 'quick': True})
+                    assert opened['refresh_pending'] is True
+                    load.assert_not_awaited()
+                    panel = {'tg_id': MEMBER, 'message_id': opened['message_id'], 'workspace': opened['workspace']}
+                    await action({'action': 'prepare_home_refresh', **panel})
+                    load.assert_awaited_once_with(MEMBER)
+                    before = len(transport.calls)
+                    await action({'action': 'apply_home_refresh', **panel})
+                    calls = transport.calls[before:]
+                    assert [method for method, _ in calls] == ['editMessageText']
+                    assert calls[0][1]['message_id'] == opened['message_id']
+
+                await action({'action': 'open_member_access', 'owner_tg_id': OWNER,
+                              'target_tg_id': MEMBER, 'return_to': 'adm_wr:42:pg:3'})
+                method, payload = transport.calls[-1]
+                assert method in ('sendRichMessage', 'editMessageText')
+                routes = {button.get('callback_data') for row in payload['reply_markup']['inline_keyboard'] for button in row}
+                assert 'hb:hub:worker-access:42:pg:3' in routes
+                assert any((cab.tg.registry.callback_route(route) or ('', ''))[1] == f'adm:ae:extend:{MEMBER}:7'
+                           for route in routes if route.startswith('wc:'))
+                before = len(transport.calls)
+                await cab.admin_callback(OWNER, f'adm:ae:limit_daily:{MEMBER}:3')
+                draft = cab.db.draft(OWNER)
+                await cab.admin_apply(OWNER, draft['data']['nonce'])
+                assert cab.db.user(MEMBER)['daily_limit'] == 3
+                assert len(transport.calls) > before
+                await cab.admin_callback(OWNER, f'adm:uaccess:{MEMBER}')
+                assert 'hb:hub:worker-access:42:pg:3' in str(transport.calls[-1][1]['reply_markup'])
+
+                with patch.object(cab, 'show_home', new=AsyncMock()):
+                    async with http.post(
+                        f'{base}/internal/hub/action', headers={'X-Hub-Token': TOKEN},
+                        json={'action': 'open_home', 'tg_id': MEMBER, 'hub_access': ok_upd['_hub_access']},
+                    ) as r:
+                        assert r.status == 503
+                        assert (await r.json())['error'] == 'telegram_delivery_failed'
                 async with http.post(
                     f'{base}/internal/hub/action',
                     headers={'X-Hub-Token': TOKEN},

@@ -63,18 +63,23 @@ def test_soft_hub_menus_and_bottom_keyboard(tmp_path):
         app = WorkspaceApp(cfg, store, transport, None)
         try:
             cab = app.cabinets['main'].app
-            assert cab.bottom_keyboard()['keyboard'] == [[{'text': '🏠 Главное меню'}, {'text': '◆ Офферы'}]]
+            assert cab.bottom_keyboard()['keyboard'] == [
+                [{'text': '🏠 Меню'}],
+                [{'text': '💼 Офферы и доход'}, {'text': '🎬 Кабинет TikTok'}],
+            ]
 
             transport.calls.clear()
             await cab.show_home(MEMBER)
             cbs = dict((cb, txt) for txt, cb in _callback_texts(transport.calls))
-            assert cbs.get('hub:traffic') == '◆ Офферы и статистика'
+            assert cbs.get('hub:traffic') == '💼 Офферы и доход'
+            assert cbs.get('hub:main') == '⌂ Главная'
             assert 'hub:traffic_admin' not in cbs
 
             transport.calls.clear()
             await cab.admin_dashboard(OWNER)
             adm_cbs = dict((cb, txt) for txt, cb in _callback_texts(transport.calls))
-            assert adm_cbs.get('hub:traffic_admin') == '▣ Админ-панель Traffic'
+            assert adm_cbs.get('hub:traffic_admin') == '▣ Управление офферами'
+            assert adm_cbs.get('hub:owner') == '◈ Панель владельца'
         finally:
             await app.close()
             store.close()

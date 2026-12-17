@@ -370,6 +370,7 @@ def main() -> int:
             )
             with (
                 patch.object(app, "session", NoAutoflushSession),
+                patch.object(db, "SessionLocal", NoAutoflushSession),
                 patch.object(app.CFG, "ADMIN_IDS", [999]),
                 patch.object(app, "edit_panel", new_callable=AsyncMock) as edit_panel,
             ):

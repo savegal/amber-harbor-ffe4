@@ -8,6 +8,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
@@ -117,9 +118,9 @@ def main() -> int:
     )
     assert ("◇ Добавить USDT-кошелёк", "profile:edit_usdt") in empty_profile_buttons
     assert ("◇ Управлять USDT-кошельками", "profile:edit_usdt") in saved_profile_buttons
-    assert ("+ Добавить переходник", "transition:menu") in empty_profile_buttons
-    assert ("→ Настроить переходник", "transition:menu") in saved_profile_buttons
-    assert ("→ Настроить переходник", "transition:menu") in hidden_transition_buttons
+    assert ("+ Добавить переходник", "transition:menu:profile") in empty_profile_buttons
+    assert ("→ Настроить переходник", "transition:menu:profile") in saved_profile_buttons
+    assert ("→ Настроить переходник", "transition:menu:profile") in hidden_transition_buttons
     assert ("◇ Управлять USDT-кошельками", "profile:edit_usdt") in hidden_transition_buttons
 
     assert OFFERS_EMPTY.startswith("▣ *Офферы*")
@@ -498,4 +499,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with TemporaryDirectory(prefix="worker_ui_shared_") as temp_dir:
+        engine = create_engine(f"sqlite:///{Path(temp_dir) / 'shared.sqlite3'}")
+        try:
+            Base.metadata.create_all(engine)
+            with patch.object(db, "SessionLocal", sessionmaker(bind=engine, expire_on_commit=False)):
+                raise SystemExit(main())
+        finally:
+            engine.dispose()

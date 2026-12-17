@@ -74,8 +74,10 @@ def run():
             assert "idx_request_facts_code_lookup" in plan, plan
             assert "idx_request_facts_url_lookup" in plan, plan
         original_session = app.session
+        original_session_factory = db_module.SessionLocal
         original_enqueue = app._enqueue_lead_ingest_durably
         app.session = lambda: Session()
+        db_module.SessionLocal = Session
         try:
             at = datetime(2026, 9, 23, 10, 0, tzinfo=timezone.utc)
             channel = -100_987_654_321
@@ -316,6 +318,7 @@ def run():
             assert len(long_view[0].encode("utf-16-le")) // 2 < 4096
         finally:
             app.session = original_session
+            db_module.SessionLocal = original_session_factory
             app._enqueue_lead_ingest_durably = original_enqueue
             engine.dispose()
     print("OK: exact parsing, durable catalog, archived counts, project uses, historical fallback")

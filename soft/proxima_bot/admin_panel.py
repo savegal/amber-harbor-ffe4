@@ -178,8 +178,11 @@ class AdminPanelMixin:
                 rows.append([(f'Шаблоны на одобрении · {number(counts["templates"])}','tr:list:0',None)])
             if counts['flash']:
                 rows.append([(f'Прокси ждут выдачи · {number(counts["flash"])}','flash:queue:0',None)])
+            nav = [('↶ Панель TikTok','admin',None)]
+            if self.cfg.hub_mode:
+                nav.append(('◈ Внимание Hub','hub:owner:attention',None))
             await self.tg.rich(uid,rich,plain,keyboard(*rows,[('Обновить','adm:attention',None),
-                ('Проверить запуск','adm:readiness',None)],[('↶ Панель','admin',None)]))
+                ('Проверить запуск','adm:readiness',None)],nav))
             return
 
         if view not in ATTENTION_LABELS:return
@@ -356,13 +359,15 @@ class AdminPanelMixin:
             [('Живая очередь','adm:liveq:0','primary'),('Заказы команды','adm:jobs:all:0',None)],
             [('Требуют внимания'+(f' · {number(attention)}' if attention else ''),'adm:attention',
               'primary' if attention else None),('Проверить запуск','adm:readiness',None)],
+            [('♡ Boost Likes','pl:adm:dash',None)],
         ]
         sections=[(title,f'adm:section:{key}',None) for key,title in OWNER_SECTIONS.items()]
         rich+=disclosure('Статистика команды',rich_table(('Показатель','Значение'),rows))
         plain+='\n\n<b>Статистика команды</b>\n'+'\n'.join(f'{h(label)} · {h(value)}' for label,value in rows)
         await self.tg.rich(uid,rich,plain,keyboard(*controls,sections[:2],sections[2:4],
             [('Обложки разделов','home_cover:sections',None),*sections[4:]],
-            [('▣ Админ-панель Traffic','hub:traffic_admin','primary')] if self.cfg.hub_mode else [],
+            [('▣ Управление офферами','hub:traffic_admin',None),
+             ('◈ Панель владельца','hub:owner',None)] if self.cfg.hub_mode else [],
             [HOME_BACK]))
 
     async def admin_section(self,uid:int,section:str):
@@ -380,7 +385,7 @@ class AdminPanelMixin:
             approval='вкл.' if self.db.template_approval_required() else 'выкл.'
             rows=[[('Аналитика','analysis','primary'),('Видео в работе','analysis:videos',None)],
                   [('Виды заказов','adm:modes',None),('Лимиты объёма','adm:volume',None)],
-                  [('Одновременные заказы','adm:parallel',None)],
+                  [('Одновременные заказы','adm:parallel',None),('♡ Boost Likes · заказы','pl:adm:orders:all:0',None)],
                   [(f'Одобрение шаблонов · {approval}','tr:list:0',None)]]
         elif section=='accounts':
             rows=[[('Папки кабинета','ac:folders:0',None),('Мой пул',f'adm:uaccounts:{uid}',None)],
@@ -389,7 +394,7 @@ class AdminPanelMixin:
         elif section=='billing':
             rows=[[('Оплата и выручка','bill:menu','primary'),('Трафик команды','traffic:admin:0',None)],
                   [('Лимиты и продажа трафика','traffic:settings',None),('Общий запас','traffic:stock',None)],
-                  [('Flash · учёт и продажи','flash:admin',None)]]
+                  [('Flash · учёт и продажи','flash:admin',None),('♡ Boost Likes','pl:adm:dash',None)]]
         else:
             rows=[[('Кабинет API','adm:api',None),('Диагностика API','admin_health',None)],
                   [('Кабинеты и ключи','ws:menu',None)] if getattr(self,'cabinet_name','') else [],
@@ -637,24 +642,82 @@ class AdminPanelMixin:
         if search:out+='⌕ Поиск: <code>'+h(search[:70])+'</code>\n'
         out+='\n'
         actions=[]
+        source = 'search' if search else status
+        mode = 'adm:result:' if search else f'adm:users:{status}:'
         for user in users:
             name=_label(user)
             status_label=members_status(user,self.cfg.owner_id)
             marker={'Активен':'✓','Заблокирован':'■','Главный администратор':'▣'}.get(status_label,'○')
             out+=f'{marker} <code>{user["user_id"]}</code> · {h(name)}\n'
-            actions.append([(f'{marker} {name[:25]} · {status_label}','adm:u:'+str(user['user_id']),None)])
+            actions.append([(f'{marker} {name[:25]} · {status_label}',
+                             f'adm:u:{user["user_id"]}:{source}:{page}',None)])
         if not users:out+='Ничего не найдено.\n'
         if not search:
             filters=[('▤ Все','all'),('✓ Активные','active'),('○ Без подписки','expired'),('■ Блок','blocked')]
             tabs=[(label,f'adm:users:{key}:0','primary' if status==key else None) for label,key in filters]
             actions[0:0]=[tabs[:2],tabs[2:]]
-        mode='adm:result:' if search else f'adm:users:{status}:'
+        self.admin_user_list_routes[uid] = mode+str(page)
         actions.append(pagination(mode,page,(page+1)*10<total))
         actions.extend([[('⌕ Поиск','adm:search',None),('＋ Новый доступ','adm:pick:grant','success')],
                         [('↶ Панель владельца','admin',None)]])
         await self.say(uid,out[:3980],keyboard(*actions))
 
-    async def admin_user(self,uid:int,target:int):
+    def _member_access_sections(self, target: int, u: dict):
+        tid = str(target)
+        daily_limit = u['daily_limit'] if u['daily_limit'] is not None else self.cfg.max_tasks_per_day
+        open_limit = u['open_limit'] if u['open_limit'] is not None else self.cfg.max_open_tasks
+        can_photos = bool(self.db.can_use_photos(target)) if hasattr(self.db, 'can_use_photos') else False
+        access_rows=[
+          [('＋ 1 день','adm:edit:extend:'+tid+':1','success'),('＋ 3 дня','adm:edit:extend:'+tid+':3','success')],
+          [('＋ 7 дней','adm:edit:extend:'+tid+':7','success'),('＋ 30 дней','adm:edit:extend:'+tid+':30','success')],
+          [('＋ Свой срок','adm:edit:extend:'+tid+':custom','primary'),('◷ Установить срок','adm:edit:replace:'+tid+':custom',None)],
+          [('◷ Подписки','adm:usubs:'+tid,None),('× Отозвать срок','adm:edit:revoke:'+tid,'danger')],
+        ]
+        policy_rows=[
+          [('▤ Лимит в сутки','adm:edit:limit_daily:'+tid+':custom',None),('▤ Лимит очереди','adm:edit:limit_open:'+tid+':custom',None)],
+          [('Лимит одновременных заказов','adm:edit:limit_active:'+tid+':custom',None)],
+          [('▧ Запретить фото' if can_photos else '✓ Разрешить фото',f'adm:toggle_photo:{tid}','danger' if can_photos else 'success')],
+          [(( '✓ Разблокировать' if u['blocked'] else '■ Заблокировать'),
+              'adm:edit:'+('unblock' if u['blocked'] else 'block')+':'+tid,'success' if u['blocked'] else 'danger')],
+        ]
+        policy=[('Лимит в сутки',daily_limit or 'Без лимита'),('Лимит очереди',open_limit or 'Без лимита'),
+                ('Одновременно',self.db.user_active_limit(target,self.cfg.owner_id) or 'До лимита кабинета'),
+                ('Фото в комментариях','Включены' if can_photos else 'Запрещены')]
+        return ('Подписка', access_rows, [('Установить срок', 'От сегодняшнего дня')]), (
+            'Лимиты и права', policy_rows, policy,
+        )
+
+    async def admin_user_access(self, uid: int, target: int, *, hub_return: str | None = None):
+        if not self.owner(uid) or target == uid:
+            return
+        member = self.db.user_summary(target)
+        if not member:
+            return await self.say(uid, 'Траффер не найден.')
+        prefs = self.db.preferences(uid)
+        destination = prefs.get('hub_member_access')
+        if self.cfg.hub_mode and isinstance(hub_return, str) and re.fullmatch(
+            r'adm_wr:[0-9]{1,10}(?::(?:pg|team):[0-9]{1,7})?', hub_return,
+        ):
+            destination = [target, 'hub:worker-access:' + hub_return.removeprefix('adm_wr:')]
+            prefs['hub_member_access'] = destination
+            self.db.set_preferences(uid, prefs)
+        back = ('‹ К доступам и лимитам', destination[1], None) if (
+            self.cfg.hub_mode and isinstance(destination, list) and len(destination) == 2
+            and destination[0] == target and isinstance(destination[1], str)
+            and re.fullmatch(r'hub:worker-access:[0-9]{1,10}(?::(?:pg|team):[0-9]{1,7})?', destination[1])
+        ) else ('↶ Карточка траффера', f'adm:u:{target}', None)
+        access, limits = self._member_access_sections(target, member)
+        values = [('Статус', members_status(member, self.cfg.owner_id)),
+                  ('Подписка до', self.format_date(member['expires_at'])), *limits[2]]
+        rich, plain = screen('◈ Подписка и лимиты заказов', values, subtitle=_label(member))
+        rows = [[(label, route.replace('adm:edit:', 'adm:ae:', 1)
+                  .replace('adm:toggle_photo:', 'adm:aphoto:', 1), style)
+                 for label, route, style in row] for row in [*access[1], *limits[1]]]
+        if hasattr(self, 'proxy_import_policy'):
+            rows.append([('Личные прокси и импорт', f'ws:proxy-policy:{target}', None)])
+        await self.tg.rich(uid, rich, plain, keyboard(*rows, [back]))
+
+    async def admin_user(self,uid:int,target:int,*,hub_return:str|None=None):
         if not self.owner(uid):return
         u=self.db.user_summary(target)
         if not u:return await self.say(uid,'Трафер не найден. Можешь выдать доступ по Telegram ID.')
@@ -663,9 +726,6 @@ class AdminPanelMixin:
         handle='@'+u['username'] if u.get('username') else ''
         identity=' · '.join(value for value in (name,handle) if value) or '—'
         is_owner=target==self.cfg.owner_id
-        daily_limit=u['daily_limit'] if u['daily_limit'] is not None else self.cfg.max_tasks_per_day
-        open_limit=u['open_limit'] if u['open_limit'] is not None else self.cfg.max_open_tasks
-        can_photos=bool(self.db.can_use_photos(target)) if hasattr(self.db,'can_use_photos') else False
         values=[('Статус',members_status(u,self.cfg.owner_id)),
                 ('Аккаунты',number(u['accounts_total'])),
                 ('В работе / в очереди',f'{number(sum(active.get(k,0) for k in ACTIVE_STATES))} / {number(active.get("queued",0))}')]
@@ -682,12 +742,6 @@ class AdminPanelMixin:
         ]
         if not is_owner and hasattr(self,'proxy_import_policy'):
             main.append([('Личные прокси и импорт','ws:proxy-policy:'+tid,None)])
-        access_rows=[
-          [('＋ 1 день','adm:edit:extend:'+tid+':1','success'),('＋ 3 дня','adm:edit:extend:'+tid+':3','success')],
-          [('＋ 7 дней','adm:edit:extend:'+tid+':7','success'),('＋ 30 дней','adm:edit:extend:'+tid+':30','success')],
-          [('＋ Свой срок','adm:edit:extend:'+tid+':custom','primary'),('◷ Установить срок','adm:edit:replace:'+tid+':custom',None)],
-          [('◷ Подписки','adm:usubs:'+tid,None),('× Отозвать срок','adm:edit:revoke:'+tid,'danger')],
-        ]
         pool_rows=[
           [('↑ Импорт себе' if is_owner else '↑ Импорт аккаунтов этому траферу','acctimp:start:'+tid,'success')],
           [('▤ Синхронизировать с папкой','adm:foldersync:'+tid,'primary')],
@@ -696,29 +750,24 @@ class AdminPanelMixin:
         ]
         if not is_owner and not u['accounts_total']:
             main.append(pool_rows.pop(1))
-        policy_rows=[
-          [('▤ Лимит в сутки','adm:edit:limit_daily:'+tid+':custom',None),('▤ Лимит очереди','adm:edit:limit_open:'+tid+':custom',None)],
-          [('Лимит одновременных заказов','adm:edit:limit_active:'+tid+':custom',None)],
-          [('▧ Запретить фото' if can_photos else '✓ Разрешить фото',f'adm:toggle_photo:{tid}','danger' if can_photos else 'success')],
-          [(( '✓ Разблокировать' if u['blocked'] else '■ Заблокировать'),
-              'adm:edit:'+('unblock' if u['blocked'] else 'block')+':'+tid,'success' if u['blocked'] else 'danger')],
-        ]
         metadata=[('Telegram ID',target),('Заказов всего',number(u['tasks_total'])),
                   ('Последняя активность',self.format_date(u.get('last_seen',0)))]
-        policy=[('Лимит в сутки',daily_limit or 'Без лимита'),('Лимит очереди',open_limit or 'Без лимита'),
-                ('Одновременно',self.db.user_active_limit(target,self.cfg.owner_id) or 'До лимита кабинета'),
-                ('Фото в комментариях','Включены' if can_photos else 'Запрещены')]
         groups=[('Аккаунты и пул',pool_rows,[])]
         if not is_owner:
-            groups[:0]=[('Подписка',access_rows,[('Установить срок','От сегодняшнего дня')])]
-            groups.append(('Лимиты и права',policy_rows,policy))
+            access, limits = self._member_access_sections(target, u)
+            groups.insert(0, access)
+            groups.append(limits)
         groups.append(('Сведения о трафере' if not is_owner else 'Сведения о владельце',[],metadata))
         for label,buttons,details in groups:
             content=rich_table(('Показатель','Значение'),details) if details else ''
             rich+=disclosure(label,content+''.join(button_row(*row) for row in buttons))
             if details:
                 plain+='\n\n<b>'+h(label)+'</b>\n'+'\n'.join(f'{h(k)} · {h(v)}' for k,v in details)
-        nav=[('↶ Траферы','adm:users:all:0',None),('▣ Панель','admin',None)]
+        if hub_return and self.cfg.hub_mode and re.fullmatch(r'adm_w:\d+(?::pg:\d+)?',hub_return):
+            back=('‹ К карточке траффера','hub:worker:'+hub_return.removeprefix('adm_w:'),None)
+        else:
+            back=('↶ К списку трафферов',self.admin_user_list_routes.get(uid,'adm:users:all:0'),None)
+        nav=[back,('▣ Панель TikTok','admin',None)]
         compact=keyboard(*main,nav)
         full=keyboard(*main,*(row for _,buttons,_ in groups for row in buttons),nav)
         if not is_owner:
@@ -990,15 +1039,16 @@ class AdminPanelMixin:
         await self.tg.attachment(uid,data,f'proxima_{kind}.csv','Экспорт владельца · CSV')
         self.db.log(uid,'export_'+kind)
 
-    async def admin_edit(self,uid:int,action:str,target:int,value:str='custom'):
+    async def admin_edit(self,uid:int,action:str,target:int,value:str='custom',*,return_access:bool=False):
         if not self.owner(uid):return
         if target<=0 or (target==self.cfg.owner_id and action not in ('assign','unassign','assign_batch')):
             return await self.say(uid,'Главного администратора изменить нельзя.')
         if action not in ACCESS_ACTIONS:return
         label,style=ACCESS_ACTIONS[action]
         self.db.register(target)
+        draft_data = {'action': action, 'target': target, 'return_access': return_access}
         if value=='custom':
-            self.db.save_draft(uid,'admin_edit','input',{'action':action,'target':target})
+            self.db.save_draft(uid,'admin_edit','input',draft_data)
             prompts={'extend':'Введи количество дней, которое нужно ДОБАВИТЬ (1–36500).',
                      'replace':'Введи срок в днях ОТ СЕГОДНЯ (1–36500).',
                      'assign':'Введи ID существующего аккаунта из API.',
@@ -1013,7 +1063,7 @@ class AdminPanelMixin:
             val=self._validate_edit(action,value)
         except ValueError as exc:return await self.say(uid,'Ошибка ввода: '+h(exc))
         nonce=secrets.token_hex(6)
-        self.db.save_draft(uid,'admin_edit','confirm',{'action':action,'target':target,'value':val,'nonce':nonce})
+        self.db.save_draft(uid,'admin_edit','confirm',{**draft_data,'value':val,'nonce':nonce})
         value_label=days_label(val) if action in ('extend','replace') else str(val) if val is not None else ''
         if action=='limit_active' and val is None:value_label='По настройке кабинета'
         text=f'<b>{h(label)}</b>\n\n├ Трафер · <code>{target}</code>'
@@ -1072,7 +1122,9 @@ class AdminPanelMixin:
             await self.admin_edit(uid,'extend',int(value),'custom');return True
         if d['mode']=='admin_edit':
             if d['step']=='input':
-                await self.admin_edit(uid,d['data']['action'],int(d['data']['target']),text.strip());return True
+                await self.admin_edit(uid,d['data']['action'],int(d['data']['target']),text.strip(),
+                                      return_access=d['data'].get('return_access') is True)
+                return True
             if d['step']=='confirm':
                 await self.say(uid,'Параметры готовы. Подтверди кнопкой либо /cancel.');return True
         return False
@@ -1110,16 +1162,34 @@ class AdminPanelMixin:
                     message+='\nПеред запуском сверь, что назначены все аккаунты отдельной папки.'
                     pool_check=[('Сверить пул','adm:foldersync:'+str(target),'primary')]
             else:return
-            await self.say(uid,message,keyboard(
+            subscription_notice = None
+            if action in ('extend', 'replace', 'revoke', 'block', 'unblock'):
+                if action in ('extend', 'replace', 'unblock'):
+                    text, markup = self.subscription_notice(target)
+                else:
+                    title = "Подписка отключена" if action == "revoke" else "Доступ к TikTok ограничен"
+                    text = f"<b>{title}</b>\n\nПодробности доступны в разделе «Подписка»."
+                    markup = keyboard([('Моя подписка', getattr(self, 'notification_access_route', 'access'), None)])
+                outbox = getattr(self, 'notification_outbox', None)
+                if outbox is not None:
+                    event = self.db.subscriptions(target, limit=1)[0]
+                    outbox.enqueue(
+                        f"access-state:{self.notification_workspace}:{target}:{event['event_id']}",
+                        target, "access", "Состояние подписки изменилось",
+                        text=text, markup=markup, workspace=self.notification_workspace,
+                    )
+                else:
+                    subscription_notice = text, markup
+            destination = ('‹ К подписке и лимитам', f'adm:uaccess:{target}', 'primary') if (
+                data.get('return_access') is True
+            ) else ('◇ Карточка участника', f'adm:u:{target}', 'primary')
+            await self.say(uid, message, keyboard(
                 pool_check,
-                [('◇ Карточка участника','adm:u:'+str(target),'primary'),('◇ Аккаунты',f'adm:uaccounts:{target}',None)]))
-            if action in ('extend','replace','revoke','block','unblock'):
+                [destination,
+                 ('◇ Аккаунты', f'adm:uaccounts:{target}', None)]))
+            if subscription_notice is not None:
                 try:
-                    if action in ('extend','replace','unblock'):
-                        await self.subscription_ready(target)
-                    else:
-                        await self.say(target,'<b>Доступ Proxima Soft</b>\n\nСтатус доступа изменён владельцем.',
-                                       keyboard([('Моя подписка','access',None)]))
+                    await self.say(target, *subscription_notice)
                 except TelegramError:
                     pass
         except ApiError as exc:await self.say(uid,'Операция не подтверждена API: '+safe_api_error(exc.code))
@@ -1506,8 +1576,12 @@ class AdminPanelMixin:
         fields=data.split(':')
         try:
             if data=='adm:discard':
+                draft = self.db.draft(uid)
                 self.db.clear_draft(uid)
-                await self.admin_dashboard(uid)
+                if draft and draft['mode']=='admin_edit' and draft['data'].get('return_access') is True:
+                    await self.admin_user_access(uid, int(draft['data']['target']))
+                else:
+                    await self.admin_dashboard(uid)
             elif data=='adm:readiness':
                 await self.admin_readiness(uid)
             elif len(fields)==3 and fields[1]=='section' and fields[2] in OWNER_SECTIONS:
@@ -1557,11 +1631,14 @@ class AdminPanelMixin:
                 self.db.set_dispatch_paused(mode=='on')
                 self.db.log(uid,'dispatch_pause',mode)
                 await self.admin_live_queue(uid,0)
-            elif len(fields)==3 and fields[1]=='toggle_photo' and valid_member_id(fields[2]):
+            elif len(fields)==3 and fields[1] in ('toggle_photo','aphoto') and valid_member_id(fields[2]):
                 target=int(fields[2])
                 if hasattr(self.db,'toggle_photo_access'):
                     self.db.toggle_photo_access(target,uid)
-                await self.admin_user(uid,target)
+                if fields[1]=='aphoto':
+                    await self.admin_user_access(uid,target)
+                else:
+                    await self.admin_user(uid,target)
             elif len(fields)==3 and fields[1]=='foldersync' and valid_member_id(fields[2]):
                 await self.admin_folder_sync_list(uid,int(fields[2]))
             elif (len(fields)==4 and fields[1]=='foldersync' and valid_member_id(fields[2])
@@ -1612,7 +1689,14 @@ class AdminPanelMixin:
                 await self.admin_users(uid,fields[2],int(fields[3]))
             elif len(fields)==3 and fields[1]=='result':
                 await self.admin_users(uid,'all',int(fields[2]),'__saved__')
-            elif len(fields)==3 and fields[1]=='u' and valid_member_id(fields[2]):
+            elif len(fields) in (3,5) and fields[1]=='u' and valid_member_id(fields[2]):
+                if len(fields)==5:
+                    source,page=fields[3:]
+                    if (source not in ('all', 'active', 'expired', 'blocked', 'search')
+                            or not re.fullmatch(r'[0-9]{1,6}', page) or int(page) > 100000):
+                        raise ValueError
+                    self.admin_user_list_routes[uid] = (f'adm:result:{page}' if source=='search'
+                                                        else f'adm:users:{source}:{page}')
                 await self.admin_user(uid,int(fields[2]))
             elif len(fields)==3 and fields[1]=='uaccounts' and valid_member_id(fields[2]):
                 await self.admin_user_accounts(uid,int(fields[2]))
@@ -1638,8 +1722,11 @@ class AdminPanelMixin:
                 job=self.db.task(fields[3])
                 if job and await self.change_task_execution(uid,job,fields[2]):await self.admin_job(uid,fields[3])
             elif len(fields)==3 and fields[1]=='jobapply':await self.admin_task_apply(uid,fields[2])
-            elif len(fields) in (4,5) and fields[1]=='edit' and valid_member_id(fields[3]):
-                await self.admin_edit(uid,fields[2],int(fields[3]),fields[4] if len(fields)==5 else '')
+            elif len(fields)==3 and fields[1]=='uaccess' and valid_member_id(fields[2]):
+                await self.admin_user_access(uid,int(fields[2]))
+            elif len(fields) in (4,5) and fields[1] in ('edit','ae') and valid_member_id(fields[3]):
+                await self.admin_edit(uid,fields[2],int(fields[3]),fields[4] if len(fields)==5 else '',
+                                      return_access=fields[1]=='ae')
             elif len(fields)==3 and fields[1]=='apply':await self.admin_apply(uid,fields[2])
             elif data in ('adm:subs','adm:audit'):
                 await self.admin_history(uid,data[4:])

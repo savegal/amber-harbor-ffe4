@@ -454,6 +454,34 @@ class ExtendedStore(Store):
         except Exception:
             self.conn.execute('ROLLBACK');raise
 
+    def grant_hub_subscription(self, uid: int, owner: int, revision: int, days: int) -> int:
+        """Apply a Traffic access offer once for a given worker revision."""
+        with self._write_transaction():
+            self.conn.execute("""
+                CREATE TABLE IF NOT EXISTS hub_subscription_grants (
+                    user_id INTEGER NOT NULL, access_revision INTEGER NOT NULL,
+                    days INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                    PRIMARY KEY(user_id, access_revision)
+                )
+            """)
+            previous = self.conn.execute(
+                "SELECT days,expires_at FROM hub_subscription_grants WHERE user_id=? AND access_revision=?",
+                (uid, revision),
+            ).fetchone()
+            if previous:
+                if previous["days"] != days:
+                    raise ValueError("A subscription term was already applied.")
+                return int(previous["expires_at"])
+            self.register(uid)
+            member = self.user(uid)
+            if member["blocked"]:
+                raise PermissionError("The member is blocked in TikTok.")
+            expiry = max(member["expires_at"], now()) + days * 86400
+            self.conn.execute("UPDATE users SET expires_at=? WHERE user_id=?", (expiry, uid))
+            self.record_subscription(uid, owner, "extend", days, member["expires_at"], expiry, "Proxima Hub")
+            self.conn.execute("INSERT INTO hub_subscription_grants VALUES (?,?,?,?)", (uid, revision, days, expiry))
+            return expiry
+
     def change_limit(self,uid:int,actor:int,field:str,value:int|None)->None:
         columns={'daily':'daily_limit','open':'open_limit','active':'active_limit'}
         valid=(value is None or type(value) is int and 0<=value<=5) if field=='active' else type(value) is int and 0<=value<=100000

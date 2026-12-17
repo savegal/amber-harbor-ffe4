@@ -59,3 +59,45 @@ def test_not_modified_counts_as_success_and_notifies_listeners():
         return result, seen, [m for m, _ in tg.calls]
     result, seen, calls = run(scenario())
     assert result['message_id'] == 10 and seen == [(1, 10)] and calls == ['editMessageText']
+
+
+def test_preferred_rich_home_sends_a_rich_message_after_rejected_edit():
+    class PlainMessageRecorder(Recorder):
+        async def call(self, method, data, *, timeout=25):
+            if method == 'editMessageText' and 'rich_message' in data:
+                self.calls.append((method, data))
+                raise TelegramError(400, 'message does not support rich edits')
+            return await super().call(method, data, timeout=timeout)
+
+    async def scenario():
+        tg = PlainMessageRecorder()
+        token = tg.edit_in_place(1, 10)
+        try:
+            await tg.rich(1, '<h2>TikTok</h2>', 'TikTok', prefer_rich=True)
+        finally:
+            tg.reset_edit(token)
+        return [method for method, _ in tg.calls]
+
+    assert run(scenario()) == ['editMessageText', 'sendRichMessage']
+
+
+def test_background_home_refresh_edits_a_cover_and_never_sends_replacement():
+    async def scenario():
+        tg = Recorder(fail_edit="message can't be edited")
+        token = tg.edit_in_place(1, 10, edit_only=True)
+        try:
+            result = await tg.rich(1, '<h2>TikTok</h2>', 'TikTok', photo_file_id='cover')
+            assert result['message_id'] == 10
+        finally:
+            tg.reset_edit(token)
+        assert [method for method, _ in tg.calls] == ['editMessageText', 'editMessageCaption']
+
+        tg.calls.clear()
+        token = tg.edit_in_place(1, 11, edit_only=True)
+        try:
+            assert await tg.rich(1, '<h2>TikTok</h2>', 'TikTok') == {}
+        finally:
+            tg.reset_edit(token)
+        assert [method for method, _ in tg.calls] == ['editMessageText', 'editMessageText']
+
+    run(scenario())

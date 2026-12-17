@@ -113,7 +113,7 @@ def main() -> int:
             answers.append((text, show_alert))
 
     asyncio.run(app._stale_callback_fallback(_StaleCallback()))
-    assert answers and answers[-1][1] is True
+    assert answers and answers[-1][1] is False
     assert "устар" in answers[-1][0].lower()
     assert app.dp.sub_routers[-1] is app._stale_callback_router
 

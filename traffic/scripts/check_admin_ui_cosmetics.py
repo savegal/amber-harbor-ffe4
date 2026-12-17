@@ -98,7 +98,7 @@ def main() -> int:
         admin_text, admin_markup = app._admin_menu_view()
     finally:
         app._admin_menu_counts = original_admin_menu_counts
-    assert admin_text.startswith("◉ *Proxima Bot*\n\n")
+    assert admin_text.startswith("◉ *Proxima Hub*\n\n")
     assert "▣ Открытые офферы: *2*" in admin_text
     assert "• Новые трафферы: *3*" in admin_text
     assert "Запросы на ссылки" not in admin_text

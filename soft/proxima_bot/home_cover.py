@@ -153,6 +153,9 @@ class HomeCoverMixin:
             raise ValueError('Invalid cover file')
         result=await self.tg.upload_cover_file(uid,kind,content)
         media=result.get(kind) if isinstance(result,dict) else None
+        if kind=='video' and not isinstance(media,dict) and isinstance(result,dict) and isinstance(result.get('animation'),dict):
+            kind='animation'
+            media=result.get('animation')
         if kind=='photo':
             media=media[-1] if isinstance(media,list) and media else None
         file_id=cover_file_id(media)

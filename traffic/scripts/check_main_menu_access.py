@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,14 +18,14 @@ os.environ.setdefault("BOT_TOKEN", "123456:TESTTOKEN")
 
 import app  # noqa: E402
 from keyboards import kb_bottom_main_menu  # noqa: E402
-from texts import BTN_MAIN_MENU  # noqa: E402
+from texts import BTN_HUB_OFFERS  # noqa: E402
 
 
 def main() -> int:
     keyboard = kb_bottom_main_menu()
-    assert [[button.text for button in row] for row in keyboard.keyboard] == [[BTN_MAIN_MENU]]
+    assert [[button.text for button in row] for row in keyboard.keyboard] == [["🏠 Меню", BTN_HUB_OFFERS]]
     assert keyboard.is_persistent is True
-    assert keyboard.input_field_placeholder == "Нажми «Главное меню»"
+    assert keyboard.input_field_placeholder == "Выбери раздел или отправь сообщение"
 
     class FakeBot:
         def __init__(self):
@@ -44,8 +44,8 @@ def main() -> int:
         "default", "all_private_chats",
     }
     assert all(
-        [(command.command, command.description) for command in commands]
-        == [("start", "Открыть главное меню")]
+        [command.command for command in commands]
+        == ["start", "menu", "offers", "cancel", "help"]
         for commands, _ in fake_bot.command_calls
     )
     assert fake_bot.menu_buttons == ["commands"]
@@ -66,32 +66,20 @@ def main() -> int:
         asyncio.run(app._answer_main_menu(message, worker, install_bottom_keyboard=True))
     assert len(message.answers) == 2
     assert message.answers[0][0] == "⌂ Кнопка «Главное меню» доступна под полем ввода."
-    assert message.answers[0][1]["reply_markup"].keyboard[0][0].text == BTN_MAIN_MENU
+    assert message.answers[0][1]["reply_markup"].keyboard[0][0].text == "🏠 Меню"
     assert message.answers[1][0] == "Меню"
     assert message.answers[1][1]["reply_markup"] == "inline-menu"
 
-    class FakeState:
-        cleared = False
-
-        async def clear(self):
-            self.cleared = True
-
-    async def check_route(handler, *, install_bottom_keyboard):
-        routed = []
-
-        async def show_menu(*args, **kwargs):
-            routed.append((args, kwargs))
-
-        state = FakeState()
+    async def check_route(handler, *, new_message):
+        state = object()
+        target = FakeMessage()
         with patch.object(app, "get_or_create_worker", return_value=worker), \
-                patch.object(app, "_answer_main_menu", show_menu):
-            await handler(FakeMessage(), state)
-        assert state.cleared
-        assert len(routed) == 1
-        assert bool(routed[0][1].get("install_bottom_keyboard")) is install_bottom_keyboard
+                patch.object(app, "_open_hub_main_menu", new_callable=AsyncMock) as show_menu:
+            await handler(target, state)
+        show_menu.assert_awaited_once_with(target, worker, state, new_message=new_message)
 
-    asyncio.run(check_route(app.cmd_menu, install_bottom_keyboard=True))
-    asyncio.run(check_route(app.bottom_main_menu, install_bottom_keyboard=False))
+    asyncio.run(check_route(app.cmd_menu, new_message=False))
+    asyncio.run(check_route(app.bottom_main_menu, new_message=True))
     print("Main menu access: OK")
     return 0
 

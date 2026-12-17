@@ -16,6 +16,8 @@ from texts import (
     BTN_CANCEL,
     BTN_CREATE_OFFER,
     BTN_HISTORY,
+    BTN_HUB_OFFERS,
+    BTN_HUB_TIKTOK,
     BTN_MAIN_MENU,
     BTN_MY_STATS,
     BTN_OFFERS,
@@ -68,18 +70,15 @@ def kb_bottom_main_menu(
     show_soft: bool = False,
     in_soft: bool = False,
 ) -> ReplyKeyboardMarkup:
-    """Persistent bottom navigation available from every bot screen."""
-    if show_soft and in_soft:
-        row = [KeyboardButton(text=BTN_MAIN_MENU), KeyboardButton(text="◆ Офферы")]
-        placeholder = "«Главное меню» или ◆ Офферы"
-    elif show_soft:
-        row = [KeyboardButton(text=BTN_MAIN_MENU), KeyboardButton(text="◆ TikTok")]
-        placeholder = "«Главное меню» или ◆ TikTok"
-    else:
-        row = [KeyboardButton(text=BTN_MAIN_MENU)]
-        placeholder = "Нажми «Главное меню»"
+    """Persistent bottom navigation shared by both Hub sections."""
+    menu = KeyboardButton(text="🏠 Меню")
+    offers = KeyboardButton(text=BTN_HUB_OFFERS)
+    rows = [[menu, offers]]
+    if show_soft:
+        rows = [[menu], [offers, KeyboardButton(text=BTN_HUB_TIKTOK)]]
+    placeholder = "Выбери раздел или отправь сообщение"
     return ReplyKeyboardMarkup(
-        keyboard=[row],
+        keyboard=rows,
         resize_keyboard=True,
         is_persistent=True,
         input_field_placeholder=placeholder,
@@ -144,17 +143,19 @@ def kb_main(
     show_project_top: bool = False,
     active_offers_count: int | None = None,
     active_offer_id: int | None = None,
+    active_offer_title: str | None = None,
     admin_label: str | None = None,
     show_recruitment: bool = False,
     show_request_waves: bool = False,
     show_soft: bool = False,
+    show_funnel: bool = True,
 ):
     """Build the worker main navigation with the primary actions first."""
     b = InlineKeyboardBuilder()
 
     offer_count = max(int(active_offers_count or 0), 0) if active_offers_count is not None else None
     if offer_count == 1 and active_offer_id is not None:
-        offer_text = "→ Открыть текущий оффер"
+        offer_text = _button_text(f"→ {active_offer_title}") if active_offer_title else "→ Открыть текущий оффер"
         offer_callback = f"offer_open:{int(active_offer_id)}:from:menu"
     elif offer_count is not None and offer_count > 1:
         offer_text = _button_text(f"▣ Выбрать оффер · {offer_count}")
@@ -167,22 +168,26 @@ def kb_main(
     b.row(InlineKeyboardButton(text=BTN_MY_STATS, callback_data="my_stats"))
     b.row(
         InlineKeyboardButton(text=BTN_HISTORY, callback_data="history"),
-        InlineKeyboardButton(text=BTN_PAYOUT, callback_data="payout"),
+        InlineKeyboardButton(text=BTN_PAYOUT, callback_data="payout:traffic"),
     )
 
     secondary_row = [InlineKeyboardButton(text="◎ Профиль", callback_data="profile")]
     if show_project_top:
         secondary_row.append(InlineKeyboardButton(text="✦ Топ", callback_data="project_top"))
     b.row(*secondary_row)
+    if show_funnel:
+        b.row(InlineKeyboardButton(text="◈ Бот-воронка", callback_data="fb:home"))
 
     if show_soft:
-        b.row(InlineKeyboardButton(text="◆ TikTok · Proxima Soft", callback_data="hub:soft"))
+        b.row(InlineKeyboardButton(text=BTN_HUB_TIKTOK, callback_data="hub:soft"))
     if show_request_waves:
         b.row(InlineKeyboardButton(text="📈 Волны заявок", callback_data="ca:wstart"))
     if show_recruitment:
         b.row(InlineKeyboardButton(text="◎ Набор в команду", callback_data="recruit:home", style="primary"))
     if is_admin:
         b.row(InlineKeyboardButton(text=admin_label or BTN_ADMIN, callback_data="admin"))
+    b.row(InlineKeyboardButton(text="‹ Назад", callback_data="hub:back"),
+          InlineKeyboardButton(text="⌂ Главная", callback_data="hub:main"))
     return b.as_markup()
 
 
@@ -242,8 +247,10 @@ def kb_profile_edit(
     has_usdt: bool = False,
     has_transition: bool = False,
     transition_available: bool = True,
+    autoresponder_available: bool = True,
     notifier_url: str | None = None,
     notifier_connected: bool = False,
+    funnel_available: bool = True,
 ) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     b.button(
@@ -257,9 +264,9 @@ def kb_profile_edit(
                 if has_transition
                 else "+ Добавить переходник"
             ),
-            callback_data="transition:menu",
+            callback_data="transition:menu:profile",
         )
-    if notifier_url:
+    if HUB_FEATURES.lead_notifier_ui and notifier_url:
         b.button(
             text=(
                 "◎ Открыть бота уведомлений"
@@ -268,7 +275,12 @@ def kb_profile_edit(
             ),
             url=str(notifier_url),
         )
-    b.button(text="◎ Автоответчик", callback_data="ar:home")
+    if autoresponder_available:
+        b.button(text="◎ Автоответчик", callback_data="ar:home")
+    if funnel_available:
+        b.button(text="◈ Бот-воронка", callback_data="fb:home")
+    b.button(text="◇ Уведомления", callback_data="hub:notifications")
+    b.button(text="⚙ Экран при запуске", callback_data="hub:preferences")
     b.button(text=BTN_MAIN_MENU, callback_data="menu")
     b.adjust(1)
     return b.as_markup()
@@ -462,7 +474,9 @@ def kb_admin(
         else:
             add_row(("⊘ Чёрный список", "bl:menu"))
         add_row(("◎ Группа", "tg:menu"))
-        add_row(("▨ Изображения", "adm_images"), ("◎ Бот уведомлений", "adm_notifier"))
+        add_row(("▨ Изображения", "adm_images"),
+                *([("◎ Бот уведомлений", "adm_notifier")] if features.lead_notifier_ui else []))
+        add_row(("◈ Боты-воронки", "afb:home"))
 
     system_row = []
     if allowed("settings.manage"):
@@ -524,10 +538,12 @@ def kb_approval(tg_id: int, *, show_soft: bool = True) -> InlineKeyboardMarkup:
     b.adjust(*((1, 1, 2) if show_soft else (1, 2)))
     return b.as_markup()
 
-def kb_preview_actions(*, cancel_callback: str = "menu") -> InlineKeyboardMarkup:
+def kb_preview_actions(*, cancel_callback: str = "menu", preview_id: str | None = None) -> InlineKeyboardMarkup:
     """Клавиатура для предпросмотра чека на оплату."""
     b = InlineKeyboardBuilder()
-    b.button(text="✓ Отправить заявку на выплату", callback_data="pyt_send")
+    b.button(text="Отправить заявку на выплату", callback_data=f"pyt_send:{preview_id}" if preview_id else "pyt_send", style="success")
+    if preview_id:
+        b.button(text="Детали", callback_data=f"pyt_details:{preview_id}:0")
     b.button(text="◇ Оплата в личке", callback_data="pyt_without_wallet")
     b.button(text="◇ USDT-реквизиты", callback_data="pyt_choose_wallet")
     b.button(text="‹ Изменить выбор", callback_data="pyt_edit")

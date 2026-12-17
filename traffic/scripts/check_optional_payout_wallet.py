@@ -139,7 +139,7 @@ def _check(url):
     with patch.object(app, "edit_panel", capture), \
             patch.object(app, "get_or_create_worker", side_effect=lambda tg, *_args: workers[tg]), \
             patch.object(app, "get_profile", side_effect=lambda tg: profiles.get(tg, {})), \
-            patch.object(app, "notify_admins", AsyncMock(return_value=1)), \
+            patch.object(app, "_deliver_admin_notification_ids", AsyncMock(return_value=1)), \
             patch.object(app, "_deliver_worker_notification", AsyncMock()), \
             patch.object(app, "adm_payment_detail", AsyncMock()):
         # Missing wallet goes straight to an accurate preview, then a real
@@ -151,9 +151,9 @@ def _check(url):
         assert state.current_state == app.PayForm.preview
         assert state.data["wallets_snapshot"] == [] and state.data["payout_network"] == "external"
         assert "Оплата в личке" in panels[-1][0] and "USDT TRC20: `—`" not in panels[-1][0]
-        assert return_callback in [b.callback_data for row in panels[-1][1].inline_keyboard for b in row]
+        assert "pyt_cancel" in [b.callback_data for row in panels[-1][1].inline_keyboard for b in row]
         old_data = dict(state.data)
-        asyncio.run(app.payout_send(Callback("pyt_send", 701), state))
+        asyncio.run(app.payout_send(Callback("pyt_send:" + state.data["payout_preview_id"], 701), state))
         with db.session() as s:
             payment = s.scalar(select(db.Payment).where(db.Payment.worker_id == workers[701].id))
             self_payment_id = payment.id
@@ -172,7 +172,7 @@ def _check(url):
         asyncio.run(app.cb_pay_ok(Callback(confirm)))
         paid(701, 200)
         asyncio.run(app.cb_pay_ok(Callback(confirm)))
-        asyncio.run(app.payout_send(Callback("pyt_send", 701), State(old_data)))
+        asyncio.run(app.payout_send(Callback("pyt_send:" + old_data["payout_preview_id"], 701), State(old_data)))
         paid(701, 200)
         with db.session() as s:
             notice = s.scalar(select(db.WorkerNotification).where(db.WorkerNotification.category == f"payment_paid:{self_payment_id}"))
@@ -205,7 +205,7 @@ def _check(url):
         asyncio.run(app._start_payout_requisites_flow(workers[705], zero_state,
             selected_offer_ids=[offers["zero"].id], allow_adjustment_only=False, message=None))
         assert app.price_to_cents(zero_state.data["total"]) == 0
-        asyncio.run(app.payout_send(Callback("pyt_send", 705), zero_state))
+        asyncio.run(app.payout_send(Callback("pyt_send:" + zero_state.data["payout_preview_id"], 705), zero_state))
         with db.session() as s:
             zero = s.scalar(select(db.Payment).where(db.Payment.worker_id == workers[705].id))
             assert zero is not None and zero.amount_uah == 0
@@ -235,7 +235,7 @@ def _check(url):
         assert saved_state.data.get("payout_without_wallet") is False
         with patch.object(app, "set_requisites"):
             asyncio.run(app.payout_use_saved(Callback("pyt_use_saved", 706), saved_state))
-        asyncio.run(app.payout_send(Callback("pyt_send", 706), saved_state))
+        asyncio.run(app.payout_send(Callback("pyt_send:" + saved_state.data["payout_preview_id"], 706), saved_state))
         with db.session() as s:
             saved = s.scalar(select(db.Payment).where(db.Payment.worker_id == workers[706].id))
             assert json.loads(saved.wallets_snapshot) == [{"network": "trc20", "address": WALLET}]
@@ -252,7 +252,7 @@ def _check(url):
         external_state = State()
         asyncio.run(app._start_payout_requisites_flow(workers[708], external_state,
             selected_offer_ids=[offers["saved_external"].id], allow_adjustment_only=False, message=None))
-        asyncio.run(app.payout_send(Callback("pyt_send", 708), external_state))
+        asyncio.run(app.payout_send(Callback("pyt_send:" + external_state.data["payout_preview_id"], 708), external_state))
         with db.session() as s:
             external = s.scalar(select(db.Payment).where(db.Payment.worker_id == workers[708].id))
             requested_wallets = external.wallets_snapshot

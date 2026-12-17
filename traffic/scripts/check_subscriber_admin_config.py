@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import app
+import db
 from db import (
     Base,
     Offer,
@@ -180,6 +181,7 @@ def run() -> None:
         )
 
         original_session = app.session
+        original_session_factory = db.SessionLocal
         original_is_admin = app.is_admin
         original_has_permission = app.has_permission
         original_permissions = app.admin_permissions_for
@@ -193,6 +195,7 @@ def run() -> None:
 
         try:
             app.session = lambda: Session()
+            db.SessionLocal = Session
             app.edit_panel = capture_panel
             app.is_admin = lambda _tg_id: True
             app.has_permission = lambda _tg_id, permission: permission in {
@@ -201,6 +204,7 @@ def run() -> None:
                 "offers.view",
             }
             app.admin_permissions_for = lambda _tg_id: {
+                "workers.view",
                 "workers.rates",
                 "workers.limits",
                 "offers.view",
@@ -244,8 +248,14 @@ def run() -> None:
             callbacks = _callbacks(card.message)
             assert f"adm_worker_sub_rate:{worker_id}:pg:2" in callbacks
             assert f"adm_worker_sub_rate_reset:{worker_id}:pg:2" in callbacks
-            assert f"adm_worker_sub_limit:{worker_id}:pg:2" in callbacks
-            assert f"adm_worker_sub_limit_reset:{worker_id}:pg:2" in callbacks
+            rights_callback = f"adm_wr:{worker_id}:pg:2"
+            assert rights_callback in callbacks
+            rights = FakeCallback(rights_callback)
+            asyncio.run(app.adm_worker_access(rights))
+            rights_callbacks = _callbacks(rights.message)
+            assert f"adm_worker_sub_limit:{worker_id}:ar:pg:2" in rights_callbacks
+            limit_reset_callback = f"adm_worker_sub_limit_reset:{worker_id}:ar:pg:2"
+            assert limit_reset_callback in rights_callbacks
 
             lookup = app._build_admin_link_lookup_results_view(
                 "https://t.me/+externalObserved",
@@ -277,7 +287,7 @@ def run() -> None:
 
             rate_reset = FakeCallback(f"adm_worker_sub_rate_reset:{worker_id}:pg:2")
             asyncio.run(app.adm_worker_rate_reset(rate_reset))
-            limit_reset = FakeCallback(f"adm_worker_sub_limit_reset:{worker_id}:pg:2")
+            limit_reset = FakeCallback(limit_reset_callback)
             asyncio.run(app.adm_worker_subscriber_limit_reset(limit_reset, FakeState({})))
             with Session() as s:
                 assert s.scalar(select(WorkerUnitRate).where(
@@ -297,6 +307,7 @@ def run() -> None:
                 )) is None
         finally:
             app.session = original_session
+            db.SessionLocal = original_session_factory
             app.is_admin = original_is_admin
             app.has_permission = original_has_permission
             app.admin_permissions_for = original_permissions

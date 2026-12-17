@@ -802,6 +802,15 @@ class FlashMixin:
                 buttons = [('Открыть покупку', action, 'primary')]
                 if field=='ready_notified' and order['lite_target']:
                     buttons.insert(0,('Личные прокси','ws:proxy:'+order['lite_target'],'success'))
+                outbox = getattr(self, 'notification_outbox', None)
+                if outbox is not None:
+                    titles = {"owner_notified": "Новая покупка прокси", "ready_notified": "Прокси готовы",
+                              "buyer_notified": "Оплата прокси получена"}
+                    outbox.enqueue(f"flash:{client_id}:{field}", recipient, "access", titles[field],
+                                   text=soft_notice(message), markup=keyboard(buttons),
+                                   workspace=self.notification_workspace)
+                    self.db.conn.execute(f'UPDATE flash_orders SET {field}=1 WHERE client_id=?', (client_id,))
+                    continue
                 try:
                     await self.tg.send(recipient, soft_notice(message), keyboard(buttons))
                 except TelegramError as exc:

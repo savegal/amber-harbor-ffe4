@@ -39,7 +39,8 @@ def fresh():
 def run(coro):return asyncio.run(coro)
 
 def callbacks(app):
-    return {button['callback_data'] for row in app.tg.sent[-1][2]['inline_keyboard'] for button in row}
+    return {button['callback_data'] for row in app.tg.sent[-1][2]['inline_keyboard']
+            for button in row if 'callback_data' in button}
 
 def test_schema_migrates_existing_db_and_name_search_cyrillic():
     with tempfile.TemporaryDirectory() as tmp:
@@ -74,13 +75,25 @@ def test_panel_renders_cards_and_filters():
     async def f():
         a=fresh()
         await a.admins(99);assert 'Центр управления' in a.tg.sent[-1][1]
-        await a.callback(99,{'data':'adm:users:active:0'})
+        for target in range(10, 24):
+            a.db.grant(target, 5)
+        await a.callback(99,{'data':'adm:users:active:1'})
         assert 'Траферы' in a.tg.sent[-1][1]
-        await a.callback(99,{'data':'adm:u:7'})
+        open_card = next(route for route in callbacks(a) if route.startswith('adm:u:'))
+        a.admin_user_list_routes.clear()
+        await a.callback(99,{'data':open_card})
         assert 'Карточка трафера' in a.tg.sent[-1][1]
-        assert 'traffer7' in a.tg.sent[-1][1]
+        assert 'adm:users:active:1' in callbacks(a)
+        await a.callback(99,{'data':'adm:users:active:1'})
+        assert '11–15 / 15' in a.tg.sent[-1][1]
         await a.callback(99,{'data':'adm:search'})
         await a.input_draft(99,'ИВАН')
+        assert 'traffer7' in a.tg.sent[-1][1]
+        open_card = next(route for route in callbacks(a) if route.startswith('adm:u:7:'))
+        a.admin_user_list_routes.clear()
+        await a.callback(99,{'data':open_card})
+        assert 'adm:result:0' in callbacks(a)
+        await a.callback(99,{'data':'adm:result:0'})
         assert 'traffer7' in a.tg.sent[-1][1]
         a.db.close()
     run(f())

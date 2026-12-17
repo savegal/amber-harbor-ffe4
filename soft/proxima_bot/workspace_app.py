@@ -17,11 +17,17 @@ from cryptography.fernet import InvalidToken
 
 from .advanced_db import ExtendedStore
 from .admission import BotAdmission, ENTRY_OPEN, ENTRY_PANEL, ENTRY_ROUTE
+from .api import hub_screen
 from .api import ApiError, Telegram, TelegramError, Tokora, UpstreamIpCooldown
 from .bot import MAIN_MENU_TEXT
+from .notification_outbox import NotificationOutbox, response_workspace
 from .flash import FLASH_KEY_PAGE, FLASH_KEY_PROMPT, FLASH_LITE_PRODUCT, FLASH_STORE_PRODUCT, FLASH_TOKEN, FlashError
 from .flash_lite import LiteImportUnconfirmed, ManagedLiteProxies, lite_proxy_lines
 from .flash_ui import FLASH_DELIVERY, INVOICE_ID
+from .likes_api import CP_TOKEN_RE
+from .likes_service import LikesService
+from .likes_store import LikesStore
+from .likes_ui import BOOST_KEY_PROMPT, CP_KEY_PROMPT
 from .message_privacy import neutral_telegram_payload, neutral_text
 from .payments import ROCKET_KEY_COMMAND, ROCKET_KEY_PROMPT, ROCKET_JWT, ROCKET_TOKEN
 from .config import TOKORA_TASK_SLOTS
@@ -39,7 +45,22 @@ from .workspace_registry import (CREATE_COMMAND, KEY_COMMAND, KEY_FORMAT, LEGACY
                                  PRIMARY_WORKSPACE, WorkspaceRegistry, workspace_database)
 
 log = logging.getLogger(__name__)
-RICH_BUTTON = re.compile(r'<tg-button(?=\s)[^>]*>')
+RICH_BUTTON = re.compile(r'(<tg-button(?=\s)[^>]*>)(.*?)</tg-button>', re.DOTALL)
+_READ_SCREEN = re.compile(
+    r'(?:tasks(?:_page:[0-9]+)?|local_orders:(?:all|open|history|queued|failed):[0-9]+'
+    r'|accounts(?:_page:[0-9]+|_summary)?|access|settings|proxies|stats|templates|images|tools'
+    r'|order_help|schedules|materials|admin|posts|traffic|health'
+    r'|adm:(?:users:(?:all|active|expired|blocked):[0-9]+|result:[0-9]+'
+    r'|uaccess:[0-9]+|u:[0-9]+(?::(?:all|active|expired|blocked|search):[0-9]+)?'
+    r'|uaccounts:[0-9]+(?::[0-9]+)?|usubs:[0-9]+(?::[0-9]+)?'
+    r'|utasks:[0-9]+(?::[a-z_]+)?:[0-9]+|jobs:[a-z_]+:[0-9]+'
+    r'|job:[0-9a-f]{8}|liveq:[0-9]+|section:[a-z_]+|attention|readiness)'
+    r'|pl:(?:wallet|ledger:[0-9]+|o:[0-9]+(?::[a-z]+:[0-9]+)?|inv:[0-9]+|invchk:[0-9]+'
+    r'|adm:(?:dash|orders:[a-z]+:[0-9]+|o:[0-9]+(?::[a-z]+:[0-9]+)?|topups:[a-z]+:[0-9]+'
+    r'|t:[0-9]+(?::[a-z]+:[0-9]+)?|bals:[0-9]+|u:[0-9]+|ul:[0-9]+:[0-9]+|uo:[0-9]+:[0-9]+'
+    r'|ut:[0-9]+:[0-9]+|stats:[a-z0-9]+|set))'
+    r'|job:[0-9a-f]{8}|owner_show:(?:stats|overview))\Z'
+)
 RICH_CALLBACK_DATA = re.compile(r'(?<=\s)data="([^"]*)"')
 IMPORT_STATES = {
     'ready':'Готово',
@@ -57,12 +78,14 @@ MEMBER_IMPORT_STATES = {**IMPORT_STATES,'key':'Владелец подключа
 
 
 class CabinetTelegram(Telegram):
-    def __init__(self, session, token: str, transport: Telegram, registry: WorkspaceRegistry, workspace: str, owner_id: int):
+    def __init__(self, session, token: str, transport: Telegram, registry: WorkspaceRegistry,
+                 workspace: str, owner_id: int, *, hub_mode: bool = False):
         super().__init__(session, token)
         self.transport = transport
         self.registry = registry
         self.workspace = workspace
         self.owner_id = owner_id
+        self.hub_mode = hub_mode
 
     async def call(self, method: str, data: dict, *, timeout: int = 25, photo:bytes|None=None):
         if method in ('sendMessage','sendRichMessage','editMessageText','editMessageReplyMarkup','editMessageCaption',
@@ -71,12 +94,19 @@ class CabinetTelegram(Telegram):
         if data.get('chat_id') != self.owner_id:
             data = neutral_telegram_payload(data)
         extra={'photo':photo} if photo is not None else {}
-        result = await self.transport.call(method, data, timeout=timeout,**extra)
+        origin = response_workspace.set(self.workspace)
+        try:
+            result = await self.transport.call(method, data, timeout=timeout, **extra)
+        finally:
+            response_workspace.reset(origin)
         if method in ('sendMessage','sendRichMessage','editMessageText','sendPhoto','sendVideo','sendAnimation') and isinstance(result,dict):
             message_id = result.get('message_id')
             chat_id = data.get('chat_id')
             if type(message_id) is int and message_id > 0 and type(chat_id) is int:
                 self.registry.bind_message(chat_id, message_id, self.workspace)
+                screen = hub_screen.get()
+                if screen is not None and screen["chat_id"] == chat_id:
+                    screen["message_id"] = message_id
         return result
 
     async def attachment(self,chat_id:int,content:bytes,filename:str='export.txt',caption:str='',*,protect_content=False)->dict:
@@ -86,26 +116,41 @@ class CabinetTelegram(Telegram):
         return await super().attachment(chat_id,content,filename,caption,protect_content=protect_content)
 
     def scope_buttons(self, data: dict) -> dict:
-        def scoped(callback: str) -> str:
-            if callback.startswith('hub:'):
-                return callback
-            return self.registry.pack_callback(self.workspace, callback)
+        def scoped(callback: str, label: str) -> str:
+            if self.hub_mode and callback == 'home':
+                route = 'hub:soft'
+            elif callback.startswith('hub:'):
+                route = callback
+            elif self.hub_mode and _READ_SCREEN.fullmatch(callback):
+                route = self.registry.pack_callback(self.workspace, callback, readable=True)
+            else:
+                return self.registry.pack_callback(self.workspace, callback)
+            label = label.removeprefix('◇ ')
+            back_label = label.lstrip('‹←↶⟵«').strip().casefold()
+            if (self.hub_mode and route != 'hub:back' and label.startswith(('‹', '←', '↶', '⟵', '«'))
+                    and back_label not in ('', 'первая', 'ранее', 'отмена', 'отменить')
+                    and len(route.encode('utf-8')) <= 61):
+                return 'hb:' + route
+            return route
 
         result = data.copy()
         markup = data.get('reply_markup') or {}
         if 'inline_keyboard' in markup:
             result['reply_markup'] = {**markup, 'inline_keyboard': [
-                [{**button, 'callback_data': scoped(button['callback_data'])}
+                [{**button, 'callback_data': scoped(button['callback_data'], button.get('text', ''))}
                  if 'callback_data' in button else button for button in row]
                 for row in markup['inline_keyboard']
             ]}
         rich = data.get('rich_message') or {}
         if 'html' in rich:
             def rewrite(match: re.Match[str]) -> str:
-                tag = match.group()
+                tag, label = match.groups()
                 if ' type="callback_data"' not in tag:
-                    return tag
-                return RICH_CALLBACK_DATA.sub(lambda value: f'data="{scoped(unescape(value[1]))}"', tag, count=1)
+                    return match[0]
+                tag = RICH_CALLBACK_DATA.sub(
+                    lambda value: f'data="{scoped(unescape(value[1]), unescape(label))}"', tag, count=1,
+                )
+                return tag + label + '</tg-button>'
 
             result['rich_message'] = {**rich, 'html': RICH_BUTTON.sub(rewrite, rich['html'])}
         return result
@@ -128,7 +173,8 @@ class WorkspaceApp:
             tg.member_privacy_owner=config.owner_id
         self.registry = WorkspaceRegistry(db.conn, config.database_path, config.upstream_key)
         self.admission = BotAdmission(db,tg,config.owner_id)
-        self.provider_alerts = ProviderAlerts(tg,config.owner_id)
+        self.notification_outbox = NotificationOutbox(self)
+        self.provider_alerts = ProviderAlerts(tg, config.owner_id, outbox=self.notification_outbox if config.hub_mode else None)
         self.provider_ip_cooldown=UpstreamIpCooldown()
         self.cabinets: dict[str, Cabinet] = {}
         self.flash_balances = {}
@@ -140,6 +186,16 @@ class WorkspaceApp:
         self.key_input: tuple[str, float, int | None] | None = None
         self.rocket_key_input: tuple[str, float, int] | None = None
         self.flash_key_input: tuple[str, float, int] | None = None
+        self.likes_key_input: tuple[str, float, int] | None = None
+        self.likes_store = LikesStore(self.db, cipher_provider=self.registry.cipher)
+        self.likes_service = LikesService(
+            self.likes_store,
+            session=self.session,
+            owner_id=config.owner_id,
+            tg=self.tg,
+            outbox=self.notification_outbox,
+            is_hub_mode=lambda: self.cfg.hub_mode,
+        )
         for workspace in self.registry.workspaces():
             self.open_cabinet(workspace)
         if not config.hub_mode:
@@ -153,7 +209,8 @@ class WorkspaceApp:
         config = replace(self.cfg, database_path=path, upstream_key='', max_active_external=min(
             self.cfg.max_active_external, TOKORA_TASK_SLOTS))
         store = self.db if workspace_id == PRIMARY_WORKSPACE else ExtendedStore(path, timezone_name=config.timezone_name)
-        tg = CabinetTelegram(self.session, config.telegram_token, self.tg, self.registry, workspace_id, config.owner_id)
+        tg = CabinetTelegram(self.session, config.telegram_token, self.tg, self.registry,
+                             workspace_id, config.owner_id, hub_mode=config.hub_mode)
         api = CabinetAPI(self.session,config.base_url,config.upstream_timeout,
                          report_error=partial(self.provider_alerts.request,workspace['name']),
                          ip_cooldown=self.provider_ip_cooldown)
@@ -169,6 +226,8 @@ class WorkspaceApp:
         app.payment_cooldowns = self.payment_cooldowns
         app.request_rocket_key = partial(self.prompt_rocket_key,workspace_id)
         app.request_flash_key = partial(self.prompt_flash_key,workspace_id)
+        app.request_likes_key = partial(self.prompt_likes_key, workspace_id)
+        app.mount_likes_system(self.likes_store, self.likes_service)
         app.flash_order_route = f'ws:flash-order:{workspace_id}'
         app.flash_shop_workspace = partial(self.flash_shop_workspace,workspace_id)
         app.flash_lite = ManagedLiteProxies(app, self.flash_supplier, balances=self.flash_balances,
@@ -186,6 +245,9 @@ class WorkspaceApp:
         app.template_notice_route = f'ws:template-review:{workspace_id}'
         app.notification_home_route = f'ws:open:{workspace_id}'
         app.notification_access_route = f'ws:subscription:{workspace_id}'
+        if self.cfg.hub_mode:
+            app.notification_outbox = self.notification_outbox
+            app.notification_workspace = workspace_id
         app.personal_proxy_workspace_ready = lambda: (workspace_id != PRIMARY_WORKSPACE and bool(api.clients)
                                                        and self.can_dispatch(workspace_id))
         app.personal_proxy_target_allowed = lambda target: (app.personal_proxy_workspace_ready()
@@ -214,6 +276,9 @@ class WorkspaceApp:
                           report_task_error=partial(self.provider_alerts.task,workspace['name']),
                           report_launch_error=partial(self.report_launch_alert,workspace_id,workspace['name']),
                           managed_proxies=app.flash_lite))
+        if self.cfg.hub_mode:
+            cabinet.worker.notification_outbox = self.notification_outbox
+            cabinet.worker.notification_workspace = workspace_id
         self.cabinets[workspace_id] = cabinet
         if self.services is not None:
             self.start_cabinet(cabinet)
@@ -260,6 +325,9 @@ class WorkspaceApp:
                 services.create_task(self.inbox.run(enable_polling=not self.cfg.hub_mode))
                 services.create_task(self.run_cabinet_verification())
                 services.create_task(self.provider_alerts.run())
+                services.create_task(self.likes_service.run())
+                if self.cfg.hub_mode:
+                    services.create_task(self.notification_outbox.run())
         finally:
             self.services = None
 
@@ -421,7 +489,7 @@ class WorkspaceApp:
         if action == 'new' and is_owner and not parts:
             return await self.tg.send(uid, f'Отправь <code>{CREATE_COMMAND} Название</code>.')
         if not parts or not self.registry.can_open(parts[0], uid, self.cfg.owner_id):
-            return
+            return await self.tg.send(uid, "Этот экран больше недоступен. Открой «Рабочие пулы» заново.")
         workspace = parts[0]
         if action=='proxy-return' and not is_owner and len(parts)==1:
             app=self.cabinets[workspace].app
@@ -482,6 +550,12 @@ class WorkspaceApp:
                 await app.show_home(uid)
             self.registry.select(uid, workspace)
             return
+        if action == 'member-job' and len(parts) == 2:
+            app = self.cabinets[workspace].app
+            if not app.db.task(parts[1], uid):
+                return await self.tg.send(uid, "Заказ больше не доступен.")
+            self.registry.select(uid, workspace)
+            return await app.task(uid, parts[1])
         if action == 'subscription' and len(parts) == 1:
             self.registry.select(uid, workspace)
             return await self.cabinets[workspace].app.access(uid)
@@ -566,11 +640,19 @@ class WorkspaceApp:
             return True
         return self.can_user_enter_soft(actor, {'_hub_access': await self.hub_get(f'access/{actor}')})
 
+    async def suspend_section(self, actor: int) -> None:
+        self.leave_section(actor)
+        for cabinet in self.cabinets.values():
+            live = cabinet.app.live_cards
+            card = live.cards.get(actor)
+            if card is not None:
+                await live.leave_message(actor, card.message_id)
+
     def leave_section(self, actor: int) -> None:
         selected = self.registry.selected(actor, self.cfg.owner_id)
         self.cabinets[selected].app.leave_for_home(actor)
         if actor == self.cfg.owner_id:
-            self.key_input = self.rocket_key_input = self.flash_key_input = None
+            self.key_input = self.rocket_key_input = self.flash_key_input = self.likes_key_input = None
             self.key_confirmation = None
 
     def can_user_enter_soft(self, actor: int, update: dict | None = None) -> bool:
@@ -1217,6 +1299,44 @@ class WorkspaceApp:
         if await self.cabinets[selected].app.set_flash_key(uid,text):
             self.flash_key_input=None
 
+    async def prompt_likes_key(self, workspace: str, kind: str, uid: int) -> None:
+        if uid != self.cfg.owner_id or self.registry.selected(uid, self.cfg.owner_id) != workspace:
+            return
+        self.key_input = self.rocket_key_input = self.flash_key_input = None
+        prompt_text = BOOST_KEY_PROMPT if kind == 'boost' else CP_KEY_PROMPT
+        placeholder = 'Ключ Boost API' if kind == 'boost' else 'Токен Crypto Pay'
+        prompt = await self.cabinets[workspace].app.tg.send(
+            uid,
+            prompt_text + '\nДля отмены отправь /cancel.',
+            {'force_reply': True, 'input_field_placeholder': placeholder},
+        )
+        self.likes_key_input = (kind, time.monotonic() + 300, prompt['message_id'])
+
+    def is_likes_key_message(self, uid: int, message: dict) -> bool:
+        if uid != self.cfg.owner_id or (message.get('chat') or {}).get('type') != 'private':
+            return False
+        text = (message.get('text') or '').strip()
+        if not text or text.startswith('/') or text == MAIN_MENU_TEXT:
+            return False
+        reply = message.get('reply_to_message') or {}
+        reply_text = reply.get('text') or ''
+        if (reply.get('from') or {}).get('is_bot') is True and (
+            reply_text.startswith(BOOST_KEY_PROMPT) or reply_text.startswith(CP_KEY_PROMPT)
+        ):
+            return True
+        if self.likes_key_input and time.monotonic() <= self.likes_key_input[1]:
+            return True
+        return bool(CP_TOKEN_RE.fullmatch(text))
+
+    async def receive_likes_key(self, uid: int, message: dict) -> None:
+        if uid != self.cfg.owner_id:
+            return
+        selected = self.registry.selected(uid, self.cfg.owner_id)
+        pending = self.likes_key_input
+        kind_override = pending[0] if (pending and time.monotonic() <= pending[1]) else None
+        self.likes_key_input = None
+        await self.cabinets[selected].app.likes_ui.receive_secret_key(uid, message, kind_override=kind_override)
+
     def is_personal_proxy_upload_action(self, data: str) -> bool:
         if data.startswith('wc:'):
             route=self.registry.callback_route(data)
@@ -1243,6 +1363,34 @@ class WorkspaceApp:
 
     async def handle_chat_update(self, update: dict) -> None:
         query = update.get('callback_query')
+        if not self.cfg.hub_mode or update.get('_hub_visit') is not True or not query:
+            return await self._handle_chat_update(update)
+        actor = query['from']['id']
+        old_id = query['message']['message_id']
+        rendered = {'chat_id': actor}
+        token = hub_screen.set(rendered)
+        try:
+            await self._handle_chat_update(update)
+        finally:
+            hub_screen.reset(token)
+        new_id = rendered.get('message_id')
+        if new_id and new_id != old_id and self.session is not None:
+            await self._report_navigation_delivery(actor, update['update_id'], new_id)
+
+    async def _report_navigation_delivery(self, actor: int, update_id: int, message_id: int) -> None:
+        try:
+            async with self.session.post(
+                f'{self.cfg.hub_traffic_url}/internal/hub/navigation-delivery',
+                headers={'X-Hub-Token': self.cfg.hub_internal_token},
+                json={'tg_id': actor, 'update_id': update_id, 'message_id': message_id},
+                timeout=ClientTimeout(total=1.5),
+            ) as response:
+                response.raise_for_status()
+        except (ClientError, TimeoutError):
+            log.debug('Could not confirm replacement Hub screen for chat %s', actor)
+
+    async def _handle_chat_update(self, update: dict) -> None:
+        query = update.get('callback_query')
         message = (query.get('message') if query else update.get('message')) or {}
         profile = (query or message).get('from') or {}
         actor = profile.get('id')
@@ -1252,7 +1400,9 @@ class WorkspaceApp:
         if query and actor==self.cfg.owner_id:
             self.rocket_key_input=None
             self.flash_key_input=None
+            self.likes_key_input=None
         data = str(query.get('data','')) if query else ''
+        origin = None
         if query and data.startswith(ENTRY_ROUTE):
             return await self.entry_callback(actor,profile,query,data)
         allowed = self.can_user_enter_soft(actor, update)
@@ -1289,11 +1439,14 @@ class WorkspaceApp:
             text = message.get('text') or ''
             if actor==self.cfg.owner_id and (update.get('_flash_key_input') is True or self.is_flash_key_message(actor,message)):
                 return await self.receive_flash_key(actor,message)
+            if actor==self.cfg.owner_id and (update.get('_likes_key_input') is True or self.is_likes_key_message(actor,message)):
+                return await self.receive_likes_key(actor,message)
             if update.get('_rocket_key_input') is True or self.is_rocket_key_message(actor,message):
                 return await self.receive_rocket_key(actor,message,text.strip())
             if actor==self.cfg.owner_id and (text.startswith('/') or text==MAIN_MENU_TEXT):
                 self.rocket_key_input=None
                 self.flash_key_input=None
+                self.likes_key_input=None
             words = text.split(maxsplit=1)
             if words:
                 command = words[0].split('@', 1)[0].lower()
@@ -1320,8 +1473,14 @@ class WorkspaceApp:
             if data.startswith('ws:'):
                 return await self.callback(actor, query)
             if data.startswith('wc:'):
+                restoring = update.get('_hub_back') is True and data.startswith('wc:r:')
                 route = self.registry.callback_route(data)
                 origin, data = route if route else (None, '')
+                if (restoring and origin and origin != selected and _READ_SCREEN.fullmatch(data)
+                        and self.registry.can_open(origin, actor, self.cfg.owner_id)):
+                    self.leave_section(actor)
+                    self.registry.select(actor, origin)
+                    selected = origin
             else:
                 origin = self.registry.message_workspace(actor, message.get('message_id', 0)) or unknown_origin
             if data.startswith(ENTRY_ROUTE):
@@ -1332,12 +1491,16 @@ class WorkspaceApp:
                 elif match:=re.fullmatch(r'tr:view:([0-9a-f]{12})',data):
                     data=f'ws:template-review:{origin}:{match[1]}'
             route=data.split(':',3)
-            notification_routes={'open','subscription','flash-order'}
+            notification_routes={'open','subscription','flash-order','member-job'}
             if actor==self.cfg.owner_id:
                 notification_routes.update(('adm-job','template-review','proxy-stock'))
             opens_origin=(len(route)>=3 and route[0]=='ws' and route[1] in notification_routes and route[2]==origin)
             opens_personal_proxy=len(route)==3 and route[:2]==['ws','proxy'] and actor!=self.cfg.owner_id
-            if origin != selected and not (opens_origin or opens_personal_proxy):
+            global_likes_route = (
+                data.startswith(('pl:o:', 'pl:oref:', 'pl:ocxl:', 'pl:wallet', 'pl:ledger:', 'pl:inv:', 'pl:invchk:', 'pl:quote', 'pl:intro', 'pl:menu'))
+                or (actor == self.cfg.owner_id and data.startswith('pl:adm:'))
+            )
+            if origin != selected and not (opens_origin or opens_personal_proxy or global_likes_route):
                 try:
                     await self.tg.answer_callback(query['id'], 'Открой экран в текущем пуле через /workspaces.')
                 except TelegramError:
@@ -1345,13 +1508,24 @@ class WorkspaceApp:
                 return
             if data.startswith('ws:'):
                 return await self.callback(actor, {**query, 'data': data})
-            update = {**update, 'callback_query': {**query, 'data': data}}
+            preserve_message = self.cfg.hub_mode and self.notification_outbox.is_notification_message(
+                actor, message.get('message_id'),
+            )
+            update = {**update, 'callback_query': {**query, 'data': data, '_preserve_message': preserve_message}}
         elif reply := message.get('reply_to_message'):
             if (reply.get('from') or {}).get('id') != actor:
                 origin = self.registry.message_workspace(actor, reply.get('message_id', 0)) or unknown_origin
                 if origin != (album_route[0] if album_route else selected):
                     return await self.tg.send(actor, 'Открой нужное поле в текущем пуле через /workspaces.')
         app = self.cabinets[selected].app
+        is_global_likes = bool(
+            query and (
+                data.startswith(('pl:o:', 'pl:oref:', 'pl:ocxl:', 'pl:wallet', 'pl:ledger:', 'pl:inv:', 'pl:invchk:', 'pl:quote', 'pl:intro', 'pl:menu'))
+                or (actor == self.cfg.owner_id and data.startswith('pl:adm:'))
+            )
+        )
+        if is_global_likes and origin and origin in self.cabinets and self.registry.can_open(origin, actor, self.cfg.owner_id):
+            app = self.cabinets[origin].app
         if album:
             if album_route is None:
                 draft = app.db.draft(actor)
@@ -1370,7 +1544,10 @@ class WorkspaceApp:
                     return await app.receive_bound_image(actor, message, token)
                 if workspace != selected:
                     return
-        if actor != self.cfg.owner_id and app.db.proxy_mode_for(actor) is None:
+        has_active_likes_input = bool(
+            not query and (form := app.likes_store.get_form(actor, selected)) and form['awaiting_step']
+        )
+        if actor != self.cfg.owner_id and not is_global_likes and not has_active_likes_input and app.db.proxy_mode_for(actor) is None:
             if query:await self.acknowledge(query)
             return await self.tg.send(actor,'Открой доступный тебе пул через /workspaces.')
         await app.handle_chat_update(update)

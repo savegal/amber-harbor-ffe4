@@ -157,6 +157,8 @@ def snapshot_json(snapshot: dict[str, Any]) -> str:
 
 
 def snapshot_fingerprint(snapshot: dict[str, Any]) -> str:
+    if "_link_policy_blocked" in snapshot:
+        snapshot = {key: value for key, value in snapshot.items() if key != "_link_policy_blocked"}
     return hashlib.sha256(snapshot_json(snapshot).encode("utf-8")).hexdigest()
 
 
@@ -308,7 +310,7 @@ def _replace_nested_urls(value: Any, old_normalized: str, new_value: str) -> int
     return changed
 
 
-def iter_snapshot_urls(snapshot: dict[str, Any]) -> Iterable[str]:
+def iter_snapshot_urls(snapshot: dict[str, Any], *, include_mentions: bool = False) -> Iterable[str]:
     text = str(snapshot.get("text") or "")
     # ``text_link`` has a visible label and a separate click target in
     # entity.url.  The label must never be reinterpreted as another URL.
@@ -329,6 +331,10 @@ def iter_snapshot_urls(snapshot: dict[str, Any]) -> Iterable[str]:
                 yield url
             if entity_range is not None:
                 raw_scan_blocked_ranges.add(entity_range)
+        elif include_mentions and entity_type == "mention":
+            mention = _text_entity_url(text, entity)
+            if mention.startswith("@"):
+                yield f"https://t.me/{mention[1:]}"
         elif entity_type in {"code", "pre"} and entity_range is not None:
             raw_scan_blocked_ranges.add(entity_range)
 
@@ -344,9 +350,9 @@ def iter_snapshot_urls(snapshot: dict[str, Any]) -> Iterable[str]:
     yield from _iter_nested_urls(snapshot.get("link_preview_options"))
 
 
-def distinct_snapshot_urls(snapshot: dict[str, Any]) -> dict[str, str]:
+def distinct_snapshot_urls(snapshot: dict[str, Any], *, include_mentions: bool = False) -> dict[str, str]:
     result: dict[str, str] = {}
-    for value in iter_snapshot_urls(snapshot):
+    for value in iter_snapshot_urls(snapshot, include_mentions=include_mentions):
         normalized = normalize_url(value)
         if normalized:
             result.setdefault(normalized, str(value))

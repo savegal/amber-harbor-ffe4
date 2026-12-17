@@ -19,7 +19,9 @@ log = logging.getLogger(__name__)
 
 # Per-update target for in-place editing: while a button press is handled, the first
 # plain/rich message to the same chat edits the pressed message instead of sending a new one.
+defer_chat_response: contextvars.ContextVar = contextvars.ContextVar("defer_chat_response", default=None)
 _edit_target: contextvars.ContextVar[dict|None] = contextvars.ContextVar('edit_target', default=None)
+hub_screen: contextvars.ContextVar[dict|None] = contextvars.ContextVar('hub_screen', default=None)
 MAX_JSON_BYTES=8*1024*1024
 ACCOUNT_PAGE_SIZE=200
 TOKORA_REQUESTS_PER_MINUTE = 110
@@ -558,10 +560,15 @@ class Telegram:
     def __init__(self, session:aiohttp.ClientSession,token:str):
         self.session,self.base=session,'https://api.telegram.org/bot'+token+'/'
         self.edit_listeners:list=[]
+        self._rich_supported:bool|None=None
 
-    def edit_in_place(self,chat_id:int,message_id:int)->contextvars.Token:
+    def edit_in_place(self,chat_id:int,message_id:int,*,edit_only:bool=False)->contextvars.Token:
         """Next send()/rich() to chat_id in this context edits message_id (once)."""
-        return _edit_target.set({'chat':chat_id,'mid':message_id})
+        return _edit_target.set({'chat':chat_id,'mid':message_id,'edit_only':edit_only})
+
+    def _edit_only(self,chat_id:int)->bool:
+        target=_edit_target.get()
+        return bool(target and target['chat']==chat_id and target.get('edit_only'))
 
     def reset_edit(self,token:contextvars.Token)->None:
         _edit_target.reset(token)
@@ -574,16 +581,20 @@ class Telegram:
         mid=target['mid'];target['mid']=None
         return mid
 
-    async def _try_edit(self,chat_id:int,mid:int,data:dict,*,rich:bool=False,photo:bytes|None=None)->dict|None:
+    async def _try_edit(self,chat_id:int,mid:int,data:dict,*,rich:bool=False,photo:bytes|None=None,
+                        method:str='editMessageText')->dict|None:
         try:
             extra={'photo':photo} if photo is not None else {}
-            result=await self.call('editMessageText',data,timeout=8,**extra)
+            result=await self.call(method,data,timeout=8,**extra)
         except TelegramError as exc:
             if 'not modified' not in exc.description.lower():
                 if exc.code not in (400,404):raise
                 # Old, media or otherwise non-editable message: caller sends a new one.
                 return None
             result=None
+        screen = hub_screen.get()
+        if screen is not None and screen["chat_id"] == chat_id:
+            screen["message_id"] = mid
         for listener in self.edit_listeners:
             listener(chat_id,mid)
         if isinstance(result,dict):return result
@@ -610,8 +621,14 @@ class Telegram:
                     raise TelegramError(int(raw.get('error_code',response.status)),str(raw.get('description','')),
                                         int((raw.get('parameters') or {}).get('retry_after',0)))
                 return raw.get('result')
-        except (aiohttp.ClientError,asyncio.TimeoutError):
-            raise TelegramError(503,'Telegram connection unavailable') from None
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            exc = TelegramError(503, 'Telegram connection unavailable')
+        except TelegramError as error:
+            exc = error
+        defer = defer_chat_response.get()
+        if photo is None and defer:
+            defer(method, data, exc)
+        raise exc
 
     async def send(self,chat_id:int,text:str,keyboard:dict|None=None,*,html:bool=True)->dict:
         if len(text)>4090:
@@ -626,6 +643,8 @@ class Telegram:
         if mid:
             edited=await self._try_edit(chat_id,mid,{**data,'message_id':mid})
             if edited is not None:return edited
+        if self._edit_only(chat_id):
+            return {}
         return await self.call('sendMessage',data)
 
     async def edit(self,chat_id:int,message_id:int,text:str,keyboard:dict)->dict:
@@ -642,7 +661,7 @@ class Telegram:
 
     async def rich(self,chat_id:int,rich_html:str,plain_fallback:str,keyboard:dict|None=None,*,
                    fallback_keyboard:dict|None=None,photo:bytes|None=None,photo_file_id:str|None=None,
-                   media_file:tuple[str,str]|None=None)->dict:
+                   media_file:tuple[str,str]|None=None,prefer_rich:bool=False)->dict:
         payload={'chat_id':chat_id,'rich_message':{'html':rich_html,'skip_entity_detection':True}}
         extra={}
         photo_reference='attach://attached_photo' if photo is not None else photo_file_id
@@ -654,29 +673,53 @@ class Telegram:
             extra={'photo':photo}
         if keyboard:payload['reply_markup']=keyboard
         mid=self._take_target(chat_id,keyboard)
+        rich_supported=getattr(self,'_rich_supported',None)
+        fallback_markup = fallback_keyboard or keyboard
+        plain_edit = None
         if mid:
-            edited=await self._try_edit(chat_id,mid,{**payload,'message_id':mid},rich=True,**extra)
-            if edited is not None:return edited
-            if not media_reference:
-                plain={'chat_id':chat_id,'message_id':mid,'text':plain_fallback,'parse_mode':'HTML',
-                       'link_preview_options':{'is_disabled':True}}
-                if fallback_keyboard or keyboard:plain['reply_markup']=fallback_keyboard or keyboard
-                edited=await self._try_edit(chat_id,mid,plain)
+            if rich_supported is not False:
+                edited=await self._try_edit(chat_id,mid,{**payload,'message_id':mid},rich=True,**extra)
                 if edited is not None:return edited
+            if media_reference and self._edit_only(chat_id) and self._fits_caption(plain_fallback):
+                caption = {'chat_id':chat_id,'message_id':mid,'caption':plain_fallback,'parse_mode':'HTML'}
+                if fallback_markup:caption['reply_markup']=fallback_markup
+                edited=await self._try_edit(chat_id,mid,caption,method='editMessageCaption')
+                if edited is not None:return edited
+            if not media_reference or self._edit_only(chat_id):
+                plain_edit={'chat_id':chat_id,'message_id':mid,'text':plain_fallback,'parse_mode':'HTML',
+                            'link_preview_options':{'is_disabled':True}}
+                if fallback_markup:plain_edit['reply_markup']=fallback_markup
+                if not prefer_rich or rich_supported is False or self._edit_only(chat_id):
+                    edited=await self._try_edit(chat_id,mid,plain_edit)
+                    if edited is not None:return edited
+                    plain_edit = None
+        if self._edit_only(chat_id):
+            return {}
+        if rich_supported is False:
+            return await self.send_screen(chat_id,plain_fallback,fallback_markup,media_reference,**extra)
         try:
             return await self.call('sendRichMessage',payload,**extra)
         except TelegramError as exc:
             # Unsupported/malformed rich markup: gracefully show safe basic Telegram HTML.
             if exc.code not in (400,404):raise
+            if exc.code==404:
+                self._rich_supported=False
             log.warning('Rich Message fallback: HTTP %d',exc.code)
-            return await self.send_screen(chat_id,plain_fallback,fallback_keyboard or keyboard,media_reference,**extra)
+            if mid and plain_edit:
+                edited=await self._try_edit(chat_id,mid,plain_edit)
+                if edited is not None:return edited
+            return await self.send_screen(chat_id,plain_fallback,fallback_markup,media_reference,**extra)
+
+    @staticmethod
+    def _fits_caption(text:str)->bool:
+        visible = unescape(re.sub(r'<[^>]*>', '', text))
+        return len(visible.encode('utf-16-le')) <= 2 * 1024
 
     async def send_screen(self,chat_id:int,text:str,keyboard:dict|None=None,
                           media_file:tuple[str,str]|None=None,*,photo:bytes|None=None)->dict:
         if media_file:
             kind,file_id=media_file
-            visible=unescape(re.sub(r'<[^>]*>','',text))
-            fits_caption=len(visible.encode('utf-16-le'))<=2*1024
+            fits_caption=self._fits_caption(text)
             media={'chat_id':chat_id,kind:file_id}
             if fits_caption:
                 media.update(caption=text,parse_mode='HTML')

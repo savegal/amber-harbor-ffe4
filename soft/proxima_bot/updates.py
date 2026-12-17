@@ -8,8 +8,9 @@ import re
 import time
 from contextlib import asynccontextmanager
 
-from .api import TelegramError
+from .api import TelegramError, defer_chat_response
 from .flash import FLASH_TOKEN
+from .likes_api import BOOST_KEY_QUERY_RE, CP_TOKEN_RE
 from .payments import ROCKET_JWT
 
 log = logging.getLogger(__name__)
@@ -108,6 +109,7 @@ class UpdateInbox:
         credential_commands = getattr(self.app, 'credential_commands', (credential_command,))
         rocket_key_message = getattr(self.app, 'is_rocket_key_message', None)
         flash_key_message = getattr(self.app, 'is_flash_key_message', None)
+        likes_key_message = getattr(self.app, 'is_likes_key_message', None)
         proxy_upload_action = getattr(self.app, 'is_personal_proxy_upload_action', lambda _data: False)
         proxy_upload_waiting = getattr(self.app, 'is_personal_proxy_upload_waiting', lambda _actor: False)
         direct_proxy_file = getattr(self.app, 'is_direct_proxy_file', lambda _actor, _doc: False)
@@ -138,6 +140,7 @@ class UpdateInbox:
                 is_owner = credential_command and actor == self.app.cfg.owner_id
                 is_rocket_paste = bool(rocket_key_message and rocket_key_message(actor, message))
                 is_flash_paste = bool(flash_key_message and flash_key_message(actor, message))
+                is_likes_paste = bool(likes_key_message and likes_key_message(actor, message))
                 is_payment_key = is_rocket_paste or (words and words[0].split('@', 1)[0].lower() == PAYMENT_TOKEN_COMMAND)
                 is_credential = credential_command and words and (
                     words[0].split('@', 1)[0].lower() in credential_commands
@@ -157,6 +160,9 @@ class UpdateInbox:
                 if is_flash_paste:
                     redacted = {key: message[key] for key in ('message_id', 'from', 'chat') if key in message}
                     safe = {**update, 'message': redacted, '_flash_key_input': True}
+                elif is_likes_paste:
+                    redacted = {key: message[key] for key in ('message_id', 'from', 'chat') if key in message}
+                    safe = {**update, 'message': redacted, '_likes_key_input': True}
                 elif is_payment_key:
                     redacted = {key: message[key] for key in ('message_id', 'from', 'chat') if key in message}
                     safe = {**update, 'message': {**redacted, 'text': PAYMENT_TOKEN_COMMAND}}
@@ -184,9 +190,10 @@ class UpdateInbox:
                 )
                 if result.rowcount:
                     inserted_count += 1
-                if (result.rowcount and (is_credential or is_payment_key or is_flash_paste) and actor == self.app.cfg.owner_id
+                if (result.rowcount and (is_credential or is_payment_key or is_flash_paste or is_likes_paste) and actor == self.app.cfg.owner_id
                         and (message.get('chat') or {}).get('type') == 'private'):
                     private[uid] = ({**update, '_flash_key_input': True} if is_flash_paste else
+                                    {**update, '_likes_key_input': True} if is_likes_paste else
                                     {**update, '_rocket_key_input': True} if is_rocket_paste else update)
                 elif (result.rowcount and (is_proxy_input or private_document) and not safe.get('_encrypted_message')
                       and (message.get('chat') or {}).get('type') == 'private'):
@@ -211,8 +218,9 @@ class UpdateInbox:
     def redact(payload: dict, *, owner: bool) -> str:
         encrypted = payload.get('_encrypted_message')
         data = json.dumps({key: value for key, value in payload.items() if key != '_encrypted_message'}, ensure_ascii=False)
-        for pattern in ((FLASH_TOKEN, TOKEN_TEXT, ROCKET_JWT) if owner else (FLASH_TOKEN, ROCKET_JWT)):
+        for pattern in ((FLASH_TOKEN, TOKEN_TEXT, ROCKET_JWT, CP_TOKEN_RE) if owner else (FLASH_TOKEN, ROCKET_JWT, CP_TOKEN_RE)):
             data = pattern.sub('[ключ скрыт]', data)
+        data = BOOST_KEY_QUERY_RE.sub(r'\1[ключ скрыт]', data)
         if encrypted:
             return json.dumps({**json.loads(data), '_encrypted_message': encrypted}, ensure_ascii=False)
         return data
@@ -289,7 +297,13 @@ class UpdateInbox:
             elif update.get('_private_document_lost'):
                 await self.app.tg.send(uid, 'Импорт прервался при перезапуске. Открой форму и отправь файл снова.')
             else:
-                await self.app.handle_chat_update(update)
+                outbox = getattr(self.app, 'notification_outbox', None)
+                defer = (lambda method, payload, exc: outbox.defer_response(uid, update_id, method, payload, exc)) if outbox else None
+                token = defer_chat_response.set(defer)
+                try:
+                    await self.app.handle_chat_update(update)
+                finally:
+                    defer_chat_response.reset(token)
         except HubUnavailable:
             self.conn.execute('UPDATE telegram_inbox SET started=0 WHERE update_id=?', (update_id,))
             self.retry_at[uid] = time.monotonic()+2

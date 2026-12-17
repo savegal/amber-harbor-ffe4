@@ -291,7 +291,8 @@ def main() -> int:
             asyncio.run(app.adm_set_channel(cancel_message, cancel_state))
             assert cancel_state.data == {}
             assert cancel_state.current_state is None
-            assert cancel_message.rendered[0][1]["reply_markup"].keyboard[0][0].text == app.BTN_MAIN_MENU
+            keys = cancel_message.rendered[0][1]["reply_markup"].keyboard
+            assert [button.text for row in keys for button in row][:2] == ["🏠 Меню", "💼 Офферы и доход"]
 
             assert app._ensure_configured_admin_accounts_active([admin_id]) == 1
             with Session() as s:

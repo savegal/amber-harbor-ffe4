@@ -207,40 +207,25 @@ def main() -> int:
             with (
                 patch.object(app, "_get_bot_username", AsyncMock(return_value="testbot")),
                 patch.object(app, "_hub_open_soft", AsyncMock(return_value=True)) as open_soft,
-                patch.object(app, "_answer_main_menu", AsyncMock()) as open_traffic,
-                patch.object(app.bot.session, "make_request", AsyncMock(side_effect=[
-                    app.TelegramNetworkError(method=None, message="offline"), True,
-                ])) as api_send,
+                patch.object(app, "_open_hub_main_menu", AsyncMock()) as open_home,
+                patch.object(app, "_install_hub_keyboard", AsyncMock()),
             ):
                 start = SimpleNamespace(from_user=owner_user, text="/start", answer=AsyncMock())
                 await app.on_start(start, owner_state)
                 open_soft.assert_not_awaited()
-                open_traffic.assert_awaited_once()
+                open_home.assert_awaited_once()
                 app._set_worker_last_section_sync(9001, "soft")
                 start.text = "/start referral"
                 await app.on_start(start, owner_state)
-                assert open_traffic.await_count == 2
+                assert open_home.await_count == 2
                 start.text = "/start"
+                app.set_setting("hub_start:9001", "soft")
                 await app.on_start(start, owner_state)
                 open_soft.assert_awaited_once()
                 open_soft.return_value = False
                 await app.on_start(start, owner_state)
-                await asyncio.gather(*app._WORKER_NOTIFICATION_BACKGROUND_TASKS)
-                await app.on_start(start, owner_state)
-                api_send.assert_awaited_once()
-                with db.session() as s, s.begin():
-                    fallback = s.scalars(select(db.WorkerNotification).where(
-                        db.WorkerNotification.category == app._HUB_HOME_FALLBACK_CATEGORY)).one()
-                    assert fallback.tg_id == 9001 and fallback.status == "retry"
-                    fallback_id = fallback.id
-                    fallback.next_attempt_at = None
-                api_send.side_effect = None
-                api_send.return_value = True
-                await app._retry_queued_worker_notifications()
-                with db.session() as s:
-                    assert s.get(db.WorkerNotification, fallback_id).status == "sent"
-                assert ("TikTok · Proxima Soft", "hub:soft") in _buttons(api_send.await_args.args[1].reply_markup)
-                assert ("Офферы и статистика", "hub:traffic") in _buttons(api_send.await_args.args[1].reply_markup)
+                assert open_home.await_count == 3
+                app.set_setting("hub_start:9001", "hub")
 
             with (
                 patch.object(app, "_deliver_worker_notification", new=AsyncMock()),
@@ -304,7 +289,7 @@ def main() -> int:
                     message=SimpleNamespace(chat=SimpleNamespace(id=9001, type="private")),
                     answer=AsyncMock(),
                 ))
-                assert "Доступ к Soft:" in ep.await_args.args[2]
+                assert "Доступ к TikTok:" in ep.await_args.args[2]
 
             # Worker card renders Soft summary + fallback and toggle / profile buttons
             fake_bot = SimpleNamespace(get_chat_member=AsyncMock(return_value=SimpleNamespace(status="left")))
@@ -312,7 +297,7 @@ def main() -> int:
                 patch.object(app, "bot", fake_bot),
                 patch.object(app, "_fetch_soft_member_summary", new=AsyncMock(return_value={
                     "subscription_label": "до 31.12.2026",
-                    "workspace_label": "Кабинет Alpha",
+                    "workspace_label": "Кабинет Alpha", "member_exists": True,
                 })),
                 patch.object(app, "edit_panel", new=AsyncMock()) as ep,
             ):
@@ -324,12 +309,22 @@ def main() -> int:
                 ))
                 card_panel, card_kb = ep.await_args.args[2], ep.await_args.args[3]
                 card_text = getattr(card_panel, "plain_text", str(card_panel))
-                assert "Доступ к Soft: *выдан*" in card_text
+                assert "Доступ к TikTok: *выдан*" in card_text
                 assert "до 31.12.2026" in card_text
                 assert "Кабинет Alpha" in card_text
                 cbs = _buttons(card_kb)
-                revoke_data = next(cb for _t, cb in cbs if cb.startswith(f"adm_soft_toggle:{w2_id}:0:"))
+                assert ("⚙ Доступы и лимиты", f"adm_wr:{w2_id}") in cbs
                 assert any(cb == f"adm_soft_profile:{w2_id}" for _t, cb in cbs)
+                access_request = SimpleNamespace(
+                    data=f"adm_wr:{w2_id}:pg:7", from_user=owner_user,
+                    message=SimpleNamespace(chat=SimpleNamespace(id=9001, type="private")), answer=AsyncMock(),
+                )
+                await app.adm_worker_access(access_request)
+                buttons = _buttons(ep.await_args.args[3])
+                revoke_data = next(cb for _, cb in buttons if cb.startswith(f"adm_soft_toggle:{w2_id}:0:"))
+                assert ("◈ Подписка и лимиты заказов", f"adm_soft_controls:{w2_id}:pg:7") in buttons
+                assert ("≋ Лимит ссылок", f"adm_link_perm_edit:{w2_id}:ar:pg:7") in buttons
+                assert ("‹ К карточке", f"adm_w:{w2_id}:pg:7") in buttons
 
             # Fallback when Soft unreachable
             with (
@@ -353,12 +348,17 @@ def main() -> int:
                 patch.object(app, "_deliver_worker_notification", new=AsyncMock()),
                 patch.object(app, "_return_owner_to_worker_card", new=AsyncMock()),
             ):
-                await app.adm_worker_soft_toggle(SimpleNamespace(
-                    data=revoke_data,
-                    from_user=owner_user,
-                    message=SimpleNamespace(chat=SimpleNamespace(id=9001, type="private")),
-                    answer=AsyncMock(),
-                ))
+                revoke = SimpleNamespace(
+                    data=revoke_data, from_user=owner_user,
+                    message=SimpleNamespace(chat=SimpleNamespace(id=9001, type="private")), answer=AsyncMock(),
+                )
+                with patch.object(app, "edit_panel", new=AsyncMock()) as confirmation:
+                    await app.adm_worker_soft_toggle(revoke)
+                assert app._load_hub_worker(5002).soft_access
+                assert ("‹ К карточке траффера", f"adm_wr:{w2_id}:pg:7") in _buttons(confirmation.await_args.args[3])
+                revoke.data = next(route for _, route in _buttons(confirmation.await_args.args[3])
+                                   if route.endswith(":confirm"))
+                await app.adm_worker_soft_toggle(revoke)
             with db.session() as s:
                 w2_after = s.get(db.Worker, w2_id)
                 assert w2_after.soft_access is False
@@ -381,7 +381,7 @@ def main() -> int:
                     message=SimpleNamespace(chat=SimpleNamespace(id=9001, type="private")),
                     answer=AsyncMock(),
                 ))
-                stale = SimpleNamespace(data=revoke_data, from_user=owner_user, answer=AsyncMock())
+                stale = SimpleNamespace(data=revoke_data + ":confirm", from_user=owner_user, answer=AsyncMock())
                 await app.adm_worker_soft_toggle(stale)
                 assert "изменился" in stale.answer.await_args.args[0]
                 await app.adm_block_confirm(SimpleNamespace(

@@ -22,7 +22,7 @@ from config import CFG
 from db import (
     AdminNotification, ChannelAdminAnalyticsConfig, ChannelAdminBotAccess, ChannelAdminChannel,
     ChannelAdminPerson, ChannelAdminRequestWave, ChannelAdminWaveEpisode, ChannelTrafficEvent,
-    Offer, Setting, WorkerOfferLink, session,
+    Offer, Setting, WorkerOfferLink, begin_sqlite_immediate, run_with_db_lock_retry, session,
 )
 
 
@@ -590,8 +590,27 @@ def _finish_reason(wave, recent, release_below):
 
 
 def _sample_channel(channel_id: int, end: int, now: datetime, owners: tuple[int, ...], queue) -> list[int]:
+    retrying = False
+
+    def sample() -> list[int]:
+        nonlocal retrying
+        reserve_writer = retrying
+        retrying = True
+        return _sample_channel_once(channel_id, end, now, owners, queue, reserve_writer=reserve_writer)
+
+    return run_with_db_lock_retry(sample, max_attempts=3)
+
+
+def _sample_channel_once(
+    channel_id: int, end: int, now: datetime, owners: tuple[int, ...], queue, *, reserve_writer: bool,
+) -> list[int]:
     with session() as s, s.begin():
-        begin_report_snapshot(s)
+        if reserve_writer and s.get_bind().dialect.name == "sqlite":
+            # Retry from a new snapshot and reserve the writer before reading.
+            # The normal scan leaves the writer free while it computes counts.
+            begin_sqlite_immediate(s)
+        else:
+            begin_report_snapshot(s)
         _limit_queries(s)
         channel = s.get(ChannelAdminChannel, channel_id)
         config = s.get(ChannelAdminAnalyticsConfig, 1)

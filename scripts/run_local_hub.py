@@ -4,15 +4,18 @@ from __future__ import annotations
 import argparse
 import atexit
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+from ipaddress import IPv4Address
 import os
 from pathlib import Path
 import secrets
 import re
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -20,7 +23,6 @@ import threading
 import time
 import urllib.request
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
 
 
 HUB_ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +36,7 @@ SUPERVISOR_LOCK_PATH = HUB_ROOT / ".runtime" / "local-hub.lock"
 
 DEFAULT_SOFT_PORT = 8081
 DEFAULT_ACCESS_PORT = 8082
+TELEGRAM_API_FALLBACK_IPV4S = ("149.154.167.220", "149.154.167.99")
 
 SYSTEM_ENV_KEYS = frozenset("""
 PATH SYSTEMROOT WINDIR SYSTEMDRIVE COMSPEC PATHEXT TEMP TMP TMPDIR USERPROFILE
@@ -132,16 +135,50 @@ def load_env_file(env_path: Path) -> dict[str, str]:
 
 def _resolve_python(explicit_env_name: str, default_path: Path, component_name: str, setup_dir: Path) -> Path:
     explicit = os.environ.get(explicit_env_name, "").strip()
-    candidate = Path(explicit).expanduser() if explicit else default_path
-    if candidate.is_file():
+    if explicit:
+        candidate = Path(explicit).expanduser()
+        if not candidate.is_file():
+            raise RuntimeError(f"Путь из {explicit_env_name} не найден: {candidate}")
         return candidate.resolve()
-    raise RuntimeError(
-        f"Не найдено Python-окружение для {component_name}: {candidate}\n"
-        f"Создайте виртуальное окружение в {setup_dir}:\n"
-        f"  cd \"{setup_dir}\"\n"
-        f"  python -m venv .venv\n"
-        f"  .venv\\Scripts\\python.exe -m pip install -r requirements.txt"
+
+    venv_dir = setup_dir / ".venv"
+    setup_pending = venv_dir / ".proxima-setup-pending"
+    if default_path.is_file() and not setup_pending.exists():
+        try:
+            probe = subprocess.run(
+                [str(default_path), "-c", "import sys; sys.exit(sys.version_info < (3, 12))"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        else:
+            if probe.returncode == 0:
+                return default_path.resolve()
+
+    if sys.version_info < (3, 12):
+        raise RuntimeError("Для создания локальных окружений установите Python 3.12 или новее.")
+    venv_dir.mkdir(parents=True, exist_ok=True)
+    setup_pending.touch()
+    _log("local", f"Готовлю окружение {component_name} и устанавливаю зависимости из requirements.txt…")
+    try:
+        subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], cwd=setup_dir, check=True)
+        subprocess.run(
+            [str(default_path), "-m", "pip", "install", "-r", "requirements.txt"], cwd=setup_dir, check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"Не удалось подготовить Python-окружение {component_name}: {exc}") from exc
+    setup_pending.unlink()
+    return default_path.resolve()
+
+
+def _validate_timezone(python: Path, timezone_name: str) -> None:
+    # On Windows the timezone database is provided by the service's tzdata package.
+    result = subprocess.run(
+        [str(python), "-c", "from zoneinfo import ZoneInfo; import sys; ZoneInfo(sys.argv[1])", timezone_name],
+        capture_output=True, text=True, timeout=10,
     )
+    if result.returncode:
+        raise ValueError(f"Не удалось загрузить часовой пояс BOT_TIMEZONE={timezone_name!r}.")
 
 
 def _parse_admin_ids(raw_value: str) -> list[int]:
@@ -194,15 +231,11 @@ def _validate_and_merge_env(
             raise ValueError("ADMIN_IDS и SOFT_OWNER_ID в .env должны совпадать (один и тот же владелец).")
 
     timezone_name = (merged.get("BOT_TIMEZONE") or "Asia/Jerusalem").strip()
-    try:
-        ZoneInfo(timezone_name)
-    except Exception as exc:
-        raise ValueError(f"Некорректный часовой пояс BOT_TIMEZONE={timezone_name!r}: {exc}") from exc
-
-    tokora_url = (merged.get("TOKORA_BASE_URL") or "https://tokora.online").strip().rstrip("/")
-    parsed = urlsplit(tokora_url)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment:
-        raise ValueError("TOKORA_BASE_URL должен быть корректным HTTPS URL без логина, query и fragment.")
+    if not traffic_only:
+        tokora_url = (merged.get("TOKORA_BASE_URL") or "https://tokora.online").strip().rstrip("/")
+        parsed = urlsplit(tokora_url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment:
+            raise ValueError("TOKORA_BASE_URL должен быть корректным HTTPS URL без логина, query и fragment.")
 
     raw_internal_token = (merged.get("PROXIMA_HUB_INTERNAL_TOKEN") or "").strip()
     ephemeral_token = False
@@ -276,6 +309,12 @@ def _build_child_envs(
     traffic_only: bool,
 ) -> tuple[dict[str, str], dict[str, str] | None]:
     common = {k: str(v) for k, v in base_env.items() if k.upper() in SYSTEM_ENV_KEYS}
+    telegram_ipv4 = (base_env.get("TELEGRAM_API_IPV4") or "").strip()
+    if telegram_ipv4:
+        try:
+            common["TELEGRAM_API_IPV4"] = str(IPv4Address(telegram_ipv4))
+        except ValueError as exc:
+            raise ValueError("TELEGRAM_API_IPV4 должен содержать один IPv4-адрес без порта.") from exc
     common["PROXIMA_DISABLE_DOTENV"] = "true"
     common["PYTHONUTF8"] = "1"
     common["PYTHONIOENCODING"] = "utf-8"
@@ -694,6 +733,68 @@ def _print_summary(
         _log("local", "Безопасный тест: ENABLE_TASK_DISPATCH=false (реальные заказы не отправляются).")
 
 
+def _probe_telegram_endpoint(ip: str, timeout: float) -> float | None:
+    """Measure TLS+HTTP reachability of api.telegram.org through a candidate IPv4."""
+    started = time.monotonic()
+    context = ssl.create_default_context()
+    try:
+        with socket.create_connection((ip, 443), timeout=timeout) as raw_sock:
+            raw_sock.settimeout(timeout)
+            with context.wrap_socket(raw_sock, server_hostname="api.telegram.org") as tls_sock:
+                tls_sock.settimeout(timeout)
+                tls_sock.sendall(
+                    b"GET /bot0:probe/getMe HTTP/1.1\r\n"
+                    b"Host: api.telegram.org\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                head = tls_sock.recv(64)
+        status_line = head.split(b"\r\n", 1)[0]
+        parts = status_line.split(b" ", 2)
+        if not status_line.startswith(b"HTTP/") or len(parts) < 2 or not parts[1].isdigit():
+            return None
+        if int(parts[1]) >= 500:
+            return None
+        return time.monotonic() - started
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+
+
+def _auto_select_telegram_ipv4(base_env: dict[str, str]) -> tuple[str | None, str | None]:
+    """Return a fast official Telegram IPv4 when OS DNS resolves to an unreachable IP."""
+    if (base_env.get("TELEGRAM_API_IPV4") or "").strip():
+        return None, None
+    try:
+        infos = socket.getaddrinfo("api.telegram.org", 443, socket.AF_INET, socket.SOCK_STREAM)
+        dns_ips = list(dict.fromkeys(str(info[4][0]) for info in infos if info and info[4]))
+    except OSError:
+        dns_ips = []
+
+    if dns_ips:
+        with ThreadPoolExecutor(max_workers=min(len(dns_ips), 4)) as pool:
+            dns_results = list(pool.map(lambda ip: (ip, _probe_telegram_endpoint(ip, 0.9)), dns_ips))
+        if any(latency is not None for _ip, latency in dns_results):
+            return None, None
+
+    candidates = [ip for ip in TELEGRAM_API_FALLBACK_IPV4S if ip not in dns_ips]
+    if not candidates:
+        return None, None
+    with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+        probed = [
+            (ip, latency)
+            for ip, latency in pool.map(lambda ip: (ip, _probe_telegram_endpoint(ip, 1.5)), candidates)
+            if latency is not None
+        ]
+    if not probed:
+        return None, None
+    best_ip, best_latency = min(probed, key=lambda item: item[1])
+    dns_label = ", ".join(dns_ips) if dns_ips else "не определён"
+    note = (
+        f"DNS api.telegram.org ({dns_label}) не отвечает — "
+        f"выбран быстрый Telegram IPv4 {best_ip} ({int(best_latency * 1000)} мс)."
+    )
+    return best_ip, note
+
+
 def run_live(
     *,
     traffic_python: Path,
@@ -707,10 +808,13 @@ def run_live(
         if not traffic_only:
             LOCAL_SOFT_DB.parent.mkdir(parents=True, exist_ok=True)
 
+        auto_ip, auto_ip_note = _auto_select_telegram_ipv4(base_env)
+        effective_env = {**base_env, "TELEGRAM_API_IPV4": auto_ip} if auto_ip else base_env
+
         soft_port: int | None = None
         if not traffic_only:
             soft_port, soft_reassigned = _resolve_port(
-                base_env.get("PROXIMA_HUB_PORT"),
+                effective_env.get("PROXIMA_HUB_PORT"),
                 DEFAULT_SOFT_PORT,
                 name="PROXIMA_HUB_PORT",
             )
@@ -718,7 +822,7 @@ def run_live(
                 _log("local", f"Порт 8081 занят, для Soft выбран свободный порт {soft_port}.")
 
         access_port, access_reassigned = _resolve_port(
-            base_env.get("PROXIMA_HUB_ACCESS_PORT"),
+            effective_env.get("PROXIMA_HUB_ACCESS_PORT"),
             DEFAULT_ACCESS_PORT,
             name="PROXIMA_HUB_ACCESS_PORT",
             exclude={soft_port} if soft_port is not None else set(),
@@ -727,7 +831,7 @@ def run_live(
             _log("local", f"Порт 8082 занят, для Traffic выбран свободный порт {access_port}.")
 
         traffic_env, soft_env = _build_child_envs(
-            base_env,
+            effective_env,
             meta,
             traffic_db=LOCAL_TRAFFIC_DB,
             soft_db=LOCAL_SOFT_DB,
@@ -737,6 +841,10 @@ def run_live(
         )
 
         _print_summary(meta, traffic_only=traffic_only, soft_port=soft_port, access_port=access_port)
+        if auto_ip_note:
+            _log("local", auto_ip_note)
+        elif effective_env.get("TELEGRAM_API_IPV4"):
+            _log("local", f"Telegram API IPv4 из .env: {effective_env['TELEGRAM_API_IPV4']}")
 
         stop_requested = threading.Event()
 
@@ -754,6 +862,8 @@ def run_live(
         job_guard = _WindowsJobGuard()
         soft_proc: subprocess.Popen[str] | None = None
         traffic_proc: subprocess.Popen[str] | None = None
+        funnel_proc: subprocess.Popen[str] | None = None
+        next_funnel_start = 0.0
         threads: list[threading.Thread] = []
         exit_code = 0
 
@@ -801,6 +911,23 @@ def run_live(
                         _log("local", f"Traffic неожиданно завершился (код {traffic_code}). Останавливаю Soft…")
                         exit_code = traffic_code
                     break
+                if funnel_proc is not None and funnel_proc.poll() is not None:
+                    _log("local", "Раннер ботов-воронок завершился. Повторный запуск через 10 секунд.")
+                    funnel_proc = None
+                    next_funnel_start = time.monotonic() + 10
+                if funnel_proc is None and time.monotonic() >= next_funnel_start:
+                    try:
+                        funnel_proc = _spawn_service(
+                            [str(traffic_python), "-u", "funnel_runner.py"],
+                            cwd=TRAFFIC_DIR,
+                            env=traffic_env,
+                            job_guard=job_guard,
+                        )
+                        threads = [thread for thread in threads if thread.is_alive()]
+                        threads.append(_stream_output(funnel_proc, "funnels"))
+                    except OSError as exc:
+                        _log("local", f"Не удалось запустить боты-воронки. Повтор через 10 секунд. {exc}")
+                        next_funnel_start = time.monotonic() + 10
                 time.sleep(0.2)
         except KeyboardInterrupt:
             stop_requested.set()
@@ -808,6 +935,7 @@ def run_live(
             _log("ERROR", str(exc))
             exit_code = 1
         finally:
+            _stop_service(funnel_proc, "Боты-воронки")
             _stop_service(traffic_proc, "Traffic")
             _stop_service(soft_proc, "Soft")
             for thread in threads:
@@ -862,6 +990,7 @@ def main(argv: list[str] | None = None) -> int:
             "Traffic",
             TRAFFIC_DIR,
         )
+        _validate_timezone(traffic_python, str(meta["timezone_name"]))
         soft_python = (
             None
             if args.traffic_only

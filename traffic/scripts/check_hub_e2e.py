@@ -260,11 +260,37 @@ def main() -> int:
                     assert s.scalar(select(db.Worker).where(db.Worker.tg_id == 5001)).last_section == "soft"
                     assert s.scalar(select(db.Worker).where(db.Worker.tg_id == 9001)).last_section == "soft"
 
-                # Wait briefly so Soft async sends home cards & bottom keyboard to JSONL
+                # A section switch edits the same home card and keeps the shared keyboard.
                 await asyncio.sleep(0.4)
                 events = [json.loads(line) for line in tg_log.read_text(encoding="utf-8").splitlines() if line.strip()]
-                assert any(e["method"] == "sendMessage" and e["data"].get("chat_id") == 5001 and "◆ Офферы" in json.dumps(e["data"], ensure_ascii=False) for e in events)
-                assert any(e["method"] == "sendRichMessage" and e["data"].get("chat_id") == 5001 and "hub:traffic" in json.dumps(e["data"], ensure_ascii=False) for e in events)
+                assert not any(e["data"].get("reply_markup", {}).get("keyboard") for e in events)
+                assert any(e["method"] == "editMessageText" and e["data"].get("chat_id") == 5001
+                           and e["data"].get("message_id") == 10
+                           and "hub:traffic" in json.dumps(e["data"], ensure_ascii=False) for e in events)
+                assert not any(e["method"] == "sendRichMessage" and e["data"].get("chat_id") in (5001, 9001)
+                               for e in events)
+                owner_home = next(e["data"]["rich_message"]["html"] for e in events
+                                  if e["method"] == "editMessageText" and e["data"].get("message_id") == 11)
+                assert "🎬 Кабинет TikTok" in owner_home
+                description = "Заказы и аккаунты TikTok."
+                assert owner_home.index(description) < owner_home.index("Новый заказ") < owner_home.index("<table")
+                offers_home, _ = app._main_menu_view(await asyncio.to_thread(app._load_hub_worker, 5001))
+                assert offers_home.index("💼 Офферы и доход") < offers_home.index("Выбери оффер и получи ссылку.")
+
+                for update_id, label, handler in (
+                    (8790, "🎬 Кабинет TikTok", "_hub_open_soft"),
+                    (8791, "💼 Офферы и доход", "_hub_open_traffic"),
+                    (8789, "💼 Оферы и доход", "_hub_open_traffic"),
+                ):
+                    update = Update.model_validate({
+                        "update_id": update_id,
+                        "message": {"message_id": update_id, "date": int(time.time()),
+                                    "chat": {"id": 5001, "type": "private"},
+                                    "from": u_5001.model_dump(), "text": label},
+                    })
+                    with patch.object(app, handler, AsyncMock()) as switch:
+                        await app.dp.feed_update(app.bot, update)
+                        switch.assert_awaited_once()
 
                 # 5. Live forwarded update /tasks -> Soft inbox + duplicate update_id protection
                 upd_8801 = Update.model_validate({
@@ -288,11 +314,11 @@ def main() -> int:
                     await asyncio.to_thread(app._set_worker_last_section_sync, 5001, "soft")
                     start = upd_8801.message.model_copy(update={"text": "/start", "message_id": 87})
                     await app.dp.feed_update(app.bot, Update(update_id=8799, message=start))
-                    assert (await asyncio.to_thread(app._load_hub_worker, 5001)).last_section == "soft"
-                    assert any("◆ Офферы" in str(call.args[1]) for call in calls.await_args_list)
+                    assert (await asyncio.to_thread(app._load_hub_worker, 5001)).last_section == "traffic"
+                    assert any("Proxima Hub" in str(call.args[1]) for call in calls.await_args_list)
                     menu = upd_8801.message.model_copy(update={"text": "/menu", "message_id": 89})
                     await app.dp.feed_update(app.bot, Update(update_id=8802, message=menu))
-                    assert (await asyncio.to_thread(app._load_hub_worker, 5001)).last_section == "soft"
+                    assert (await asyncio.to_thread(app._load_hub_worker, 5001)).last_section == "traffic"
                     await asyncio.to_thread(app._set_worker_last_section_sync, 5001, "traffic")
                     myid = upd_8801.message.model_copy(update={"text": "/myid", "message_id": 90})
                     await app.dp.feed_update(app.bot, Update(update_id=8803, message=myid))
@@ -308,15 +334,24 @@ def main() -> int:
                 )
                 assert ok_dup is True and err_dup is None
 
-                def callback(update_id, data):
+                def callback(update_id, data, user=u_5001):
+                    message = upd_8801.message.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    message["chat"]["id"] = user.id
                     return Update.model_validate({
                         "update_id": update_id,
                         "callback_query": {
                             "id": str(update_id), "chat_instance": "hub-test", "data": data,
-                            "from": u_5001.model_dump(mode="json", exclude_none=True),
-                            "message": upd_8801.message.model_dump(mode="json", by_alias=True, exclude_none=True),
+                            "from": user.model_dump(mode="json", exclude_none=True),
+                            "message": message,
                         },
                     })
+
+                def private_text(update_id, text, user):
+                    message = upd_8801.message.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    message.update(text=text, message_id=update_id)
+                    message["chat"]["id"] = user.id
+                    message["from"] = user.model_dump(mode="json", exclude_none=True)
+                    return Update.model_validate({"update_id": update_id, "message": message})
 
                 def soft_payment():
                     with sqlite3.connect(soft_db) as conn:
@@ -351,7 +386,7 @@ def main() -> int:
                 request = SendMessage(chat_id=5001, text="test")
                 dropped = TelegramNetworkError(method=request, message="connection unavailable")
                 dropped.__cause__ = ConnectionTimeoutError()
-                startup_bot = SimpleNamespace(me=AsyncMock(side_effect=[dropped, SimpleNamespace(username="testbot")]))
+                startup_bot = SimpleNamespace(id=123456, me=AsyncMock(side_effect=[dropped, SimpleNamespace(username="testbot")]))
                 with (
                     patch.object(app.dp, "start_polling", AsyncMock()) as polling,
                     patch.object(app, "_configure_main_bot_commands", AsyncMock()),
@@ -360,6 +395,46 @@ def main() -> int:
                     assert startup_bot.me.await_count == 2
                     polling.assert_awaited_once()
                     assert polling.await_args.kwargs["handle_as_tasks"] is False
+
+                # Slow handlers in one private chat do not delay another user's updates.
+                from hub_forward_store import store_private_update
+                slow_started, fast_done, release_slow, same_chat_done = (asyncio.Event() for _ in range(4))
+                for update_id, uid in ((8760, 5001), (8761, 5001), (8762, 5002)):
+                    receipt = private_text(update_id, "test receipt", u_5001 if uid == 5001 else User(
+                        id=5002, is_bot=False, first_name="Second",
+                    ))
+                    store_private_update(app.bot.id, uid, receipt.model_dump(mode="json", by_alias=True))
+
+                async def dispatch_receipt(_bot, raw, *, hub_receipt_processing):
+                    assert hub_receipt_processing
+                    if raw["update_id"] == 8760:
+                        slow_started.set()
+                        await release_slow.wait()
+                    elif raw["update_id"] == 8761:
+                        assert release_slow.is_set()
+                        same_chat_done.set()
+                    else:
+                        fast_done.set()
+
+                receipt_consumer = asyncio.create_task(app._consume_private_updates(
+                    app.bot, SimpleNamespace(feed_raw_update=dispatch_receipt), asyncio.Event(),
+                ))
+                try:
+                    await asyncio.wait_for(slow_started.wait(), 4)
+                    await asyncio.wait_for(fast_done.wait(), 4)
+                    assert not same_chat_done.is_set()
+                    release_slow.set()
+                    await asyncio.wait_for(same_chat_done.wait(), 4)
+                    async with asyncio.timeout(4):
+                        while True:
+                            with db.session() as receipt_session:
+                                receipts = receipt_session.scalars(select(db.HubPrivateUpdate)).all()
+                                if len(receipts) == 3 and all(row.status == "done" and row.payload is None for row in receipts):
+                                    break
+                            await asyncio.sleep(0.02)
+                finally:
+                    receipt_consumer.cancel()
+                    await asyncio.gather(receipt_consumer, return_exceptions=True)
 
                 shutdown = asyncio.Event()
 
@@ -407,19 +482,37 @@ def main() -> int:
                     assert await payout_state.get_state() is None
                 await asyncio.to_thread(app._set_worker_last_section_sync, 5001, "soft")
 
+                async def telegram_with_failed_receipt(_bot, method, **_kwargs):
+                    if isinstance(method, SendMessage) and method.chat_id == 9001 and "Новый чек" in method.text:
+                        raise TelegramNetworkError(method=method, message="simulated lost connection")
+                    return True
+
                 with (
-                    patch.object(app.bot.session, "make_request", AsyncMock(return_value=True)) as telegram,
+                    patch.object(app.bot.session, "make_request", AsyncMock(side_effect=telegram_with_failed_receipt)) as telegram,
                     patch.object(app, "edit_panel", AsyncMock()),
                     patch.object(app, "get_profile", return_value={}),
-                    patch.object(app, "notify_admins", AsyncMock(return_value=1)),
-                    patch.object(app, "_deliver_worker_notification", AsyncMock(return_value=True)),
                 ):
                     await app.dp.feed_update(app.bot, callback(8804, "hub:traffic"))
                     assert (await asyncio.to_thread(app._load_hub_worker, 5001)).last_section == "traffic"
-                    assert any("◆ TikTok" in str(entry.args[1]) for entry in telegram.await_args_list)
                     await app._start_payout_requisites_flow(worker, payout_state,
                         selected_offer_ids=[payout_offer], allow_adjustment_only=False, message=None)
-                    await app.dp.feed_update(app.bot, callback(8805, "pyt_send"))
+                    preview_id = (await payout_state.get_data())["payout_preview_id"]
+                    await app.dp.feed_update(app.bot, callback(8791, "pyt_send:outdated"))
+                    with db.session() as session:
+                        assert session.scalar(select(db.Payment).where(db.Payment.worker_id == worker.id)) is None
+                    queue_notice = app._queue_direct_admin_notice_tx
+
+                    def fail_after_queuing_notice(*args, **kwargs):
+                        queue_notice(*args, **kwargs)
+                        raise RuntimeError("simulated failure before committing check and notice")
+
+                    with patch.object(app, "_queue_direct_admin_notice_tx", fail_after_queuing_notice):
+                        await app.dp.feed_update(app.bot, callback(8820, f"pyt_send:{preview_id}"))
+                    with db.session() as s:
+                        assert s.scalar(select(db.Payment).where(db.Payment.worker_id == worker.id)) is None
+                        assert s.scalar(select(db.AdminNotification).where(
+                            db.AdminNotification.category.like("direct:payout:%"))) is None
+                    await app.dp.feed_update(app.bot, callback(8805, f"pyt_send:{preview_id}"))
                     await app.dp.feed_update(app.bot, callback(8806, "hub:soft"))
                     expiry_before = soft_payment()[0]
                     await app.dp.feed_update(app.bot, callback(8807, "pay:check:px_hub_test"))
@@ -432,6 +525,142 @@ def main() -> int:
                     payout = s.scalar(select(db.Payment).where(db.Payment.worker_id == worker.id))
                     assert (payout.amount_uah, payout.status) == (200, "pending")
                     payout_id = payout.id
+                    notice = s.scalar(select(db.AdminNotification).where(
+                        db.AdminNotification.category == f"direct:payout:{payout_id}"))
+                    assert (notice.tg_id, notice.status, notice.attempts) == (9001, "retry", 1)
+                    notice.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+                    s.commit()
+
+                with (
+                    patch.object(app.bot.session, "make_request", AsyncMock(return_value=True)) as telegram,
+                    patch.object(app, "edit_panel", AsyncMock()) as edit_panel,
+                ):
+                    await app._retry_queued_admin_notifications()
+                    receipt = next(entry.args[1] for entry in telegram.await_args_list
+                                   if isinstance(entry.args[1], SendMessage) and "Новый чек" in entry.args[1].text)
+                    assert receipt.chat_id == 9001 and receipt.text.startswith("Офферы и статистика")
+                    approve = next(b.callback_data for row in receipt.reply_markup.inline_keyboard
+                                   for b in row if (b.callback_data or "").startswith("pay_approve:"))
+                    await app.dp.feed_update(app.bot, callback(8821, approve, u_owner))
+                    confirmation = next(b.callback_data for row in edit_panel.await_args.args[3].inline_keyboard
+                                        for b in row if (b.callback_data or "").startswith("pcf:"))
+                    # The admin processes the same notice after switching sections.
+                    await asyncio.to_thread(app._set_worker_last_section_sync, 9001, "traffic")
+                    await app.dp.feed_update(app.bot, callback(8822, confirmation, u_owner))
+                    await app.dp.feed_update(app.bot, callback(8823, confirmation, u_owner))
+                    paid_messages = [entry.args[1] for entry in telegram.await_args_list
+                                     if isinstance(entry.args[1], SendMessage) and "Выплата проведена" in entry.args[1].text]
+                    assert len(paid_messages) == 1 and paid_messages[0].chat_id == 5001
+                    assert paid_messages[0].text.startswith("Офферы и статистика")
+                    assert (await asyncio.to_thread(app._load_hub_worker, 5001)).last_section == "soft"
+                    assert (await asyncio.to_thread(app._load_hub_worker, 9001)).last_section == "traffic"
+
+                # A Traffic broadcast form must accept input while the admin is in Soft.
+                await asyncio.to_thread(app._set_worker_last_section_sync, 9001, "soft")
+                with db.session() as s, s.begin():
+                    workers = s.scalars(select(db.Worker).where(db.Worker.tg_id.in_([5001, 5002, 5004]))).all()
+                    for broadcast_worker in workers:
+                        broadcast_worker.last_started_bot_username = "hub_e2e_bot"
+                broadcast_text = "E2E broadcast in both sections"
+                with (
+                    patch.object(app, "_BOT_USERNAME_CACHE", "hub_e2e_bot"),
+                    patch.object(app.bot.session, "make_request", AsyncMock(return_value=SimpleNamespace(message_id=30))) as telegram,
+                ):
+                    await app.dp.feed_update(app.bot, callback(8824, "adm_broadcast", u_owner))
+                    await app.dp.feed_update(app.bot, callback(8825, "adm_broadcast_segment:all", u_owner))
+                    await app.dp.feed_update(app.bot, private_text(8826, broadcast_text, u_owner))
+                    broadcast_state = app.dp.fsm.get_context(bot=app.bot, chat_id=9001, user_id=9001)
+                    preview_id = (await broadcast_state.get_data())["broadcast_draft_id"]
+                    await app.dp.feed_update(app.bot, callback(8792, "adm_broadcast_confirm:outdated", u_owner))
+                    assert app._BROADCAST_TASK is None
+                    assert await broadcast_state.get_state() == app.BroadcastState.confirm.state
+                    await app.dp.feed_update(app.bot, callback(8827, f"adm_broadcast_confirm:{preview_id}", u_owner))
+                    assert app._BROADCAST_TASK is not None
+                    await asyncio.wait_for(app._BROADCAST_TASK, timeout=10)
+                    deliveries = [entry.args[1].chat_id for entry in telegram.await_args_list
+                                  if isinstance(entry.args[1], SendMessage)
+                                  and entry.args[1].text == f"Офферы и статистика\n\n{broadcast_text}"]
+                    assert sorted(deliveries) == [5001, 5002]
+                    assert (await asyncio.to_thread(app._load_hub_worker, 9001)).last_section == "soft"
+
+                # Owner uploads a TikTok section video cover through Traffic -> Soft inbox.
+                with patch.object(app.bot.session, "make_request", AsyncMock(return_value=True)):
+                    c_adm = SimpleNamespace(
+                        data="hub:soft_admin", from_user=u_owner,
+                        message=SimpleNamespace(chat=Chat(id=9001, type="private"), message_id=20, answer=AsyncMock()),
+                        answer=AsyncMock(),
+                    )
+                    assert await app._hub_open_soft(c_adm, state=st_9001, admin=True) is True
+                await asyncio.sleep(0.3)
+                events_adm = [json.loads(line) for line in tg_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+                cover_menu_cb = next(
+                    btn["callback_data"]
+                    for e in reversed(events_adm)
+                    if e["data"].get("chat_id") == 9001 and "Обложки разделов" in json.dumps(e["data"], ensure_ascii=False)
+                    for row in (e["data"].get("reply_markup") or {}).get("inline_keyboard", [])
+                    for btn in row
+                    if "Обложки" in btn.get("text", "")
+                )
+                with patch.object(app.bot.session, "make_request", AsyncMock(return_value=True)):
+                    await app.dp.feed_update(app.bot, callback(8828, cover_menu_cb, u_owner))
+                await asyncio.sleep(0.3)
+                events_sec = [json.loads(line) for line in tg_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+                open_home_cover_cb = next(
+                    btn["callback_data"]
+                    for e in reversed(events_sec)
+                    if e["data"].get("chat_id") == 9001 and "Главное меню" in json.dumps(e["data"], ensure_ascii=False)
+                    for row in (e["data"].get("reply_markup") or {}).get("inline_keyboard", [])
+                    for btn in row
+                    if "Главное меню" in btn.get("text", "")
+                )
+                with patch.object(app.bot.session, "make_request", AsyncMock(return_value=True)):
+                    await app.dp.feed_update(app.bot, callback(8829, open_home_cover_cb, u_owner))
+                await asyncio.sleep(0.3)
+                events_open = [json.loads(line) for line in tg_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+                upload_cover_cb = next(
+                    btn["callback_data"]
+                    for e in reversed(events_open)
+                    if e["data"].get("chat_id") == 9001 and "Загрузить обложку" in json.dumps(e["data"], ensure_ascii=False)
+                    for row in (e["data"].get("reply_markup") or {}).get("inline_keyboard", [])
+                    for btn in row
+                    if "Загрузить обложку" in btn.get("text", "")
+                )
+                with patch.object(app.bot.session, "make_request", AsyncMock(return_value=True)):
+                    await app.dp.feed_update(app.bot, callback(8830, upload_cover_cb, u_owner))
+                await asyncio.sleep(0.3)
+                video_msg = {
+                    "message_id": 95,
+                    "date": int(time.time()),
+                    "chat": {"id": 9001, "type": "private"},
+                    "from": u_owner.model_dump(mode="json", exclude_none=True),
+                    "video": {
+                        "file_id": "e2e-cover-video-id",
+                        "file_unique_id": "e2e-cover-video-uniq",
+                        "width": 720,
+                        "height": 1280,
+                        "duration": 5,
+                    },
+                }
+                with patch.object(app.bot.session, "make_request", AsyncMock(return_value=True)):
+                    await app.dp.feed_update(app.bot, Update.model_validate({"update_id": 8831, "message": video_msg}))
+                async with asyncio.timeout(5):
+                    while True:
+                        with sqlite3.connect(soft_db) as conn:
+                            cover_row = conn.execute(
+                                "SELECT value FROM metadata WHERE key='home_cover_photo'"
+                            ).fetchone()
+                        if cover_row is not None:
+                            break
+                        await asyncio.sleep(0.05)
+                assert cover_row == ("video:e2e-cover-video-id",), cover_row
+                async with asyncio.timeout(5):
+                    while True:
+                        events_saved = [json.loads(line) for line in tg_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+                        if any(e["data"].get("chat_id") == 9001 and
+                               "Обложка сохранена" in json.dumps(e["data"], ensure_ascii=False)
+                               for e in events_saved):
+                            break
+                        await asyncio.sleep(0.05)
 
                 # Soft crash and downtime preserve both payment state and unforwarded photos.
                 soft_proc.terminate()
@@ -447,7 +676,8 @@ def main() -> int:
                 await st_5001.set_data({"amount": 120})
                 assert await app._hub_open_soft(c_down, state=st_5001, admin=False) is False
                 assert await st_5001.get_state() == "Traffic:wallet" and await st_5001.get_data() == {"amount": 120}
-                assert c_down.answer.await_args.kwargs.get("show_alert") is True
+                c_down.answer.assert_awaited_once_with()
+                c_down.message.answer.assert_awaited_once()
                 assert "недоступен" in c_down.message.answer.await_args.args[0].lower()
 
                 photo = upd_8801.message.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -498,7 +728,7 @@ def main() -> int:
                 await asyncio.wait_for(asyncio.gather(*app._HUB_FORWARD_TASKS), timeout=10)
                 with db.session() as s:
                     assert not s.scalars(select(db.HubForward)).all()
-                    assert s.get(db.Payment, payout_id).status == "pending"
+                    assert s.get(db.Payment, payout_id).status == "paid"
                     assert len(list(s.scalars(select(db.Payment).where(db.Payment.worker_id == worker.id)))) == 1
                 with sqlite3.connect(soft_db) as conn:
                     assert conn.execute("SELECT COUNT(*) FROM hub_seen_updates WHERE update_id IN (8810,8812,8813)").fetchone() == (3,)
@@ -506,6 +736,319 @@ def main() -> int:
                     await app.dp.feed_update(app.bot, callback(8811, "pay:check:px_hub_test"))
                 await asyncio.sleep(0.25)
                 assert soft_payment() == settled_payment
+
+                # The menu saves an offer in progress. Resume restores the exact step.
+                owner_state = app.dp.fsm.get_context(bot=app.bot, chat_id=9001, user_id=9001)
+                await owner_state.set_state(app.CreateOffer.desc)
+                await owner_state.update_data(
+                    title="Saved offer", channel=-1001234567890, billing_basis="join_request",
+                    worker_price="1.20", customer_price="1.50",
+                )
+                with patch.object(app.bot.session, "make_request", AsyncMock(return_value=True)):
+                    await app.dp.feed_update(app.bot, private_text(8850, "/menu", u_owner))
+                    assert await owner_state.get_state() is None
+                    assert app._read_hub_draft(9001, "offer")["data"]["title"] == "Saved offer"
+                    await app.dp.feed_update(app.bot, callback(8851, "hub:resume_offer", u_owner))
+                    assert await owner_state.get_state() == app.CreateOffer.desc.state
+                    assert (await owner_state.get_data())["customer_price"] == "1.50"
+                    await app.dp.feed_update(app.bot, private_text(8852, "/cancel", u_owner))
+                    assert await owner_state.get_state() is None
+                    await owner_state.set_state(app.CreateOffer.preview)
+                    await owner_state.update_data(offer_preview_id="current", title="Current preview")
+                    await app.dp.feed_update(app.bot, callback(8853, "adm_offer_confirm_create:stale", u_owner))
+                    assert await owner_state.get_state() == app.CreateOffer.preview.state
+                    assert (await owner_state.get_data())["title"] == "Current preview"
+                    await owner_state.clear()
+
+                # The same subscription receipt can be retrieved after a lost HTTP response.
+                member = await asyncio.to_thread(app._load_hub_worker, 5002)
+                options = app._soft_bundle_buttons(member.id, 9001, "main", None)
+                token = options[0][1].split(":", 1)[1]
+                worker_id, context = app._load_soft_bundle_confirmation(token, 9001)
+                args = dict(owner_tg_id=9001, tg_id=5002, revision=context["revision"], workspace="main", days=7)
+                result, error = await hub_bridge.grant_soft_subscription(**args)
+                assert result and not error
+                again, error = await hub_bridge.grant_soft_subscription(**args)
+                assert again == result and not error
+                assert (await hub_bridge.grant_soft_subscription(**{**args, "days": 30}))[1] == "http_409"
+                with sqlite3.connect(soft_db) as connection:
+                    events = connection.execute("SELECT days FROM subscription_events WHERE user_id=5002").fetchall()
+                    assert events == [(7,)]
+                notice_id = app._commit_soft_bundle(worker_id, token, u_owner, context, result["until"])
+                assert notice_id and app._load_soft_bundle_confirmation(token, 9001) is None
+                assert (await asyncio.to_thread(app._load_hub_worker, 5002)).soft_access
+                with db.session() as session:
+                    notice = session.get(db.WorkerNotification, notice_id)
+                    assert notice is not None and "Подписка действует до" in notice.text
+
+                # Regressions called out in the UX audit. Execute actual callback routes.
+                from aiogram.exceptions import TelegramBadRequest
+                from aiogram.types import Message
+
+                fresh = User(id=5010, is_bot=False, first_name="New")
+                now_utc = datetime.now(timezone.utc)
+                with db.session() as database, database.begin():
+                    database.add(db.Worker(tg_id=fresh.id, is_approved=True, is_blocked=False, soft_access=False))
+                    owner_id = database.scalar(select(db.Worker.id).where(db.Worker.tg_id == u_owner.id))
+                    active_offer = db.Offer(title="Owner earnings", channel_id=-100330000001,
+                                            price_uah=222, customer_rate_cents=250, is_open=True,
+                                            start_at=now_utc - timedelta(hours=1), description="")
+                    database.add(active_offer)
+                    database.flush()
+                    link = "https://t.me/+ownerEconomicsFixture"
+                    database.add(db.WorkerOfferLink(
+                        worker_id=owner_id, offer_id=active_offer.id, invite_link=link,
+                        invite_code="ownerEconomicsFixture", link_name="Owner fixture", is_active=True,
+                    ))
+                    for source_uid in (5532, 5533):
+                        database.add(db.Lead(worker_id=owner_id, offer_id=active_offer.id,
+                                             user_tg_id=source_uid, source_channel_id=active_offer.channel_id,
+                                             worker_price_uah=222, invited_by_link=link, created_at=now_utc))
+                _, _, hub_today = app._hub_home_snapshot(owner_id)
+                owner_stats = app._build_worker_my_stats_view_sync(
+                    owner_id, page="overview", list_page=0, old_total_leads=None, owner_view=True,
+                )["snapshot"]
+                assert hub_today["total_earned_cents"] == owner_stats["today"]["total_earned_cents"] == 500
+                fresh_state = app.dp.fsm.get_context(bot=app.bot, chat_id=fresh.id, user_id=fresh.id)
+                calls = []
+                reject_rich = False
+                reject_video = False
+
+                async def record_telegram(_bot, method, **_kwargs):
+                    calls.append(method)
+                    if method.__api_method__ in {"sendMessage", "editMessageText", "sendRichMessage", "sendVideo"}:
+                        if reject_rich and getattr(method, "rich_message", None):
+                            raise TelegramBadRequest(method=method, message="Rich formatting unavailable")
+                        if reject_video and method.__api_method__ == "sendVideo":
+                            raise TelegramBadRequest(method=method, message="Wrong file identifier")
+                        return Message(chat=Chat(id=method.chat_id, type="private"),
+                                       message_id=getattr(method, "message_id", None) or 90,
+                                       date=int(time.time()), text="Test screen")
+                    return True
+
+                def current_keyboard():
+                    return [(button.text, button.callback_data)
+                            for method in calls if getattr(method, "reply_markup", None)
+                            for row in getattr(method.reply_markup, "inline_keyboard", [])
+                            for button in row]
+
+                with patch.object(app.bot.session, "make_request", AsyncMock(side_effect=record_telegram)):
+                    await app.dp.feed_update(app.bot, callback(8860, "payout", fresh))
+                    assert await fresh_state.get_state() is None
+                    await app.dp.feed_update(app.bot, callback(8861, "hub:main", fresh))
+                    assert app._read_hub_draft(fresh.id, "payout") is None
+                    await app.dp.feed_update(app.bot, callback(8862, "hub:funds", fresh))
+                    assert any("Доступно к выплате" in (getattr(method, "text", None) or "") for method in calls)
+
+                    await fresh_state.set_state(app.PayForm.preview)
+                    await fresh_state.set_data({"sel": [123], "payout_return_callback": "menu"})
+                    await app.dp.feed_update(app.bot, callback(8863, "pyt_cancel", fresh))
+                    assert await fresh_state.get_state() is None
+                    assert app._read_hub_draft(fresh.id, "payout") is None
+                    await fresh_state.set_state(app.PayForm.selecting)
+                    await fresh_state.set_data({"sel": [123]})
+                    await app.dp.feed_update(app.bot, callback(8864, "help:start", fresh))
+                    assert app._read_hub_draft(fresh.id, "payout")["sel"] == [123]
+
+                    calls.clear()
+                    reject_rich = True
+                    await app.dp.feed_update(app.bot, callback(8865, "my_stats:overview:pg:0:h", fresh))
+                    assert any("Моя статистика" in (getattr(method, "text", None) or "") for method in calls)
+                    assert ("‹ Назад", "hub:main") in current_keyboard()
+                    reject_rich = False
+
+                    calls.clear()
+                    await app.dp.feed_update(app.bot, callback(8866, "hub:owner:attention", u_owner))
+                    pending_route = next(route for label, route in current_keyboard()
+                                         if label.startswith("Заявки на выплату"))
+                    assert pending_route.endswith("adm_payments:pending:0")
+                    calls.clear()
+                    await app.dp.feed_update(app.bot, callback(8867, pending_route, u_owner))
+                    assert ("← Назад", "hub:owner:attention") in current_keyboard()
+                    # Simulate a restart while the owner is inside a nested screen.
+                    app._owner_screen_origins.clear()
+                    calls.clear()
+                    await app.dp.feed_update(app.bot, callback(8876, "adm_payments:pending:0", u_owner))
+                    assert ("← Назад", "hub:owner:attention") in current_keyboard()
+                    await app.dp.feed_update(app.bot, callback(8868, "hub:owner:offers", u_owner))
+
+                    member = app._load_hub_worker(fresh.id)
+                    await app.dp.feed_update(app.bot, callback(8869, f"adm_soft_profile:{member.id}:pg:0", u_owner))
+                    assert any("Кабинет TikTok ещё не создан" in (getattr(method, "text", None) or "") for method in calls)
+                    assert app._load_hub_worker(u_owner.id).last_section == "traffic"
+
+                    # A notification stays in chat when used to open a working panel.
+                    app.set_ui_state(member.id, {"chat_id": fresh.id, "last_message_id": 120})
+                    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+                    for update_id, route, label in (
+                        (8870, "history_ops:notice", "Открыть выплаты"),
+                        (8871, "history_ops", "Открыть выплаты"),
+                        (8872, "hub:main:notice", "Открыть Proxima Hub"),
+                        (8873, "hub:main", "Открыть Proxima Hub"),
+                    ):
+                        request = callback(update_id, route, fresh)
+                        notification = request.callback_query.message.model_copy(update={
+                            "message_id": 91,
+                            "reply_markup": InlineKeyboardMarkup(inline_keyboard=[
+                                [InlineKeyboardButton(text=label, callback_data=route)],
+                            ]),
+                        })
+                        request = request.model_copy(update={"callback_query":
+                            request.callback_query.model_copy(update={"message": notification})
+                        })
+                        calls.clear()
+                        await app.dp.feed_update(app.bot, request)
+                        edits = [method.message_id for method in calls
+                                 if method.__api_method__ == "editMessageText"]
+                        assert edits == [120]
+                        assert all(getattr(method, "message_id", None) != 91 for method in calls)
+
+                    calls.clear()
+                    await app.dp.feed_update(app.bot, callback(8874, "hub:owner:analytics", u_owner))
+                    assert ("Аналитика TikTok", "hub:soft:analytics") in current_keyboard()
+                    await app.dp.feed_update(app.bot, callback(8875, "hub:soft:analytics", u_owner))
+                    assert app._load_hub_worker(u_owner.id).last_section == "soft"
+
+                    # Follow the real Back button from TikTok analysis to its Hub parent.
+                    soft_events = [json.loads(line) for line in tg_log.read_text(encoding="utf-8").splitlines()]
+                    soft_analysis = next(entry["data"] for entry in reversed(soft_events)
+                                         if entry["data"].get("chat_id") == u_owner.id
+                                         and entry["data"].get("reply_markup"))
+                    analytics_back = next(button for row in soft_analysis["reply_markup"]["inline_keyboard"]
+                                          for button in row if button.get("callback_data", "").startswith("hb:"))
+                    panel_id = app.get_ui_state(owner_id)["last_message_id"]
+                    back_request = callback(8880, analytics_back["callback_data"], u_owner)
+                    back_query = back_request.callback_query
+                    back_query = back_query.model_copy(update={"message": back_query.message.model_copy(update={
+                        "message_id": panel_id, "reply_markup": InlineKeyboardMarkup(inline_keyboard=[[analytics_back]]),
+                    })})
+                    calls.clear()
+                    await app.dp.feed_update(app.bot, back_request.model_copy(update={"callback_query": back_query}))
+                    assert ("Аналитика TikTok", "hub:soft:analytics") in current_keyboard()
+                    assert app._load_hub_worker(u_owner.id).last_section == "traffic"
+
+                    # A slow summary cannot overwrite a different screen opened in the meantime.
+                    preparing = asyncio.Event()
+                    release = asyncio.Event()
+                    actions = []
+                    real_action = app._dispatch_soft_action
+
+                    async def slow_home(action, payload, **kwargs):
+                        actions.append(action)
+                        if action == "open_home":
+                            kwargs["result"].update(message_id=88, workspace="main", refresh_pending=True)
+                            return True, None
+                        if action == "prepare_home_refresh":
+                            preparing.set()
+                            await release.wait()
+                            return True, None
+                        return await real_action(action, payload, **kwargs)
+
+                    with patch.object(app, "_dispatch_soft_action", side_effect=slow_home):
+                        await app.dp.feed_update(app.bot, callback(8881, "hub:soft", u_owner))
+                        await asyncio.wait_for(preparing.wait(), timeout=2)
+                        refresh_task = app._HUB_HOME_REFRESH[u_owner.id]
+                        calls.clear()
+                        await app.dp.feed_update(app.bot, callback(8882, "hub:back", u_owner))
+                        release.set()
+                        await asyncio.gather(refresh_task, return_exceptions=True)
+                        assert "apply_home_refresh" not in actions
+                        assert ("Аналитика TikTok", "hub:soft:analytics") in current_keyboard()
+
+                    # The reply keyboard sends a new panel and leaves the previous one in chat.
+                    app.set_ui_state(member.id, {"chat_id": fresh.id, "last_message_id": 120})
+                    calls.clear()
+                    with patch.object(app, "_main_menu_photo_file_id", return_value="tg-video:"):
+                        await app.dp.feed_update(app.bot, private_text(8890, "🏠 Меню", fresh))
+                    sends = [method for method in calls if method.__api_method__ == "sendRichMessage"]
+                    assert len(sends) == 1 and "<h2>Proxima Hub</h2>" in sends[0].rich_message["html"]
+                    assert "media" not in sends[0].rich_message
+                    assert all(method.__api_method__ not in {"editMessageText", "editMessageMedia", "deleteMessage"}
+                               for method in calls)
+                    assert app.get_ui_state(member.id)["last_message_id"] == 90
+                    assert (app.BTN_HUB_OFFERS, "hub:traffic") in current_keyboard()
+
+                    calls.clear()
+                    reject_rich = reject_video = True
+                    with patch.object(app, "_main_menu_photo_file_id", return_value="tg-video:outdated_cover"):
+                        await app.dp.feed_update(app.bot, private_text(8891, "🏠 Меню", fresh))
+                    assert [method.__api_method__ for method in calls] == ["sendRichMessage", "sendVideo", "sendMessage"]
+                    assert "Proxima Hub" in calls[-1].text and (app.BTN_HUB_OFFERS, "hub:traffic") in current_keyboard()
+                    reject_rich = reject_video = False
+
+                    calls.clear()
+                    with patch.object(app, "_interface_image_photo_file_id", return_value=None):
+                        await app.dp.feed_update(app.bot, private_text(8892, app.BTN_HUB_OFFERS, fresh))
+                        assert [method.__api_method__ for method in calls] == ["sendMessage"]
+                        assert ("⌂ Главная", "hub:main") in current_keyboard()
+                        calls.clear()
+                        inline = callback(8893, "hub:traffic", fresh)
+                        query = inline.callback_query
+                        inline = inline.model_copy(update={"callback_query": query.model_copy(update={
+                            "message": query.message.model_copy(update={"message_id": 90}),
+                        })})
+                        await app.dp.feed_update(app.bot, inline)
+                        edits = [method.message_id for method in calls if method.__api_method__ == "editMessageText"]
+                        assert edits == [90]
+
+                    reader = app._load_hub_worker(u_5001.id)
+                    app.set_ui_state(reader.id, {"chat_id": u_5001.id, "last_message_id": 190})
+                    with patch.object(app, "_dispatch_soft_action", AsyncMock(wraps=real_action)) as reply_actions:
+                        await app.dp.feed_update(app.bot, private_text(8894, app.BTN_HUB_TIKTOK, u_5001))
+                        opened = [call for call in reply_actions.await_args_list if call.args[0] == "open_home"]
+                        assert len(opened) == 1 and "message_id" not in opened[0].args[1]
+                        assert app.get_ui_state(reader.id)["last_message_id"] != 190
+
+                latest = {"traffic": 16, "soft": 16}
+
+                def sample_notices(uid, page=0, *, offset=None, notice_id=None, through_id=None):
+                    offset = offset or page * 8
+                    end = min(latest["traffic"], through_id) if through_id is not None else latest["traffic"]
+                    return [
+                        {"id": index, "category": "offer_test", "status": "sent", "text": f"Оффер {index}",
+                         "created_at": index * 20, "parse_mode": None}
+                        for index in range(end - offset, max(end - offset - 9, 0), -1)
+                    ]
+
+                async def sample_soft(uid, *, offset=0, page=0, mark=False, notice_id=None, through_id=None):
+                    end = min(latest["soft"], through_id) if through_id is not None else latest["soft"]
+                    return {"notices": [
+                        {"id": index, "category": "order_done", "status": "sent", "headline": f"Заказ {index}",
+                         "created_at": index * 20 + 10, "seen_at": None}
+                        for index in range(end - offset, max(end - offset - 9, 0), -1)
+                    ]}
+
+                def notice_page(markup):
+                    return [(b.text, b.callback_data) for row in markup.inline_keyboard for b in row]
+
+                reader = app._load_hub_worker(5001)
+                with (patch.object(app, "_traffic_notices", side_effect=sample_notices),
+                      patch.object(app, "_fetch_soft_notifications", AsyncMock(side_effect=sample_soft)) as soft_notices):
+                    _, first_page = await app._hub_notice_view(reader, "all")
+                    next_route = next(route for title, route in notice_page(first_page) if title == "Далее ›")
+                    refresh_route = next(route for title, route in notice_page(first_page) if title == "↻ Обновить")
+                    latest.update(traffic=18, soft=19)
+                    _, second_page = await app._hub_notice_view(reader, next_route.removeprefix("hub:n:"))
+                    previous_route = next(route for title, route in notice_page(second_page) if title == "‹ Назад")
+                    _, previous_page = await app._hub_notice_view(reader, previous_route.removeprefix("hub:n:"))
+                    def items(markup):
+                        return [route for _, route in notice_page(markup) if "-item:" in route]
+                    assert items(previous_page) == items(first_page)
+                    assert set(items(first_page)).isdisjoint(items(second_page))
+                    assert sorted(int(route.rsplit(":", 1)[1]) for route in items(second_page)) == [9, 9, 10, 10, 11, 11, 12, 12]
+                    _, refreshed_page = await app._hub_notice_view(reader, refresh_route.removeprefix("hub:n:"))
+                    assert "hub:n:soft-item:19" in items(refreshed_page)
+                    assert "hub:n:traffic-item:18" in items(refreshed_page)
+                    for source in ("traffic", "soft"):
+                        _, initial = await app._hub_notice_view(reader, source + ":0")
+                        next_tab_page = next(route for title, route in notice_page(initial) if title == "Далее ›")
+                        latest[source] += 1
+                        _, next_tab = await app._hub_notice_view(reader, next_tab_page.removeprefix("hub:n:"))
+                        assert set(items(initial)).isdisjoint(items(next_tab))
+                    soft_notices.reset_mock()
+                    await app._hub_notice_view(reader, "read:traffic", return_route="hub:n:traffic:0")
+                    soft_notices.assert_not_awaited()
 
             asyncio.run(run())
         finally:
@@ -521,7 +1064,7 @@ def main() -> int:
             except Exception:
                 pass
 
-    print("OK: Cross-process Proxima Hub E2E verification passed (health, auth, concurrency, inbox, replay, downtime & restart)")
+    print("OK: Cross-process Hub verification passed (routing, payout, broadcast, inbox, replay, downtime & restart)")
     return 0
 
 

@@ -14,6 +14,8 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNot
 from aiogram.methods import TelegramMethod
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from hub_navigation import is_back, readable
+
 LOG = logging.getLogger(__name__)
 _USE_FALLBACK_MARKUP = object()
 
@@ -96,9 +98,13 @@ def embedded_button(button: InlineKeyboardButton) -> str:
     if getattr(button, "disabled", None) is not None:
         attrs += ' type="disabled"'
     elif button.callback_data:
-        if len(button.callback_data.encode("utf-8")) > 64:
+        route = button.callback_data
+        length = len(route.encode("utf-8"))
+        if length > 64:
             raise ValueError("Callback exceeds Telegram's 64-byte limit")
-        attrs += f' type="callback_data" data="{esc(button.callback_data)}"'
+        if length <= 61 and is_back(button.text) and readable(route):
+            route = "hb:" + route
+        attrs += f' type="callback_data" data="{esc(route)}"'
     elif button.url and button.url.startswith(("https://", "http://", "tg://")):
         attrs += f' type="url" url="{esc(button.url)}"'
     elif button.copy_text:
@@ -222,6 +228,8 @@ def markdown_card(text, markup, *, sections: dict[str, str], actions=None, times
         content = legacy_html("\n".join(lines).strip())
         if name is None:
             first, rest = _split_heading(content)
+            while rest.startswith("<br>"):
+                rest = rest[4:]
             parts += [f"<h2>{first}</h2>", f"<p>{rest}</p>" if rest else "", button_rows(moved.get("main", []))]
             used.add("main")
         else:
@@ -243,35 +251,82 @@ def markdown_card(text, markup, *, sections: dict[str, str], actions=None, times
     return RichPanel(str(text), rich, markup=rich_markup)
 
 
-async def render(bot, worker, panel: RichPanel, markup, *, message=None, photo=None) -> bool:
+def is_video_cover(reference: str | None) -> bool:
+    """Return True when a saved visual reference represents a video or GIF animation."""
+    if not reference:
+        return False
+    from visual_media import split_reference
+
+    try:
+        kind, _ = split_reference(reference)
+    except ValueError:
+        return False
+    return kind in {"video", "animation"}
+
+
+def rich_cover_panel(
+    text,
+    markup=None,
+    *,
+    photo: str | None = None,
+    parse_mode: str | None = "Markdown",
+):
+    """Wrap Markdown screens with a video/GIF cover in RichPanel for inline Rich playback."""
+    if isinstance(text, RichPanel) or not is_video_cover(photo):
+        return text
+    if parse_mode in {None, "Markdown", "MARKDOWN"}:
+        return markdown_card(str(text), markup, sections={})
+    return text
+
+
+async def render(
+    bot,
+    worker,
+    panel: RichPanel,
+    markup,
+    *,
+    message=None,
+    photo=None,
+    new_message=False,
+    chat_id: int | None = None,
+    replace_message: tuple[int, int] | None = None,
+) -> bool:
     """Return False for an API rejection so the complete fallback can be shown.
 
     Network/time-out errors propagate: an uncertain send must not be duplicated.
     The previous panel is removed only after Telegram confirms the replacement.
     """
+    from visual_media import has_visual, split_reference
     from db import get_ui_state, set_ui_state
-    from visual_media import has_visual, input_media, split_reference
+
+    if not callable(bot):
+        return False
 
     # Preserve clickable plain URLs/usernames in offer descriptions and help.
     # Application IDs are already explicitly marked as code in the content.
     payload = {"html": panel.rich_html, "skip_entity_detection": False}
     rich_markup = markup if panel.rich_markup is _USE_FALLBACK_MARKUP else panel.rich_markup
     if photo:
-        kind, _file_id = split_reference(photo)
-        tag, media_kind = ("video", "video") if kind == "animation" else ("img", "photo")
-        media = input_media(photo, caption="", parse_mode=None).model_dump(exclude_none=True)
-        cover = f'<{tag} src="tg://{media_kind}?id=panel_cover"' + ("/>" if tag == "img" else "></video>")
-        payload["html"] = cover + payload["html"]
-        payload["media"] = [{"id": "panel_cover", "media": media}]
+        try:
+            kind, file_id = split_reference(photo)
+        except ValueError:
+            LOG.info("Invalid interface cover reference; rendering without a cover")
+        else:
+            tag, media_kind = ("video", "video") if kind in {"animation", "video"} else ("img", "photo")
+            cover = f'<{tag} src="tg://{media_kind}?id=panel_cover"' + ("/>" if tag == "img" else "></video>")
+            payload["html"] = cover + payload["html"]
+            payload["media"] = [{"id": "panel_cover", "media": {"type": kind, "media": file_id}}]
     if len(payload["html"].encode("utf-16-le")) // 2 > 32768:
         LOG.warning("Rich panel exceeds Telegram's size limit; using ordinary view")
         return False
-    state = get_ui_state(worker.id) if message is None else None
-    target = (
-        (message.chat.id, message.message_id) if message is not None else
-        (state["chat_id"], state["last_message_id"])
-        if state and state.get("chat_id") and state.get("last_message_id") else None
-    )
+    target = None
+    if not new_message:
+        if message is not None:
+            target = (message.chat.id, message.message_id)
+        else:
+            state = get_ui_state(worker.id)
+            if state and state.get("chat_id") and state.get("last_message_id"):
+                target = (state["chat_id"], state["last_message_id"])
     if target and not (message is not None and has_visual(message)):
         try:
             await bot(EditRichMessage(
@@ -285,23 +340,26 @@ async def render(bot, worker, panel: RichPanel, markup, *, message=None, photo=N
             if "message is not modified" in reason:
                 set_ui_state(worker.id, {"chat_id": target[0], "last_message_id": target[1]})
                 return True
-            if not any(word in reason for word in ("not a rich", "no text", "can't be edited", "not found", "message_id_invalid")):
+            if not any(word in reason for word in ("not a rich", "no text", "can't be edited", "not found", "message_id_invalid", "media")):
                 LOG.info("Rich edit rejected; using ordinary view: %s", exc)
                 return False
     try:
+        target_chat_id = target[0] if target else (chat_id if chat_id is not None else worker.tg_id)
         sent = await bot(SendRichMessage(
-            chat_id=target[0] if target else worker.tg_id,
+            chat_id=target_chat_id,
             rich_message=payload, reply_markup=rich_markup,
         ))
     except (TelegramBadRequest, TelegramNotFound) as exc:
         LOG.info("Rich send rejected; using ordinary view: %s", exc)
         return False
-    set_ui_state(worker.id, {"chat_id": sent.chat.id, "last_message_id": sent.message_id})
-    if target and target != (sent.chat.id, sent.message_id):
-        try:
-            await bot.delete_message(chat_id=target[0], message_id=target[1])
-        except (TelegramAPIError, OSError, TimeoutError):
-            # Delivery and the new panel pointer are already confirmed. A
-            # cleanup failure must not turn success into an apparent send error.
-            LOG.debug("Previous panel could not be removed")
+    if getattr(sent, "chat", None) is not None and getattr(sent, "message_id", None) is not None:
+        set_ui_state(worker.id, {"chat_id": sent.chat.id, "last_message_id": sent.message_id})
+        previous = target or replace_message
+        if previous and previous != (sent.chat.id, sent.message_id):
+            try:
+                await bot.delete_message(chat_id=previous[0], message_id=previous[1])
+            except (TelegramAPIError, OSError, TimeoutError):
+                # Delivery and the new panel pointer are already confirmed. A
+                # cleanup failure must not turn success into an apparent send error.
+                LOG.debug("Previous panel could not be removed")
     return True

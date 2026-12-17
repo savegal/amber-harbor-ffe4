@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from unittest.mock import MagicMock, patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,7 +33,7 @@ def main() -> int:
     )
     assert zero_rows[0] == [("▣ Офферы", "offers")]
     assert zero_rows[1] == [("▤ Моя статистика", "my_stats")]
-    assert zero_rows[2] == [("≡ История", "history"), ("₽ Выплата", "payout")]
+    assert zero_rows[2] == [("≡ История", "history"), ("₽ Выплата", "payout:traffic")]
     assert zero_rows[3] == [("◎ Профиль", "profile")]
 
     one_rows = _rows(
@@ -41,11 +42,13 @@ def main() -> int:
             show_project_top=True,
             active_offers_count=1,
             active_offer_id=47,
+            active_offer_title="Alpha",
         )
     )
-    assert one_rows[0] == [("→ Открыть текущий оффер", "offer_open:47:from:menu")]
+    assert one_rows[0] == [("→ Alpha", "offer_open:47:from:menu")]
     assert one_rows[3] == [("◎ Профиль", "profile"), ("✦ Топ", "project_top")]
-    assert one_rows[4] == [("≋ Админ-панель", "admin")]
+    assert one_rows[4] == [("◈ Бот-воронка", "fb:home")]
+    assert one_rows[5] == [("≋ Админ-панель", "admin")]
 
     many_rows = _rows(
         kb_main(
@@ -62,16 +65,23 @@ def main() -> int:
         app._main_menu_offer_state = lambda: (1, 47)
         app._project_top_is_enabled = lambda: True
         worker = SimpleNamespace(tg_id=987654321, display_name="Тест_Трафер", username="tester")
-        text, markup = app._main_menu_view(worker)
+        database = MagicMock()
+        database.__enter__.return_value.get.return_value = SimpleNamespace(
+            title="Alpha", is_open=True, billing_basis="join_request",
+        )
+        with patch.object(app, "session", return_value=database), \
+                patch.object(app, "_worker_offer_display_rate_cents", return_value=250):
+            text, markup = app._main_menu_view(worker)
     finally:
         app._main_menu_offer_state = original_offer_state
         app._project_top_is_enabled = original_top_setting
 
-    assert text.startswith("◉ *Proxima Bot*\n\n")
-    assert "Привет, *Тест\\_Трафер*!" in text
+    assert text.startswith("*💼 Офферы и доход*\n\n")
+    assert "Тест" not in text
+    assert "2.5 ₽ за заявку" in text
     assert "▣ Открытых офферов: *1*" in text
     assert "Выбери раздел ниже." in text
-    assert _rows(markup)[0] == [("→ Открыть текущий оффер", "offer_open:47:from:menu")]
+    assert _rows(markup)[0] == [("→ Alpha", "offer_open:47:from:menu")]
 
     print("OK: main-menu redesign checks passed")
     return 0

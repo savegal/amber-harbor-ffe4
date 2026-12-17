@@ -36,9 +36,11 @@ def owner_keyboard(rows):
 def control_panel(snapshot):
     states = snapshot["states"]
     attention = int(states.get("attention", 0))
+    traffers_enabled = snapshot.get("traffers_enabled", True)
     text = (
         "🎛 <b>Управление автоответчиками</b>\n"
-        f"Трафферов в разделе: <b>{number(snapshot['participants'])}</b>\n\n"
+        f"Трафферов в разделе: <b>{number(snapshot['participants'])}</b>\n"
+        f"Доступ трафферам: <b>{'● включён' if traffers_enabled else '○ отключён (только владелец)'}</b>\n\n"
         "<b>🔌 Рабочие аккаунты</b>\n"
         f"● Работают <b>{number(states.get('running'))}</b> · ‖ На паузе <b>{number(states.get('paused'))}</b>\n"
         f"⚠ Требуют внимания <b>{number(attention)}</b>\n"

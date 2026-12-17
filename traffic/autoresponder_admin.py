@@ -671,6 +671,12 @@ async def action(c: CallbackQuery, state: FSMContext):
             if command == "filters":
                 return await user_filters(c.message, actor, form_data.get("ar_team_context"))
             if command == "help":
+                traffers_enabled = STORE.summary(actor).get("traffers_enabled", True)
+                toggle_button = (
+                    ("Ⅱ Отключить у трафферов", "ara:traffers_confirm:0")
+                    if traffers_enabled
+                    else ("▷ Включить у трафферов", "ara:traffers_set:1")
+                )
                 return await show(c.message, actor,
                     "ⓘ <b>Управление автоответчиками</b>\n\n"
                     "<b>1. Подключите команду</b>\nТраффер запрашивает разрешение в профиле → Автоответчик. "
@@ -681,8 +687,31 @@ async def action(c: CallbackQuery, state: FSMContext):
                     "<b>4. Следите за результатом</b>\nВ истории есть получатели, результат каждой попытки и CSV. "
                     "«Нет подтверждения» означает, что пост мог дойти; автоматического повтора нет.\n\n"
                     "Эти инструменты управления доступны только владельцу.",
-                    keyboard([[("◎ Трафферы", "ara:users:all:0"), ("▷ Рассылки", "arc:home")],
+                    keyboard([[toggle_button],
+                              [("◎ Трафферы", "ara:users:all:0"), ("▷ Рассылки", "arc:home")],
                               [("← Управление", "ara:home")]]))
+            if command == "traffers_confirm" and len(parts) == 3 and parts[2] == "0":
+                if not STORE.summary(actor).get("traffers_enabled", True):
+                    return await home(c.message, actor)
+                return await show(
+                    c.message,
+                    actor,
+                    "Ⅱ <b>Отключить автоответчик для трафферов?</b>\n\n"
+                    "Разделы и инструкции автоответчика полностью скроются у всех трафферов, "
+                    "подключённые аккаунты трафферов остановятся и будут заблокированы для работы с ботом.\n\n"
+                    "У владельца автоответчик и центр управления продолжат работать.",
+                    keyboard([
+                        [("Ⅱ Да, отключить", "ara:traffers_set:0")],
+                        [("← Управление", "ara:home")],
+                    ]),
+                )
+            if command == "traffers_set" and len(parts) == 3 and parts[2] in {"0", "1"}:
+                await run_db(
+                    AUTOMATION.repo.set_traffers_autoresponder_enabled,
+                    actor,
+                    parts[2] == "1",
+                )
+                return await home(c.message, actor)
             if command == "users":
                 return await users(c.message, actor, parts[2], int(parts[3]), state=state)
             if command == "found":

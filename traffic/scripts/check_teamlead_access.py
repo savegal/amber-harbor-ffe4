@@ -153,6 +153,9 @@ def main() -> int:
     assert required_permission_for_callback("ca:project:7") == "channel_admins.view"
     assert required_permission_for_callback("adm_future_dangerous_action") == OWNER_ONLY
     assert required_permission_for_callback("tl:o:7") == OWNER_ONLY
+    assert required_permission_for_callback("adm_wr:7:pg:3") == "workers.view"
+    assert required_permission_for_callback("adm_soft_controls:7:pg:3") == OWNER_ONLY
+    assert required_permission_for_callback("adm_link_perm_edit:7:ar:pg:3") == "links.manage"
     assert required_permission_for_state("AdminWorkerRateFlow:price") == "workers.rates"
     assert required_permission_for_state("AdminLeadCountCorrectionFlow:count") == "offers.leads_adjust"
     assert required_permission_for_state("AdminNotifierTokenFlow:token") == OWNER_ONLY
@@ -707,7 +710,7 @@ def main() -> int:
             source_page=2,
         )
         assert "Шаблон изменяет только черновик" in overview_text
-        assert "Proxima Bot" in overview_text
+        assert app.BRAND_HEADER in overview_text
         assert "Шаг *1 из 3*" in overview_text
         assert "●" in overview_text and "○" in overview_text
         assert "Изменения в черновике" in overview_text
@@ -721,7 +724,7 @@ def main() -> int:
             "offers",
         )
         assert group_view is not None
-        assert "Proxima Bot" in group_view[0]
+        assert app.BRAND_HEADER in group_view[0]
         assert "Шаг *2 из 3*" in group_view[0]
         assert "✓ *Остановка офферов*" in group_view[0]
         assert "⊘ *Удаление офферов*" in group_view[0]
@@ -730,7 +733,7 @@ def main() -> int:
             frozenset({"offers.view", "offers.stop"}),
         )
         assert "Итоговая матрица" in review_text
-        assert "Proxima Bot" in review_text
+        assert app.BRAND_HEADER in review_text
         assert "Шаг *3 из 3*" in review_text
         assert "• ✓ Остановка офферов" in review_text
         assert "• ⊘ Удаление офферов" in review_text
@@ -746,7 +749,7 @@ def main() -> int:
             **snapshot,
             "revision": 4,
         })
-        assert "Proxima Bot" in revoke_text
+        assert app.BRAND_HEADER in revoke_text
         assert "Отзыв роли тимлида" in revoke_text
         assert "не удаляются" in revoke_text
         assert any(callback == "tl:xa:77:4" for _label, callback in _buttons(revoke_markup))
@@ -754,12 +757,12 @@ def main() -> int:
             frozenset({"offers.view", "offers.stop"}),
             was_active=False,
         )
-        assert "Proxima Bot" in access_notice
+        assert app.BRAND_HEADER in access_notice
         assert "Ты назначен тимлидом" in access_notice
         assert "Доступны разделы" in access_notice
         assert len(access_notice.encode("utf-16-le")) // 2 <= 4096
         revoked_notice = app._teamlead_revoked_notification_text()
-        assert "Proxima Bot" in revoked_notice
+        assert app.BRAND_HEADER in revoked_notice
         assert "Обычный профиль траффера" in revoked_notice
         original_offer_state = app._main_menu_offer_state
         original_is_owner = app.is_owner

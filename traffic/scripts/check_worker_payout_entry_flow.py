@@ -43,6 +43,9 @@ class FakeState:
         self.data.clear()
         self.current_state = None
 
+    async def get_state(self):
+        return getattr(self.current_state, "state", self.current_state)
+
     async def get_data(self):
         return dict(self.data)
 
@@ -252,14 +255,14 @@ def main() -> int:
         original_session = app.session
         original_get_worker = app.get_or_create_worker
         original_edit_panel = app.edit_panel
-        original_notify_admins = app.notify_admins
+        original_deliver_admin_notifications = app._deliver_admin_notification_ids
         original_is_admin = app.is_admin
         original_deliver_notification = app._deliver_worker_notification
         try:
             app.session = lambda: Session()
             app.get_or_create_worker = lambda tg_id, *_args, **_kwargs: workers[int(tg_id)]
             app.edit_panel = capture_edit
-            app.notify_admins = notify_one
+            app._deliver_admin_notification_ids = notify_one
 
             # Main-menu entry starts with a clean selection and returns home.
             main_state = FakeState({"stale": True})
@@ -376,13 +379,14 @@ def main() -> int:
                 "total": correction_total,
                 "preview_text": correction_preview,
                 "preview_signature": signature,
+                "payout_preview_id": "correction-check",
                 "payout_return_callback": app._history_offer_callback(
                     ids["correction_offer"], history_page=1, detail_page=0
                 ),
             })
             asyncio.run(
                 app.payout_send(
-                    FakeCallback(workers[71003], "pyt_send"),
+                    FakeCallback(workers[71003], "pyt_send:correction-check"),
                     correction_state,
                 )
             )
@@ -457,7 +461,7 @@ def main() -> int:
             app.session = original_session
             app.get_or_create_worker = original_get_worker
             app.edit_panel = original_edit_panel
-            app.notify_admins = original_notify_admins
+            app._deliver_admin_notification_ids = original_deliver_admin_notifications
             app.is_admin = original_is_admin
             app._deliver_worker_notification = original_deliver_notification
             engine.dispose()

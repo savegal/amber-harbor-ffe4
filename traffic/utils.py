@@ -5,6 +5,7 @@ import re
 import logging
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from aiogram.exceptions import TelegramBadRequest, TelegramNotFound
 from sqlalchemy import select
 import base58
 
@@ -358,6 +359,10 @@ def _is_message_not_modified_error(exc: Exception) -> bool:
     return "message is not modified" in msg
 
 
+def _is_non_text_panel_error(exc: Exception) -> bool:
+    return isinstance(exc, TelegramBadRequest) and "there is no text in the message" in exc.message.casefold()
+
+
 def is_tg_user_button_error(exc: Exception) -> bool:
     """Return True when Telegram rejects an inline tg://user?id= URL button."""
     msg = str(exc or "").strip().lower().removeprefix("bad request: ").strip().replace(" ", "_")
@@ -531,8 +536,10 @@ async def _edit_photo_panel(
     reply_markup=None,
     parse_mode: str = "Markdown",
     message=None,
+    *,
+    new_message: bool = False,
 ) -> bool:
-    """Render a reusable photo panel; return False after falling back to text."""
+    """Render a cover panel or its text fallback."""
     from db import get_ui_state, set_ui_state
 
     # Telegram captions are shorter than ordinary messages. Never silently cut
@@ -541,16 +548,11 @@ async def _edit_photo_panel(
         logging.info(
             "Photo panel omitted because its full text does not fit a Telegram caption"
         )
-        await edit_panel(
-            bot,
-            worker,
-            text,
-            reply_markup=reply_markup,
-            parse_mode=parse_mode,
-            message=message,
-            photo=None,
+        result = await edit_panel(
+            bot, worker, text, reply_markup=reply_markup, parse_mode=parse_mode,
+            message=message, new_message=new_message,
         )
-        return False
+        return result is not False
 
     def _remember_panel(chat_id: int, message_id: int) -> None:
         set_ui_state(worker.id, {
@@ -578,7 +580,7 @@ async def _edit_photo_panel(
                 )
                 _remember_panel(*current_target)
                 return True
-            except Exception as exc:
+            except (TelegramBadRequest, TelegramNotFound, ValueError) as exc:
                 if _is_message_not_modified_error(exc):
                     _remember_panel(*current_target)
                     return True
@@ -592,7 +594,7 @@ async def _edit_photo_panel(
     # A callback must update the message whose button was pressed. A saved
     # panel can point to an older photo (for example after a fresh /start),
     # and editing that photo makes the current button appear unresponsive.
-    ui_state = get_ui_state(worker.id) if current_target is None else None
+    ui_state = get_ui_state(worker.id) if current_target is None and not new_message else None
     saved_target: tuple[int, int] | None = None
     if ui_state and ui_state.get("last_message_id") and ui_state.get("chat_id"):
         saved_target = (int(ui_state["chat_id"]), int(ui_state["last_message_id"]))
@@ -610,7 +612,7 @@ async def _edit_photo_panel(
                 )
                 _remember_panel(*saved_target)
                 return True
-            except Exception as exc:
+            except (TelegramBadRequest, TelegramNotFound, ValueError) as exc:
                 if _is_message_not_modified_error(exc):
                     _remember_panel(*saved_target)
                     return True
@@ -631,26 +633,18 @@ async def _edit_photo_panel(
             reply_markup=reply_markup,
             parse_mode=parse_mode,
         )
-        _remember_panel(sent.chat.id, sent.message_id)
-        stale_target = current_target or saved_target
-        if stale_target and stale_target != (int(sent.chat.id), int(sent.message_id)):
-            await _delete_message_quietly(bot, *stale_target)
-        return True
-    except Exception:
-        logging.warning(
-            "Photo panel could not be displayed; falling back to a text panel",
-            exc_info=True,
+    except (TelegramBadRequest, TelegramNotFound, ValueError) as exc:
+        logging.info("Interface cover rejected; rendering the text panel: %s", exc)
+        result = await edit_panel(
+            bot, worker, text, reply_markup=reply_markup, parse_mode=parse_mode,
+            message=message, new_message=new_message,
         )
-        await edit_panel(
-            bot,
-            worker,
-            text,
-            reply_markup=reply_markup,
-            parse_mode=parse_mode,
-            message=message,
-            photo=None,
-        )
-        return False
+        return result is not False
+    _remember_panel(sent.chat.id, sent.message_id)
+    stale_target = current_target or saved_target
+    if stale_target and stale_target != (int(sent.chat.id), int(sent.message_id)):
+        await _delete_message_quietly(bot, *stale_target)
+    return True
 
 
 async def edit_panel(
@@ -663,6 +657,8 @@ async def edit_panel(
     photo: str | None = None,
     fallback_reply_markup=None,
     fallback_text: str | None = None,
+    *,
+    new_message: bool = False,
 ):
     """Ð ÐµÐ´Ð°ÐºÑ‚Ð¸Ñ€ÑƒÐµÑ‚ Ð¿Ð°Ð½ÐµÐ»ÑŒ ÑÐ¾Ð¾Ð±Ñ‰ÐµÐ½Ð¸Ñ Ð´Ð»Ñ Ñ€Ð°Ð±Ð¾Ñ‚Ð½Ð¸ÐºÐ°.
     
@@ -674,10 +670,13 @@ async def edit_panel(
         parse_mode: Parse mode (HTML or Markdown)
         message: Optional Message object from callback query - ÐµÑÐ»Ð¸ Ð¿ÐµÑ€ÐµÐ´Ð°Ð½, Ñ€ÐµÐ´Ð°ÐºÑ‚Ð¸Ñ€ÑƒÐµÑ‚ ÐµÐ³Ð¾ Ð½Ð°Ð¿Ñ€ÑÐ¼ÑƒÑŽ
     """
-    from rich_ui import RichPanel, render
+    from rich_ui import RichPanel, render, rich_cover_panel
 
+    if new_message:
+        message = None
+    text = rich_cover_panel(text, reply_markup, photo=photo, parse_mode=parse_mode)
     if isinstance(text, RichPanel):
-        if await render(bot, worker, text, reply_markup, message=message, photo=photo):
+        if await render(bot, worker, text, reply_markup, message=message, photo=photo, new_message=new_message):
             return
         text = str(text)
 
@@ -690,6 +689,7 @@ async def edit_panel(
             reply_markup=reply_markup,
             parse_mode=parse_mode,
             message=message,
+            new_message=new_message,
         )
 
     try:
@@ -739,39 +739,33 @@ async def edit_panel(
                 )
                 _remember_panel(message.chat.id, message.message_id)
                 return
-            except Exception as e:
+            except (TelegramBadRequest, TelegramNotFound) as e:
                 if _is_message_not_modified_error(e):
                     _remember_panel(message.chat.id, message.message_id)
                     return
-                logging.warning(
-                    "edit_panel failed to edit current message chat_id=%s message_id=%s",
-                    getattr(getattr(message, "chat", None), "id", None),
-                    getattr(message, "message_id", None),
-                    exc_info=True,
-                )
-                try:
-                    sent = await _safe_send_message(
-                        bot,
-                        message.chat.id,
-                        text,
-                        reply_markup=reply_markup,
-                        fallback_reply_markup=fallback_reply_markup,
-                        fallback_text=fallback_text,
-                        parse_mode=parse_mode,
-                        disable_web_page_preview=True,
-                    )
-                    _remember_panel(sent.chat.id, sent.message_id)
-                    await _delete_message_quietly(
-                        bot,
+                if not _is_non_text_panel_error(e):
+                    logging.warning(
+                        "edit_panel failed to edit current message chat_id=%s message_id=%s",
                         getattr(getattr(message, "chat", None), "id", None),
                         getattr(message, "message_id", None),
+                        exc_info=True,
                     )
-                    return
-                except Exception:
-                    logging.warning("edit_panel failed to send recovery message to current chat", exc_info=True)
+                sent = await _safe_send_message(
+                    bot,
+                    message.chat.id,
+                    text,
+                    reply_markup=reply_markup,
+                    fallback_reply_markup=fallback_reply_markup,
+                    fallback_text=fallback_text,
+                    parse_mode=parse_mode,
+                    disable_web_page_preview=True,
+                )
+                _remember_panel(sent.chat.id, sent.message_id)
+                await _delete_message_quietly(bot, message.chat.id, message.message_id)
+                return
 
         # Если есть сохранённая панель, пробуем обновить её.
-        ui_state = get_ui_state(worker.id)
+        ui_state = None if new_message else get_ui_state(worker.id)
         if ui_state and ui_state.get("last_message_id") and ui_state.get("chat_id"):
             try:
                 await _safe_edit_message(
@@ -786,15 +780,16 @@ async def edit_panel(
                     disable_web_page_preview=True,
                 )
                 return
-            except Exception as e:
+            except (TelegramBadRequest, TelegramNotFound) as e:
                 if _is_message_not_modified_error(e):
                     return
-                logging.warning(
-                    "edit_panel failed to edit saved panel chat_id=%s message_id=%s",
-                    ui_state.get("chat_id"),
-                    ui_state.get("last_message_id"),
-                    exc_info=True,
-                )
+                if not _is_non_text_panel_error(e):
+                    logging.warning(
+                        "edit_panel failed to edit saved panel chat_id=%s message_id=%s",
+                        ui_state.get("chat_id"),
+                        ui_state.get("last_message_id"),
+                        exc_info=True,
+                    )
 
         # Последний fallback: отправляем новое сообщение.
         msg = await _safe_send_message(
@@ -827,59 +822,65 @@ async def reset_panel(
     parse_mode: str = "Markdown",
     photo: str | None = None,
 ):
-    """Ð¡Ð±Ñ€Ð°ÑÑ‹Ð²Ð°ÐµÑ‚ Ð¿Ð°Ð½ÐµÐ»ÑŒ: ÑƒÐ´Ð°Ð»ÑÐµÑ‚ ÑÑ‚Ð°Ñ€Ð¾Ðµ ÑÐ¾Ð¾Ð±Ñ‰ÐµÐ½Ð¸Ðµ Ð¸ Ð¾Ñ‚Ð¿Ñ€Ð°Ð²Ð»ÑÐµÑ‚ Ð½Ð¾Ð²Ð¾Ðµ."""
+    """Replace the saved panel after Telegram confirms the new one."""
     try:
         from db import get_ui_state, set_ui_state
-        # ÐŸÐ¾Ð»ÑƒÑ‡Ð°ÐµÐ¼ ÑÑ‚Ð°Ñ€Ð¾Ðµ ÑÐ¾Ð¾Ð±Ñ‰ÐµÐ½Ð¸Ðµ
-        ui_state = get_ui_state(worker.id)
-        if ui_state and ui_state.get("last_message_id") and ui_state.get("chat_id"):
+        from rich_ui import RichPanel, render, rich_cover_panel
+
+        previous = get_ui_state(worker.id)
+        old_target = None
+        if previous and previous.get("chat_id") and previous.get("last_message_id"):
+            old_target = (previous["chat_id"], previous["last_message_id"])
+
+        panel = rich_cover_panel(text, reply_markup, photo=photo, parse_mode=parse_mode)
+        if isinstance(panel, RichPanel) and await render(
+            bot, worker, panel, reply_markup, photo=photo, new_message=True,
+            chat_id=int(chat_id), replace_message=old_target,
+        ):
+            return True
+
+        caption = str(panel)
+        use_cover = bool(photo) and len(caption.encode("utf-16-le")) // 2 <= TELEGRAM_CAPTION_MAX_UTF16_UNITS
+        if use_cover:
             try:
-                # ÐŸÑ‹Ñ‚Ð°ÐµÐ¼ÑÑ ÑƒÐ´Ð°Ð»Ð¸Ñ‚ÑŒ ÑÑ‚Ð°Ñ€Ð¾Ðµ ÑÐ¾Ð¾Ð±Ñ‰ÐµÐ½Ð¸Ðµ
-                await bot.delete_message(chat_id=ui_state["chat_id"], message_id=ui_state["last_message_id"])
-            except Exception:
-                pass  # Ð˜Ð³Ð½Ð¾Ñ€Ð¸Ñ€ÑƒÐµÐ¼ Ð¾ÑˆÐ¸Ð±ÐºÐ¸ ÑƒÐ´Ð°Ð»ÐµÐ½Ð¸Ñ
-        
-        # ÐžÑ‚Ð¿Ñ€Ð°Ð²Ð»ÑÐµÐ¼ Ð½Ð¾Ð²Ð¾Ðµ ÑÐ¾Ð¾Ð±Ñ‰ÐµÐ½Ð¸Ðµ
-        if photo:
-            try:
-                msg = await _safe_send_photo(
-                    bot,
-                    chat_id,
-                    photo,
-                    text,
-                    reply_markup=reply_markup,
-                    parse_mode=parse_mode,
+                sent = await _safe_send_photo(
+                    bot, chat_id, photo, caption, reply_markup=reply_markup, parse_mode=parse_mode,
                 )
-            except Exception:
-                logging.warning(
-                    "reset_panel could not display a photo; falling back to text",
-                    exc_info=True,
-                )
-                msg = await _safe_send_message(
-                    bot,
-                    chat_id,
-                    text,
-                    reply_markup=reply_markup,
-                    parse_mode=parse_mode,
-                    disable_web_page_preview=True,
-                )
-        else:
-            msg = await _safe_send_message(bot, chat_id,
-                text,
-                reply_markup=reply_markup,
-                parse_mode=parse_mode,
-                disable_web_page_preview=True
+            except (TelegramBadRequest, TelegramNotFound, ValueError):
+                logging.info("Reset cover rejected; using the text panel")
+                use_cover = False
+        if not use_cover:
+            sent = await _safe_send_message(
+                bot, chat_id, caption, reply_markup=reply_markup, parse_mode=parse_mode,
+                disable_web_page_preview=True,
             )
-        
-        # Ð¡Ð¾Ñ…Ñ€Ð°Ð½ÑÐµÐ¼ Ð¸Ð½Ñ„Ð¾Ñ€Ð¼Ð°Ñ†Ð¸ÑŽ Ð¾ Ð½Ð¾Ð²Ð¾Ð¼ ÑÐ¾Ð¾Ð±Ñ‰ÐµÐ½Ð¸Ð¸
-        set_ui_state(worker.id, {
-            "last_message_id": msg.message_id,
-            "chat_id": msg.chat.id,
-        })
-    except Exception as e:
-        logging.error(f"Error in reset_panel: {e}")
-        # Fallback: Ð¿Ñ€Ð¾ÑÑ‚Ð¾ Ð¾Ñ‚Ð¿Ñ€Ð°Ð²Ð»ÑÐµÐ¼ ÑÐ¾Ð¾Ð±Ñ‰ÐµÐ½Ð¸Ðµ
-        try:
-            await _safe_send_message(bot, chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode, disable_web_page_preview=True)
-        except Exception:
-            pass
+
+        new_target = (sent.chat.id, sent.message_id)
+        set_ui_state(worker.id, {"chat_id": new_target[0], "last_message_id": new_target[1]})
+        if old_target and old_target != new_target:
+            await _delete_message_quietly(bot, *old_target)
+        return True
+    except Exception:
+        logging.warning("Could not reset the Telegram panel", exc_info=True)
+        return False
+
+
+def dump_telegram_json(model, *, by_alias: bool = True) -> dict:
+    """Serialize an Aiogram model to JSON-safe dicts, omitting Default sentinels."""
+    from aiogram.client.default import Default
+
+    def _fallback(value):
+        if isinstance(value, Default):
+            return None
+        raise TypeError(f"Unable to serialize unknown type: {type(value)}")
+
+    def _strip_none(value):
+        if isinstance(value, dict):
+            return {k: _strip_none(v) for k, v in value.items() if v is not None}
+        if isinstance(value, list):
+            return [_strip_none(v) for v in value if v is not None]
+        return value
+
+    return _strip_none(model.model_dump(
+        mode="json", by_alias=by_alias, exclude_none=True, fallback=_fallback,
+    ))

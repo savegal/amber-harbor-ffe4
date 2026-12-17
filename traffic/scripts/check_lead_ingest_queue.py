@@ -8,7 +8,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sqlalchemy import create_engine, select, update
+from concurrent.futures import ThreadPoolExecutor
+import sqlite3
+from unittest.mock import patch
+from sqlalchemy import create_engine, event, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -164,6 +168,99 @@ def main() -> int:
             finally:
                 healthcheck_module.engine = original_health_engine
                 healthcheck_module.RUNTIME_HEARTBEAT_PATH = original_heartbeat_path
+
+            # Concurrent SQLite WAL threads must serialize cleanly without
+            # SHARED -> RESERVED snapshot deadlocks, and lock errors inside
+            # finalize_request_tx must trigger a clean rollback + retry.
+            wal_engine = create_engine(
+                f"sqlite:///{Path(temp_dir) / 'lead_inbox_wal.sqlite3'}",
+                connect_args={"timeout": 30.0, "check_same_thread": False},
+                future=True,
+            )
+
+            @event.listens_for(wal_engine, "connect")
+            def _wal_pragmas(dbapi_conn, _record):
+                cur = dbapi_conn.cursor()
+                cur.execute("PRAGMA journal_mode=WAL")
+                cur.execute("PRAGMA synchronous=FULL")
+                cur.execute("PRAGMA busy_timeout=30000")
+                cur.close()
+
+            WalSession = sessionmaker(bind=wal_engine, autoflush=False, expire_on_commit=False)
+            Base.metadata.create_all(wal_engine)
+            app.session = lambda: WalSession()
+            try:
+                def _ingest_and_complete(idx: int) -> None:
+                    ev_id, created = app._enqueue_lead_ingest_once_sync(
+                        channel_id, f"https://t.me/+W{idx}", f"W{idx}", 1000 + idx,
+                        base_time + timedelta(seconds=idx), "ru",
+                    )
+                    assert created is True
+                    with WalSession() as ws:
+                        row = ws.get(LeadIngestEvent, ev_id)
+                        row.status = "processing"
+                        ws.commit()
+                    app._complete_lead_ingest_sync(ev_id)
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = [pool.submit(_ingest_and_complete, idx) for idx in range(12)]
+                    for fut in futures:
+                        fut.result()
+
+                flaky_id, _ = app._enqueue_lead_ingest_once_sync(
+                    channel_id, "https://t.me/+FLAKY", "FLAKY", 2001, base_time + timedelta(seconds=30), "ru"
+                )
+                with WalSession() as ws:
+                    ws.get(LeadIngestEvent, flaky_id).status = "processing"
+                    ws.commit()
+
+                real_finalize = app._channel_admins.finalize_request_tx
+                attempts = {"count": 0}
+
+                def _flaky_finalize(s, ev_id, offer_id=None):
+                    attempts["count"] += 1
+                    if attempts["count"] == 1:
+                        raise OperationalError(
+                            "UPDATE channel_traffic_events", {},
+                            sqlite3.OperationalError("database is locked"),
+                        )
+                    return real_finalize(s, ev_id, offer_id)
+
+                with patch.object(app._channel_admins, "finalize_request_tx", side_effect=_flaky_finalize):
+                    app._complete_lead_ingest_sync(flaky_id)
+                assert attempts["count"] == 2
+                with WalSession() as ws:
+                    assert ws.get(LeadIngestEvent, flaky_id).status == "done"
+
+                import db
+                import hub_forward_store as receipts
+
+                with WalSession.begin() as ws:
+                    ws.add(db.HubPrivateUpdate(bot_id=1, update_id=2, chat_id=3,
+                                               status="running", payload="encrypted"))
+                begin_write = receipts.begin_sqlite_immediate
+                begin_attempts = 0
+
+                def begin_with_temporary_lock(s):
+                    nonlocal begin_attempts
+                    begin_attempts += 1
+                    if begin_attempts == 1:
+                        raise OperationalError(
+                            "BEGIN IMMEDIATE", {}, sqlite3.OperationalError("database is locked"),
+                        )
+                    begin_write(s)
+
+                with (
+                    patch.object(receipts, "session", WalSession),
+                    patch.object(receipts, "begin_sqlite_immediate", side_effect=begin_with_temporary_lock),
+                ):
+                    receipts.finish_private_update(1, 2)
+                    assert begin_attempts == 2
+                with WalSession() as ws:
+                    receipt = ws.get(db.HubPrivateUpdate, (1, 2))
+                    assert receipt.status == "done" and receipt.payload is None
+            finally:
+                wal_engine.dispose()
         finally:
             app.session = original_session
             engine.dispose()

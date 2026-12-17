@@ -64,7 +64,7 @@ class ProxyTrafficMixin:
         personal = self.db.proxy_mode_for(target)=='personal'
         allowance = None if self.owner(target) or personal else free_proxy_allowance(stats,self.db.order_proxy_mode(target))
         remaining = max(0, allowance-(stats['used']-stats['personal'])) if allowance is not None else None
-        title = f'Трафик · {self._member_label(target)}' if uid != target else 'Мой трафик'
+        title = f'Расход прокси · {self._member_label(target)}' if uid != target else 'Расход прокси'
         if previous:
             values=[('Месяц',month),('Подтверждённый расход',used),
                 ('Точность замеров',metering_summary(coverage)),

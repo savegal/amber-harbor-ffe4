@@ -8,6 +8,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 import sys
+from unittest.mock import patch
+from aiogram.exceptions import TelegramBadRequest
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
@@ -217,7 +219,8 @@ def main() -> int:
             "my_stats:weeks:pg:0",
             "my_stats:months:pg:0",
             "my_stats:offers:pg:0",
-            "menu",
+            "my_stats:overview:refresh:0",
+            "hub:traffic",
         }.issubset(callbacks)
 
         days_callback = FakeCallback("my_stats_daily")
@@ -266,7 +269,7 @@ def main() -> int:
         _overview_rich, _overview_plain, markup = rendered[-1]
         app._build_worker_my_stats_snapshot = lambda *_args: _snapshot(total_leads=27)
         refresh_callback = FakeCallback(
-            "my_stats:overview:pg:0",
+            "my_stats:overview:refresh:0",
             reply_markup=markup,
         )
         asyncio.run(app.cb_my_stats_navigation(refresh_callback))
@@ -276,101 +279,69 @@ def main() -> int:
         assert refresh_callback.answers[-1][0] == ("Данные обновлены",)
 
         class CaptureBot:
-            def __init__(self, *, fail: bool = False):
-                self.fail = fail
-                self.method = None
+            def __init__(self, *, reject_rich: bool = False):
+                self.reject_rich = reject_rich
                 self.methods = []
 
             async def __call__(self, method):
                 self.methods.append(method)
-                if self.fail and isinstance(method, app._EditRichMessageText):
-                    raise RuntimeError("simulated old Bot API")
-                self.method = method
-                return SimpleNamespace(message_id=42) if isinstance(method, app._SendRichMessage) else None
+                if self.reject_rich:
+                    raise TelegramBadRequest(method=method, message="Rich formatting unavailable")
+                return SimpleNamespace(message_id=getattr(method, "message_id", 42),
+                                       chat=SimpleNamespace(id=1))
 
-            async def delete_message(self, _chat_id, _message_id):
+            async def edit_message_text(self, text, **data):
+                self.methods.append(("plain", text, data))
+                return SimpleNamespace(message_id=data["message_id"], chat=SimpleNamespace(id=1))
+
+            async def delete_message(self, **_):
                 return True
 
-        app._active_panels.clear()
-        first_open_bot = CaptureBot()
-        first_open_callback = FakeCallback()
-        first_open_callback.bot = first_open_bot
-        first_message_id = asyncio.run(original_rich_editor(
-            first_open_callback,
-            SimpleNamespace(id=77),
-            "<h2>Rich</h2>",
-            "<b>Fallback</b>",
-            markup,
-        ))
-        assert first_message_id == 42
-        assert len(first_open_bot.methods) == 1
-        assert isinstance(first_open_bot.method, app._SendRichMessage)
-        assert first_open_bot.method.rich_message["html"] == "<h2>Rich</h2>"
+        panel_state = {}
+        with (patch.object(app, "get_ui_state", side_effect=panel_state.get),
+              patch.object(db, "get_ui_state", side_effect=panel_state.get),
+              patch.object(db, "set_ui_state", side_effect=panel_state.__setitem__)):
+            app._active_panels.clear()
+            first_open_callback = FakeCallback()
+            first_open_callback.bot = CaptureBot()
+            first_message_id = asyncio.run(original_rich_editor(
+                first_open_callback, SimpleNamespace(id=77), "<h2>Rich</h2>", "<b>Fallback</b>", markup,
+            ))
+            assert first_message_id == 1
+            assert len(first_open_callback.bot.methods) == 1
+            assert first_open_callback.bot.methods[0].__api_method__ == "editMessageText"
+            assert first_open_callback.bot.methods[0].rich_message["html"] == "<h2>Rich</h2>"
 
-        app._active_panels[FakeUser.id] = {
-            "my_stats": app.PanelInfo(1, 1, {"native_rich": True})
-        }
-        native_bot = CaptureBot()
-        native_callback = FakeCallback()
-        native_callback.bot = native_bot
-        asyncio.run(original_rich_editor(
-            native_callback, SimpleNamespace(id=77), "<h2>Rich</h2>",
-            "<b>Fallback</b>", markup,
-        ))
-        assert native_bot.method is not None
-        assert isinstance(native_bot.method, app._EditRichMessageText)
-        assert native_bot.method.rich_message == {
-            "html": "<h2>Rich</h2>",
-            "skip_entity_detection": True,
-        }
+            fallback_callback = FakeCallback()
+            fallback_callback.bot = CaptureBot(reject_rich=True)
+            fallback_id = asyncio.run(original_rich_editor(
+                fallback_callback, SimpleNamespace(id=77), "<h2>Rich</h2>", "<b>Fallback</b>", markup,
+            ))
+            assert fallback_id == 1
+            assert fallback_callback.bot.methods[-1][:2] == ("plain", "<b>Fallback</b>")
 
-        fallback_calls: list[tuple[str, dict]] = []
+            photo_callback = FakeCallback()
+            photo_callback.message.photo = [object()]
+            photo_callback.bot = CaptureBot()
+            photo_id = asyncio.run(original_rich_editor(
+                photo_callback, SimpleNamespace(id=77), "<h2>Rich</h2>", "<b>Fallback</b>", markup,
+            ))
+            assert photo_id == 42
+            assert panel_state[77]["last_message_id"] == photo_id
+            assert photo_callback.bot.methods[0].__api_method__ == "sendRichMessage"
 
-        async def capture_fallback(_bot, _worker, text, _markup, **kwargs):
-            fallback_calls.append((text, kwargs))
-
-        app.edit_panel = capture_fallback
-        fallback_callback = FakeCallback()
-        fallback_callback.bot = CaptureBot(fail=True)
-        replacement_id = asyncio.run(original_rich_editor(
-            fallback_callback,
-            SimpleNamespace(id=77),
-            "<h2>Rich</h2>",
-            "<b>Fallback</b>",
-            markup,
-        ))
-        assert replacement_id == 42
-        assert isinstance(fallback_callback.bot.method, app._SendRichMessage)
-        assert fallback_callback.bot.method.rich_message["html"] == "<h2>Rich</h2>"
-        assert not fallback_calls
-
-        photo_callback = FakeCallback()
-        photo_callback.message.photo = [object()]
-        photo_callback.bot = CaptureBot()
-        photo_id = asyncio.run(original_rich_editor(
-            photo_callback, SimpleNamespace(id=77), "<h2>Rich</h2>",
-            "<b>Fallback</b>", markup,
-        ))
-        assert photo_id == 42
-        assert len(photo_callback.bot.methods) == 1
-        assert isinstance(photo_callback.bot.method, app._SendRichMessage)
-        assert not fallback_calls
-        app._active_panels.clear()
-
-        app._edit_worker_statistics_panel = original_rich_editor
-        whole_flow_bot = CaptureBot()
-        opening_callback = FakeCallback()
-        opening_callback.bot = whole_flow_bot
-        asyncio.run(app.cb_my_stats(opening_callback))
-        assert isinstance(whole_flow_bot.methods[-1], app._SendRichMessage)
-        assert app._active_panels[FakeUser.id]["my_stats"].message_id == 42
-        assert app._active_panels[FakeUser.id]["my_stats"].payload["native_rich"] is True
-        page_callback = FakeCallback("my_stats:days:pg:0")
-        page_callback.message.message_id = 42
-        page_callback.bot = whole_flow_bot
-        asyncio.run(app.cb_my_stats_navigation(page_callback))
-        assert isinstance(whole_flow_bot.methods[-1], app._EditRichMessageText)
-        app._edit_worker_statistics_panel = capture_rich
+            app._edit_worker_statistics_panel = original_rich_editor
+            whole_flow_bot = CaptureBot()
+            opening_callback = FakeCallback()
+            opening_callback.bot = whole_flow_bot
+            asyncio.run(app.cb_my_stats(opening_callback))
+            assert whole_flow_bot.methods[-1].__api_method__ == "editMessageText"
+            assert app._active_panels[FakeUser.id]["my_stats"].message_id == 1
+            page_callback = FakeCallback("my_stats:days:pg:0")
+            page_callback.bot = whole_flow_bot
+            asyncio.run(app.cb_my_stats_navigation(page_callback))
+            assert whole_flow_bot.methods[-1].__api_method__ == "editMessageText"
+            app._edit_worker_statistics_panel = capture_rich
 
         empty = _snapshot(total_leads=0)
         for value in empty.values():

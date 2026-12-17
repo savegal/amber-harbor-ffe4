@@ -1,6 +1,6 @@
 """Короткие тексты интерфейса без игровых механик."""
 
-BRAND_NAME = "Proxima Bot"
+BRAND_NAME = "Proxima Hub"
 BRAND_HEADER = f"◉ *{BRAND_NAME}*"
 
 MAIN_MENU = (
@@ -65,6 +65,8 @@ HISTORY_OPS_EMPTY = (
 TOTAL_EARN_TEXT = "₽ Всего выплачено: *{sum}* рублей"
 
 BTN_OFFERS = "▣ Офферы"
+BTN_HUB_OFFERS = "💼 Офферы и доход"
+BTN_HUB_TIKTOK = "🎬 Кабинет TikTok"
 BTN_MY_STATS = "▤ Моя статистика"
 BTN_PAYOUT = "₽ Выплата"
 BTN_HISTORY = "≡ История"

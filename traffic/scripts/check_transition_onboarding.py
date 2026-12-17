@@ -124,7 +124,7 @@ def main() -> int:
                 (button.text, button.callback_data)
                 for row in panel["kb"].inline_keyboard for button in row
             ]
-            assert ("≋ Настроить переходник", "transition:menu") in buttons
+            assert ("≋ Настроить переходник", f"transition:menu:{offer_id}:0:0") in buttons
             # Setup instructions are on the transition screen; the phone link
             # card keeps its heading and the action that opens those instructions.
             assert "→ *Мои ссылки*" in panel["text"]

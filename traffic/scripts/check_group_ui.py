@@ -92,7 +92,7 @@ async def checks():
         await group_ui.choose_group(cancellation, cancel_state)
         assert cancel_state.cleared and not cancel_state.data
         assert "Выбор группы отменён" in cancellation.sent[0][0]
-        assert cancellation.sent[0][1]["reply_markup"].keyboard[0][0].text == "⌂ Главное меню"
+        assert cancellation.sent[0][1]["reply_markup"].keyboard[0][0].text == "🏠 Меню"
     state = FakeState()
     wrong = FakeMessage(bot, shared=SimpleNamespace(request_id=8, chat_id=-100123))
     await group_ui.choose_group(wrong, state)

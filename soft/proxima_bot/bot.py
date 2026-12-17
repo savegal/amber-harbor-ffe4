@@ -15,6 +15,7 @@ from .home_cover import COVER_HTML
 from .catalog import DEFAULT_ACCOUNT_DELAY
 from .config import Config
 from .db import ActiveOrderLimit, OPEN_STATES, TERMINAL_STATES, Store, local_day_start, now, task_target_links_count
+from .likes_store import ORDER_STATUS_LABELS, rub_display
 from .order_limits import volume_maximum
 from .presentation import (TASK_KIND_LABELS, count, keyboard, date_from_unix, report_view, task_progress, task_status, task_view, h, number, pagination, table_html, public_system_text)
 from .rich_ui import HOME_BACK, button_row, home_card, order_entry, screen
@@ -46,7 +47,13 @@ LOCAL_ORDER_VIEWS={'all':('Все',()),'open':('Активные',OPEN_STATES),
                    'history':('История',(*TERMINAL_STATES,'unknown')),
                    'queued':('В очереди',('queued',)),'failed':('Ошибки',('failed',))}
 MAIN_MENU_KEYBOARD={'keyboard':[[{'text':MAIN_MENU_TEXT}]],'resize_keyboard':True,'is_persistent':True}
-HUB_MAIN_MENU_KEYBOARD={'keyboard':[[{'text':MAIN_MENU_TEXT},{'text':'◆ Офферы'}]],'resize_keyboard':True,'is_persistent':True}
+HUB_OFFERS_LABEL = '💼 Офферы и доход'
+HUB_TIKTOK_LABEL = '🎬 Кабинет TikTok'
+HUB_MAIN_MENU_KEYBOARD = {
+    'keyboard': [[{'text': '🏠 Меню'}], [{'text': HUB_OFFERS_LABEL}, {'text': HUB_TIKTOK_LABEL}]],
+    'resize_keyboard': True,
+    'is_persistent': True,
+}
 PUBLICATION_REPORT_KINDS = {'publish', 'keyword_reply', 'commentlike'}
 TOPUP_ORDER_MODES = {'reply': 'reply_links', 'like': 'commentlike'}
 
@@ -88,6 +95,7 @@ class BotApp:
         self.db.timezone_name = config.timezone_name
         self._home_stats_cache: dict[str, tuple[float, dict[str, int | None]]] = {}
         self.order_list_routes: OrderedDict[int,str] = OrderedDict()
+        self.admin_user_list_routes: dict[int,str] = {}
 
     def dispatch_active(self)->bool:
         paused = hasattr(self.db,'dispatch_paused') and self.db.dispatch_paused()
@@ -119,7 +127,9 @@ class BotApp:
         cache_entry = self._home_stats_cache.get(cache_key)
         if cache_entry:
             cached_ts, cached_data = cache_entry
-            if now_ts - cached_ts < 20.0:
+            if (now_ts - cached_ts < 20.0
+                    and not cached_data.get('stats_unavailable')
+                    and not cached_data.get('accounts_unavailable')):
                 return dict(cached_data)
 
         def _safe_int(val: Any) -> int:
@@ -203,6 +213,7 @@ class BotApp:
                 'replies_week': r_week,
                 'moderation_week': m_week,
                 'total_published': tot_pub,
+                'by_order_date': True,
             }
             self._home_stats_cache[cache_key] = (now_ts, data)
             return data
@@ -348,36 +359,42 @@ class BotApp:
     def leave_for_home(self,uid:int)->None:
         self.db.clear_draft(uid)
 
-    async def subscription_ready(self,uid:int,*,paid_term:str='')->None:
+    def subscription_notice(self,uid:int,*,paid_term:str='')->tuple[str,dict]:
         user=self.db.user(uid) or {}
         expiry=user.get('expires_at',0)
         term=f'\nОплаченный срок · {h(paid_term)}.' if paid_term else ''
         home_route=getattr(self,'notification_home_route','home')
         access_route=getattr(self,'notification_access_route','access')
         if self.db.is_active(uid,self.cfg.owner_id):
-            title='🎉 Оплата прошла! Подписка активна' if paid_term else '🎉 Доступ к '+BRAND_NAME+' открыт!'
-            text=f'<b>{h(title)}</b>\n\nПодписка действует до <b>{h(self.format_date(expiry))}</b>.{term}\nПриятной работы!'
+            if self.cfg.hub_mode:
+                title = 'Подписка оплачена' if paid_term else 'Подписка TikTok активна'
+            else:
+                title = '🎉 Оплата прошла! Подписка активна' if paid_term else '🎉 Доступ к '+BRAND_NAME+' открыт!'
+            closing = '' if self.cfg.hub_mode else '\nПриятной работы!'
+            text=f'<b>{h(title)}</b>\n\nПодписка действует до <b>{h(self.format_date(expiry))}</b>.{term}{closing}'
             rows=[[('Открыть главное меню',home_route,'success')],[('Моя подписка',access_route,None)]]
         else:
             title='Оплата подтверждена' if paid_term else 'Настройки подписки обновлены'
             text=f'<b>{title}</b>{term}\n\nПроверь текущий статус в разделе «Подписка».'
             rows=[[('Моя подписка',access_route,None)]]
-        await self.say(uid,soft_notice(text),keyboard(*rows))
+        return soft_notice(text), keyboard(*rows)
+
+    async def subscription_ready(self,uid:int,*,paid_term:str='')->None:
+        await self.say(uid,*self.subscription_notice(uid,paid_term=paid_term))
 
     def bottom_keyboard(self)->dict:
         return HUB_MAIN_MENU_KEYBOARD if getattr(self.cfg,'hub_mode',False) else MAIN_MENU_KEYBOARD
 
-    async def section_screen(self,uid,section,rich,plain,markup,*,fallback_keyboard=None,native=False):
+    async def section_screen(self,uid,section,rich,plain,markup,*,fallback_keyboard=None):
         if isinstance(self.tg,Telegram):
             get_cover=getattr(self,'home_cover',None)
             cover=get_cover(section) if get_cover else None
-            if native:
-                return await self.tg.send_screen(uid,plain,fallback_keyboard or markup,cover)
             if cover:
                 title,tag,body=rich.partition('</h2>')
                 media_html=COVER_HTML[cover[0]]
                 rich=title+tag+media_html+body if tag else media_html+rich
-            return await self.tg.rich(uid,rich,plain,markup,fallback_keyboard=fallback_keyboard,media_file=cover)
+            return await self.tg.rich(uid,rich,plain,markup,fallback_keyboard=fallback_keyboard,
+                                      media_file=cover,prefer_rich=section=='home')
         return await self.tg.rich(uid,rich,plain,fallback_keyboard or markup)
 
     async def access(self,uid:int)->None:
@@ -533,17 +550,40 @@ class BotApp:
         if view not in LOCAL_ORDER_VIEWS:
             return
         label,states=LOCAL_ORDER_VIEWS[view]
-        records=self.db.recent_tasks(uid,11,page*10,states=states)
-        if page and not records:
-            page=0
-            records=self.db.recent_tasks(uid,11,states=states)
-        tasks=records[:10]
-        counts=self.db.conn.execute(
+        fetch_limit = (page + 1) * 10 + 1
+        soft_records = self.db.recent_tasks(uid, fetch_limit, 0, states=states)
+        likes_store = getattr(self, 'likes_store', None)
+        likes_records = []
+        if likes_store is not None:
+            likes_records, _ = likes_store.list_orders(user_id=uid, view=view, limit=fetch_limit, offset=0)
+
+        merged = []
+        for idx, t in enumerate(soft_records):
+            merged.append({'_source': 'soft', '_tie_int': idx, 'created_at': int(t['created_at']), 'row': t})
+        for o in likes_records:
+            merged.append({'_source': 'likes', '_tie_int': int(o['id']), 'created_at': int(o['created_at']), 'row': o})
+        merged.sort(key=lambda it: (-it['created_at'], 0 if it['_source'] == 'likes' else 1,
+                                    -it['_tie_int'] if it['_source'] == 'likes' else it['_tie_int']))
+
+        if page and len(merged) <= page * 10:
+            page = 0
+        slice_rows = merged[page * 10 : page * 10 + 10]
+        has_more = len(merged) > (page + 1) * 10
+
+        soft_counts = self.db.conn.execute(
             "SELECT COUNT(*) FILTER (WHERE state='queued'),COUNT(*) FILTER (WHERE state='failed') "
-            "FROM tasks WHERE user_id=? AND hidden=0",(uid,)).fetchone()
-        subtitle=f'{label} · Страница {page+1}' if page or len(records)>10 else (label if view!='all' else '')
+            "FROM tasks WHERE user_id=? AND hidden=0", (uid,)).fetchone()
+        totals = dict(zip(('queued', 'failed'), soft_counts))
+        if likes_store is not None:
+            lk_counts = likes_store.conn.execute(
+                "SELECT COUNT(*) FILTER (WHERE state IN ('reserved','waiting_supplier_balance')),"
+                "COUNT(*) FILTER (WHERE state IN ('rejected','review')) "
+                "FROM likes_orders WHERE user_id=?", (uid,)).fetchone()
+            totals['queued'] = totals.get('queued', 0) + int(lk_counts[0] or 0)
+            totals['failed'] = totals.get('failed', 0) + int(lk_counts[1] or 0)
+
+        subtitle=f'{label} · Страница {page+1}' if page or has_more else (label if view!='all' else '')
         rich,plain=screen('Мои заказы',subtitle=subtitle)
-        totals=dict(zip(('queued','failed'),counts))
         tabs=[(title+(f' · {number(totals[mode])}' if totals.get(mode) else ''),
                f'local_orders:{mode}:0','primary' if mode==view else None)
               for mode,(title,_) in LOCAL_ORDER_VIEWS.items()
@@ -551,20 +591,30 @@ class BotApp:
         filters=[tabs[:3],tabs[3:]]
         rich+=''.join(button_row(*row) for row in filters if row)
         entries=[]
-        for task in tasks:
-            action='task:'+task['task_id']
-            name=task['display_name'][:60]
-            status=task_status(task)
-            kind=TASK_KIND_LABELS.get(task['kind'],'Заказ')
-            snapshot=json.loads(task.get('snapshot_json') or '{}')
-            progress='Обработано '+task_progress(snapshot) if type(snapshot.get('done')) is int else ''
-            when=self.format_date(task['created_at'])
-            if task['state']=='queued' and task.get('fire_at',0)>now():
-                when='Запуск с '+self.format_date(task['fire_at'])
-            item,text=order_entry(name,action,status,kind,progress,when)
-            rich+=item
-            plain+=text.replace('<b>',f'<b>{len(entries)+1}. ',1)
-            entries.append([(f'Открыть {len(entries)+1} · {name[:39]}',action,None)])
+        for item_wrap in slice_rows:
+            if item_wrap['_source'] == 'soft':
+                task = item_wrap['row']
+                action='task:'+task['task_id']
+                name=task['display_name'][:60]
+                status=task_status(task)
+                kind=TASK_KIND_LABELS.get(task['kind'],'Заказ')
+                snapshot=json.loads(task.get('snapshot_json') or '{}')
+                progress='Обработано '+task_progress(snapshot) if type(snapshot.get('done')) is int else ''
+                when=self.format_date(task['created_at'])
+                if task['state']=='queued' and task.get('fire_at',0)>now():
+                    when='Запуск с '+self.format_date(task['fire_at'])
+            else:
+                o = item_wrap['row']
+                action = f'pl:o:{o["id"]}:{view}:{page}'
+                name = f'№{o["id"]} · {o["display_username"]}'[:60]
+                status = ORDER_STATUS_LABELS.get(o['state'], o['state'])
+                kind = 'Proxima Likes'
+                progress = f'{number(int(o["quantity"]))} лайков · {rub_display(int(o["total_k"]))}'
+                when = self.format_date(o['created_at'])
+            entry_html, text = order_entry(name, action, status, kind, progress, when)
+            rich += entry_html
+            plain += text.replace('<b>', f'<b>{len(entries)+1}. ', 1)
+            entries.append([(f'Открыть {len(entries)+1} · {name[:39]}', action, None)])
         if not entries:
             empty={'all':'Заказов пока нет. Создай первый, чтобы следить за его статусом здесь.',
                    'open':'Сейчас нет заказов в очереди или в работе.',
@@ -578,7 +628,7 @@ class BotApp:
             prefix=f'local_orders:{view}:'
         action=('＋ Новый заказ','create','success') if self.db.is_active(uid,self.cfg.owner_id) else ('Подписка','access',None)
         controls=[
-            [*pagination(prefix,page,len(records)>10),('Обновить',prefix+str(page),None)],
+            [*pagination(prefix,page,has_more),('Обновить',prefix+str(page),None)],
             [action],
             [('↶ Все задачи','tasks',None)] if owner else [],
             [HOME_BACK],
@@ -600,7 +650,7 @@ class BotApp:
         if t['state']=='completed' and t['kind']=='publish':
             buttons.append([('↻ Доответить','replyinfo:'+task_id,None),('◇ Долайкать','likeinfo:'+task_id,None)])
         if t['state']=='queued':buttons.append([('× Отменить из очереди','cancel:'+task_id,'danger')])
-        buttons.append([('↶ Мои задачи','tasks',None)])
+        buttons.append([('↶ Мои заказы','tasks',None)])
         await self.say(uid,task_view(t,timezone_name=self.cfg.timezone_name,
                                    queue_paused=t['state']=='queued' and not self.dispatch_active()),keyboard(*buttons))
 
@@ -1157,7 +1207,9 @@ class BotApp:
             cb_data=callback.get('data','')
             # Button presses update the pressed message in place where possible.
             pressed=(callback.get('message') or {}).get('message_id')
-            token=self.tg.edit_in_place(uid,pressed) if pressed and hasattr(self.tg,'edit_in_place') else None
+            token = (self.tg.edit_in_place(uid, pressed)
+                     if pressed and not callback.get('_preserve_message') and hasattr(self.tg, 'edit_in_place')
+                     else None)
             body_error:BaseException|None=None
             try:
                 if not self.db.is_active(uid,self.cfg.owner_id) and (cb_data in ('create','submit') or cb_data.startswith('new:')):

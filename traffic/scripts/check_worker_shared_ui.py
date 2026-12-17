@@ -32,7 +32,7 @@ def main() -> int:
 
     payout_preview = kb_preview_actions()
     assert all(len(row) == 1 for row in payout_preview.inline_keyboard)
-    assert ("✓ Отправить заявку на выплату", "pyt_send") in _buttons(payout_preview)
+    assert ("Отправить заявку на выплату", "pyt_send") in _buttons(payout_preview)
     assert all(len(row) == 1 for row in kb_requisites_confirm().inline_keyboard)
     assert ("✓ Продолжить к выплате", "pyt_done:page:0") in _buttons(
         kb_select_offers([(42, "Проект", True)])

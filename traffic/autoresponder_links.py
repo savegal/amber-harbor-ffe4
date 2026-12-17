@@ -40,8 +40,10 @@ from autoresponder_service import (
     allowed,
     now,
     run_db,
+    traffer_autoresponder_feature_enabled_tx,
 )
 from invite_link_rules import OFFER_TOTAL_LINKS_LIMIT, build_invite_link_name
+from offer_tool_links import REPLY, assigned_link
 from telegram_mutations import telegram_mutation_gate
 from transition_posts import (
     link_fingerprint,
@@ -160,7 +162,7 @@ def disable_multiple(s):
             .values(status="cancelled", error=a.reason)
         )
         worker = s.get(Worker, a.worker_id)
-        if worker:
+        if worker and traffer_autoresponder_feature_enabled_tx(s, worker.tg_id):
             _notice(
                 s,
                 worker.tg_id,
@@ -191,7 +193,8 @@ def queue_activation_tx(s, offer):
     ).all()
     total = 0
     for a in rows:
-        if allowed(s.get(Worker, a.worker_id)):
+        worker = s.get(Worker, a.worker_id)
+        if allowed(worker) and traffer_autoresponder_feature_enabled_tx(s, worker.tg_id):
             queue(s, a, offer)
             total += 1
     return total
@@ -285,6 +288,10 @@ def manual_link_tx(s, worker_id, url):
 
 def response_link_tx(s, j, p):
     """Refresh only links in delayed replies, keeping their captured wording."""
+    w = s.get(Worker, j.worker_id)
+    if not w or not traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
+        j.status = "cancelled"
+        return False
     a = s.get(Auto, j.worker_id)
     if not a or not a.enabled:
         return True
@@ -312,12 +319,13 @@ def response_link_tx(s, j, p):
                 "Ожидающий текст после замены ссылки длиннее 4096 знаков.",
             )
             w = s.get(Worker, j.worker_id)
-            _notice(
-                s,
-                w.tg_id,
-                "! Не удалось отправить ожидающий автоответ: после замены ссылки текст длиннее 4096 знаков.",
-                "ar:home",
-            )
+            if w and traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
+                _notice(
+                    s,
+                    w.tg_id,
+                    "! Не удалось отправить ожидающий автоответ: после замены ссылки текст длиннее 4096 знаков.",
+                    "ar:home",
+                )
             return False
     settings["button_url"] = p.button_url
     j.settings = json.dumps(settings, ensure_ascii=False)
@@ -377,6 +385,7 @@ class LinkStore:
                     not a
                     or not a.enabled
                     or not allowed(w)
+                    or not traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
                     or not offer
                     or offer.id != j.offer_id
                     or a.version != j.version
@@ -411,6 +420,7 @@ class LinkStore:
             offer = sole_open_offer_tx(s)
             if not (
                 allowed(w)
+                and traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
                 and a
                 and a.enabled
                 and a.version == j.version
@@ -457,6 +467,7 @@ class LinkStore:
                 ),
                 valid[0] if valid else None,
             )
+            link = assigned_link(s, w.id, offer, REPLY) or link
             if not link and links:
                 raise ReplyError(
                     "Личная ссылка имеет неподходящий режим входа. Проверьте её в оффере."
@@ -541,6 +552,7 @@ class LinkStore:
                 and sole
                 and sole.id == j.offer_id
                 and allowed(w)
+                and traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
                 and a
                 and a.enabled
                 and a.version == j.version
@@ -574,6 +586,7 @@ class LinkStore:
                 ),
                 links[0] if links else None,
             )
+            link = assigned_link(s, w.id, offer, REPLY) or link
             if not link:
                 if j.remote_state != "created" or not j.remote_url:
                     raise ReplyError("Telegram не вернул личную ссылку.")
@@ -651,7 +664,10 @@ class LinkStore:
                 offer.id,
                 now(),
             )
-            if normalize_url(old) != normalize_url(link.invite_link):
+            if (
+                normalize_url(old) != normalize_url(link.invite_link)
+                and traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
+            ):
                 _notice(
                     s,
                     w.tg_id,
@@ -683,7 +699,7 @@ class LinkStore:
             if a and a.version == j.version and a.enabled:
                 a.status, a.reason = "error", j.error
                 w = s.get(Worker, j.worker_id)
-                if w:
+                if w and traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
                     _notice(
                         s,
                         w.tg_id,

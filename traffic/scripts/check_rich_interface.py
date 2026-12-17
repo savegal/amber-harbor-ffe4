@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts import check_autoresponder_regressions as fixture
@@ -26,7 +26,8 @@ db, app = fixture.db, fixture.fixture.app
 
 
 class CheckedRich(HTMLParser):
-    tags = {"h2", "h3", "p", "b", "i", "code", "a", "blockquote", "footer", "details", "summary", "br", "tg-button", "tg-button-row", "tg-time", "img", "video"}
+    tags = {"h2", "h3", "p", "b", "i", "code", "a", "blockquote", "footer", "details", "summary", "br",
+            "tg-button", "tg-button-row", "tg-time", "img", "video", "table", "caption", "tr", "th", "td"}
     void = {"br", "img"}
 
     def __init__(self, text):
@@ -41,7 +42,7 @@ class CheckedRich(HTMLParser):
         data = dict(attrs)
         if tag == "tg-button" and data.get("type") == "callback_data":
             assert len(data["data"].encode()) <= 64
-            self.callbacks.append(data["data"])
+            self.callbacks.append(data["data"].removeprefix("hb:"))
         if tag == "tg-button-row":
             assert not self.stack or self.stack[-1] != "p", "Button rows must be blocks"
         if tag not in self.void:
@@ -128,11 +129,89 @@ async def renderer_edge_cases():
         assert await rich_ui.render(bot, worker, panel, None, message=target)
         remember.assert_called_once_with(42, {"chat_id": 17101, "last_message_id": 50})
         assert bot.sends == 1
+    with (
+        patch.object(utils, "_safe_send_photo", side_effect=TelegramNetworkError(
+            method=SendMessage(chat_id=17101, text="Test"), message="Cover delivery uncertain",
+        )),
+        patch.object(utils, "_safe_send_message") as send_text,
+    ):
+        try:
+            await utils.edit_panel(bot, worker, "Text", photo="cover", new_message=True)
+        except TelegramNetworkError:
+            pass
+        else:
+            raise AssertionError("An uncertain cover send must not be retried as text")
+        send_text.assert_not_awaited()
     print("PASS multiline headings, cleanup network failure and unchanged-panel navigation")
+
+
+async def panel_delivery_failures():
+    worker = SimpleNamespace(id=42, tg_id=17101)
+    old = {"chat_id": 17101, "last_message_id": 50}
+    target = SimpleNamespace(chat=SimpleNamespace(id=17101), message_id=50)
+    sent = SimpleNamespace(chat=target.chat, message_id=51)
+    panel = rich_ui.RichPanel("Text", "<h2>Text</h2>")
+    failure = TelegramNetworkError(method=SendMessage(chat_id=17101, text="Test"), message="Uncertain delivery")
+    api = RichAPI()
+    bot = Bot(os.environ["BOT_TOKEN"], session=api)
+    with patch.object(db, "get_ui_state", return_value=old), patch.object(db, "set_ui_state") as remember:
+        with patch.object(utils, "_delete_message_quietly", new_callable=AsyncMock) as delete:
+            for content, photo, text_sends in ((panel, None, 0), ("Text", "cover", 0), ("Text", None, 1)):
+                api.fail_network = True
+                with (
+                    patch.object(utils, "_safe_send_photo", side_effect=failure),
+                    patch.object(utils, "_safe_send_message", side_effect=failure) as send,
+                ):
+                    assert await utils.reset_panel(bot, 17101, worker, content, photo=photo) is False
+                    assert send.await_count == text_sends
+                delete.assert_not_awaited()
+                remember.assert_not_called()
+
+            with (
+                patch.object(utils, "_safe_edit_message", side_effect=failure),
+                patch.object(utils, "_safe_send_message") as send,
+            ):
+                assert await utils.edit_panel(bot, worker, "Text", message=target) is False
+                send.assert_not_awaited()
+            target.photo = [object()]
+            with (
+                patch.object(utils, "_safe_edit_photo", side_effect=failure),
+                patch.object(utils, "_safe_send_photo") as send,
+            ):
+                try:
+                    await utils.edit_panel(bot, worker, "Text", photo="cover", message=target)
+                except TelegramNetworkError:
+                    pass
+                else:
+                    raise AssertionError("An uncertain cover edit must not trigger a new send")
+                send.assert_not_awaited()
+
+        api.fail_network = False
+        before = len(api.calls)
+        assert await utils.reset_panel(bot, 17101, worker, panel)
+        assert [call.__api_method__ for call in api.calls[before:]] == ["sendRichMessage", "deleteMessage"]
+        remember.assert_called_once()
+
+        before = len(api.calls)
+        remember.side_effect = OSError("Could not persist panel")
+        with patch.object(utils, "_safe_send_message") as send:
+            assert await utils.reset_panel(bot, 17101, worker, panel) is False
+            assert [call.__api_method__ for call in api.calls[before:]] == ["sendRichMessage"]
+            send.assert_not_awaited()
+        remember.side_effect = None
+
+        api.reject_rich = True
+        with patch.object(utils, "_safe_send_message", return_value=sent) as send:
+            full_text = "Long " * 300
+            assert await utils.reset_panel(bot, 17101, worker, full_text, photo="cover")
+            assert send.await_args.args[2] == full_text
+    await bot.session.close()
+    print("PASS panel preservation and lossless fallback after uncertain Telegram delivery")
 
 
 async def checks():
     await renderer_edge_cases()
+    await panel_delivery_failures()
     api = RichAPI()
     bot = Bot(os.environ["BOT_TOKEN"], session=api)
     original_bot = app.bot
@@ -155,7 +234,7 @@ async def checks():
             (999, f"adm_offer_detail:{offer_id}:sp:2"),
             (17101, f"offer_open:{offer_id}:page:3"),
             (17101, "ar:home"), (17101, "ar:help"), (17101, "ar:guide"),
-            (17101, "ar:rules"), (17101, "help:start"), (17101, "help:links"),
+            (17101, "ar:rules"), (17101, "hub:main"), (17101, "help:start"), (17101, "help:links"),
             (17101, "help:stats"), (17101, "help:payments"),
         ):
             before = len(rich_calls(api))
@@ -166,9 +245,18 @@ async def checks():
         assert "<details>" in worker_html and "<tg-button" in worker_html
         assert "<tg-time" in worker_html
         parsed = CheckedRich(worker_html)
-        assert any(data.startswith(f"adm_war:{wid}:") and data.endswith(":pg:3") for data in parsed.callbacks)
+        access_route = f"adm_wr:{wid}:pg:3"
+        assert access_route in parsed.callbacks
+        assert all(not data.startswith("adm_war:") for data in parsed.callbacks)
         assert all(not data.startswith("adm_war:") for data in callbacks(worker_call.reply_markup))
         assert "adm_workers:page:3" in callbacks(worker_call.reply_markup)
+        await fixture.feed(bot, 999, access_route)
+        access_call = next(call for call in reversed(api.calls)
+                           if isinstance(call, (EditMessageText, SendMessage)))
+        assert "Доступы и лимиты" in access_call.text
+        assert any(data.startswith(f"adm_war:{wid}:") and data.endswith(":pg:3")
+                   for data in callbacks(access_call.reply_markup))
+        assert f"adm_w:{wid}:pg:3" in callbacks(access_call.reply_markup)
         with patch.object(app, "admin_permissions_for", return_value=frozenset({"offers.view"})):
             limited_text, limited_markup = app._build_admin_offer_detail_view(offer_id, viewer_tg_id=17101)
         assert "Цена заказчика" not in limited_text.rich_html

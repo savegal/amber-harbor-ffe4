@@ -474,6 +474,7 @@ def main():
             patch.object(app.CFG, "BOT_TOKEN", MAIN),
             patch.object(app.CFG, "NOTIFIER_BOT_TOKEN", ""),
             patch.object(app, "Bot", FakeBot),
+            patch.object(app, "_create_telegram_bot", FakeBot),
             patch.object(app, "is_admin", lambda user_id: user_id == ADMIN),
             patch.object(app, "is_owner", lambda user_id: user_id == ADMIN),
             patch.object(app, "_show_admin_notifier_panel", show_panel),

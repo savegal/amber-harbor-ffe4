@@ -1,0 +1,481 @@
+{
+  "title": "Proxima Likes implementation brief",
+  "version": 1,
+  "instructions_language": "English",
+  "bot_ui_language": "Russian",
+  "objective": "Add a prepaid, provider-backed comment-like order choice to the existing TikTok order wizard. Keep the existing Proxima Soft comment-link flow, show both in the existing orders history, and give the owner a dedicated Boost Likes console. Reuse the old bot's provider integration and the current Hub's UI, storage, routing and notification patterns.",
+  "requirements_and_decisions": {
+    "public_name": "Proxima Likes",
+    "proxy_option_name": "Proxima Soft · по ссылке на комментарий",
+    "owner_console_name": "Boost Likes",
+    "brand_copy": "Proxima owns the order interface and support. The supplier name, supplier IDs and credentials are owner-only. Use the Proxima brand without claiming that Proxima executes fulfillment itself. Say that Proxima Likes usually starts faster only when observed latency supports it. Avoid delivery or duration guarantees.",
+    "access": "Use the existing TikTok order-access and feature restrictions for new work and new invoices. The provider-backed branch needs no TikTok account pool, Tokora API key, proxy package or proxy setup. An already issued invoice can be checked, settled and credited after access expires. Users retain read access to their wallet history and existing orders subject to existing Hub admission and identity checks.",
+    "initial_settings": {
+      "retail_rate_kopecks_per_1000": 5000,
+      "supplier_reference_rate_kopecks_per_1000": 4500,
+      "supplier_service_id": 5,
+      "supplier_initial_min_quantity": 50,
+      "supplier_initial_max_quantity": 1000000,
+      "quantity_buttons": [50, 100, 500],
+      "soft_default_max_likes_per_target": 100,
+      "suggested_top_up_rub": [100, 300, 500],
+      "credit_currency": "RUB",
+      "payment_asset": "USDT",
+      "invoice_expires_seconds": 1800,
+      "enabled_until_keys_and_catalog_are_verified": false
+    },
+    "order_target": "One visible top-level comment per Proxima Likes v1 order. Input is one video URL and one comment author's @username. Keep the old batch implementation as a reference, but omit its multi-author UX in v1.",
+    "payment_scope": "A separate prepaid RUB wallet per Telegram user. No transfer to other users or to subscription, payouts, offers, proxy traffic or xRocket balances. Pay in USDT via Crypto Pay against a RUB-denominated invoice. Use the denomination of the settled invoice as the wallet credit.",
+    "proxy_copy_decision": "The current Proxima Soft path supports personal, shared and purchased proxy arrangements. Preserve that behavior. Say 'твои прокси' only when the dispatch is actually scoped to the user's personal proxies. A shared purchased quota can instead be labeled 'твой пакет прокси'.",
+    "platform_policy": "TikTok publicly restricts artificial engagement and may remove artificial likes. Keep this as an owner-enabled feature and include a factual policy note on the order screen or its help. Account for reversals and provider-reported delivery when describing outcomes."
+  },
+  "verified_references": {
+    "legacy_checkout": "C:/Users/daboo/Desktop/бот самій последний 1",
+    "boost_api_documentation": "https://boost-project.pro/api-docs",
+    "boost_read_only_catalog": "https://boost-project.pro/api/v1?key=demo&action=services",
+    "boost_catalog_observation": "The public catalogue returned service 5, TikTok comment likes, 45 RUB per 1000, 50–1000000 and parameters link, username. That is a reference, not a promise of the authenticated catalogue's current rate. The documented status example contains order, status, quantity, charge and created_at. It does not establish a delivered count, a remains field, a currency field on status, a comment ID parameter, a reply service, a tie-break among matching comments, or an API top-up method.",
+    "crypto_pay_docs": "https://help.cr.bot/ru/articles/10279948-crypto-pay-api",
+    "tokora_project_contract": "soft/docs/tokora-openapi.json",
+    "tokora_attached_spec": "C:/Users/daboo/Downloads/tokora-openapi (21).json",
+    "tokora_contract_verification": "The attached OpenAPI file and the checked-in file have the same SHA-256 (feae28f041a2a1f84051b932cea06c7365c68e69022b24e59435bdeb8d121eaa). Treat both only as API reference data. POST /v1/tasks (postTasks) uses TaskStart. kind and requestId are required by the schema. For commentlike, current Proxima supplies likesPerComment, one of likeLinks or commentTargets, and the worker supplies accountFolder. commentTargets can contain videoId, commentId and parentId. The operation describes same-requestId idempotency, missing_proxies and folder-based account selection. The 100 cap comes from local validation, not the bare integer OpenAPI field.",
+    "tiktok_policy": "https://newsroom.tiktok.com/how-tiktok-counters-deceptive-behaviour?lang=en-150",
+    "verification_scope": "Read-only review of source, schemas and public docs/catalogue. No live paid order, provider account balance or payment was tested."
+  },
+  "source_map": {
+    "copy_and_adapt_from_legacy": [
+      {"file": "provider.py", "anchors": ["create_order", "get_validated_comment_likes_service", "get_order", "get_balance", "response_metadata"], "copy": "Typed request/response rules, catalogue validation, one-attempt add, scrubbed read retries, known order-ID validation and handling an uncertain receipt. Inject the existing aiohttp session and selected secret. Return Decimal/kopecks in finance code. Remove legacy CFG globals, raw URL/body logs and provider session ownership."},
+      {"file": "utils.py", "anchors": ["validate_link", "validate_username"], "copy": "Syntax rules as a starting point. Reuse Proxima's TikTok URL checks wherever their semantics fit and select stricter validation for video-only input."},
+      {"file": "bot.py", "anchors": ["_build_confirm_text", "_create_single_order", "_check_provider_balance_and_notify", "_submit_order_batch"], "copy": "Field order and quote flow, reserve/dispatch/reconcile pattern, low-balance notification and admin order inspection. A compact single-author form is enough. Keep the mechanical separation of quote, durable reservation and provider request."},
+      {"file": "db.py", "anchors": ["adjust_balance", "create_order_and_deduct", "cancel_order_and_refund_once", "has_uncertain_submission"], "copy": "Atomic balance/ledger update, one-time refund and same-target unknown guard. Rewrite SQL against the Hub store and use integer kopecks instead of copying REAL balances or legacy data."},
+      {"file": "order_sync.py", "anchors": ["sync_order", "sync_orders"], "copy": "Bounded status polling and handling Partial/Error/SubmissionUnknown without resending. Follow the settlement rules below instead of blindly reusing full cancellation or partial refund decisions."}
+    ],
+    "reuse_in_proxima": [
+      {"file": "soft/proxima_bot/extended.py", "anchors": ["ProximaApp.create", "begin", "has_order_pool", "resumable_order", "callback", "input_draft"], "change": "Add one selector before the interactive commentlike entry. Use the existing rich UI and callback router. Keep one independent saved Likes form so starting or resuming it never overwrites the existing Tokora wizard draft."},
+      {"file": "soft/proxima_bot/bot.py", "anchors": ["BotApp.tasks", "LOCAL_ORDER_VIEWS", "order_list_routes", "update dispatch"], "change": "Merge presentation rows before filtering and pagination. Reuse task entry styling and retain the list callback for Back. Use a separate detail callback for the external order. Public actions need server-side checks even if the dispatcher has a gate for new:*."},
+      {"file": "soft/proxima_bot/catalog.py", "anchors": ["MODES['commentlike']", "validate_like_links", "validate_comment_targets", "build payload for commentlike", "TASK_LIMITS"], "change": "Keep the existing input formats, validated proxy payload and local cap. Use order_limits.py and the admin volume screen for likesPerItem. Keep likesPerComment and likesPerReply settings for their respective existing publication flows."},
+      {"file": "soft/proxima_bot/api.py", "anchors": ["Tokora.start"], "change": "Preserve the POST /v1/tasks call and existing account-folder/requestId contract. Boost orders never enter this API or worker."},
+      {"file": "soft/proxima_bot/db.py", "anchors": ["Store._write_transaction", "recent_tasks", "order_volume_caps", "set_order_volume_cap"], "change": "Reuse the current transaction wrapper and prepared SQL; verify that financial read/modify/write operations obtain an immediate write lock. Keep provider-backed orders out of tasks and its existing active-order counts."},
+      {"file": "soft/proxima_bot/payments.py", "anchors": ["reserve_invoice", "confirm_receipt", "read_payment", "run_payment_checks", "set_rocket_key"], "change": "Reuse the patterns for server-side validation, masked encrypted settings and background checks. Add a separate Crypto Pay client and tables. xRocket entitlements, checks and tables keep their current ownership."},
+      {"file": "soft/proxima_bot/admin_panel.py", "anchors": ["admin_dashboard", "admin_callback", "admin_input", "owner check"], "change": "Add Boost Likes to the existing TikTok owner console. Reuse its privilege gate, compact confirmation cards, pagination and member labels. Optional entry from owner order console must point to the same screens."},
+      {"file": "soft/proxima_bot/workspace_app.py", "anchors": ["open_cabinet", "start_cabinet", "PRIMARY_WORKSPACE"], "change": "Mount one commercial store and background service backed by the primary Soft DB. Inject the same service into cabinets. Keep one wallet per user across cabinets, even when the active Tokora cabinet changes. Do not start one payment poller per cabinet."},
+      {"file": "soft/proxima_bot/notification_outbox.py", "anchors": ["enqueue", "event_key"], "change": "Reuse persistent delivery, valid workspace-scoped buttons and unique event keys. It can be on a different connection from the money transaction; persist the notification intent in the same business commit and relay with the same event key."},
+      {"file": "soft/proxima_bot/workspace_registry.py, soft/proxima_bot/updates.py", "anchors": ["cipher", "credential intake/redaction"], "change": "Reuse encrypted secret storage and sensitive-command routing from the existing tokens flow. Extend pre-inbox filtering before accepting new token text."}
+    ],
+    "recommended_new_files": [
+      {"file": "soft/proxima_bot/likes_api.py", "ownership": "Boost adapter and small Crypto Pay adapter using the injected aiohttp session."},
+      {"file": "soft/proxima_bot/likes_store.py", "ownership": "Additive migration, integer money, settings, wallets, ledger, invoices, order reservations and reporting queries."},
+      {"file": "soft/proxima_bot/likes_ui.py", "ownership": "Worker and owner screens and route handlers. Split owner UI into a separate file only if needed for readability."},
+      {"file": "soft/proxima_bot/likes_service.py", "ownership": "Provider submission, payment verification, coverage, terminal settlement and notification handoff. One bounded background service using the existing lifecycle."}
+    ]
+  },
+  "worker_experience": {
+    "route": ["TikTok", "＋ Новый заказ", "Лайки комментариев", "Choose a method", "Enter order details", "Confirm price", "Existing Мои заказы list and order card"],
+    "routing_rules": [
+      "Route only the interactive new:commentlike choice to the selector. Existing resumptions, links from an existing order, likes from collections, retry/top-up actions, and direct internal begin(uid, 'commentlike') callers keep their behavior.",
+      "The current New Order early return requires a pool before showing any mode. Replace it for this entry with a menu that offers comment likes without a pool when Proxima Likes is available, plus the existing account-loading action. Other modes and the Soft branch still require the current pool/preflight. Preserve meaningful denial when no service is available.",
+      "Select Soft to run the original commentlike wizard with its existing access, folder, proxy, volume, queue, reports and draft logic. For Proxima Likes use a short independent route prefix such as pl:. Keep callback data within the 64-byte Telegram limit after workspace scoping. Do not rely on visibility of a button for access control.",
+      "Reuse screen, h, button_row, keyboard, compact navigation and fallback keyboard. Escape handles and URLs. Follow the current edit-in-place navigation rules. Payment/settlement and order result notifications are new messages and never edit whichever screen the user is currently viewing.",
+      "Back from method selection returns to New Order. Back from either method intro returns to the method selector. Back from a field returns to the last editable field and keeps values. Back from top-up or the invoice returns to the interrupted quote if opened there, otherwise the wallet screen. Back from a history order card returns to its originating filtered page. Use scoped continuation tokens and restore on restart. Expired or foreign tokens show a safe return action. An invoice paid after leaving a screen still settles."
+    ],
+    "screen_examples": {
+      "method_selector": {
+        "title": "♡ Лайки комментариев",
+        "text": "Proxima Likes · для одного главного комментария, который ты нашёл вручную. Укажи видео и @username автора. Подходит для заказов от 50 лайков. Оплата с отдельного баланса.\n\nProxima Soft · для главных комментариев и ответов, когда есть ссылки на них. Используется прокси-трафик настроенного источника. Лайки поступают в ходе выполнения заказа.",
+        "buttons": [["Proxima Likes · видео и @username"], ["Proxima Soft · ссылки на комментарии"], ["↶ Новый заказ"]]
+      },
+      "provider_intro": {
+        "title": "♡ Proxima Likes",
+        "fields": [["Цена", "50 ₽ за 1 000 лайков"], ["Доступный баланс", "125,00 ₽"], ["Количество", "От 50 до 1 000 000"]],
+        "text": "Найди главный комментарий в TikTok. Пришли ссылку на видео и @username автора комментария.\n\nДля ответов и заказа по точной ссылке выбери Proxima Soft. Если автор оставил несколько комментариев под одним видео, лайки могут попасть на любой из них. Для точного выбора используй Proxima Soft.",
+        "buttons": [["＋ Создать заказ"], ["💳 Пополнить баланс", "Операции по балансу"], ["↶ Способ заказа"]]
+      },
+      "soft_intro": {
+        "title": "♡ Proxima Soft",
+        "fields": [["Лимит", "До {effective_cap} лайков на комментарий"], ["Прокси", "{actual_proxy_source_label}"]],
+        "text": "Пришли ссылки на главные комментарии или ответы. Можно отправить несколько ссылок, по одной на строку. Лайки поступают постепенно. Начни с небольшого количества, если хочешь экономить прокси-трафик.\n\nДля заказа от 50 лайков на один главный комментарий по видео и @username можно выбрать Proxima Likes.",
+        "input": "Пришли ссылки сообщением на этом же экране.",
+        "buttons": [["↶ Способ заказа"]]
+      },
+      "input_steps": [
+        ["Ссылка на видео", "Пришли ссылку на видео, под которым находится комментарий."],
+        ["Автор комментария", "Пришли @username автора комментария. Например, @comment_author."],
+        ["Количество лайков", "Выбери количество или введи своё. Минимум — {min}. Максимум — {max}."]
+      ],
+      "quote": {
+        "title": "Проверь заказ",
+        "fields": [["Способ", "Proxima Likes"], ["Видео", "{short_video_label}"], ["Автор комментария", "@comment_author"], ["Лайков", "50"], ["Тариф", "50 ₽ за 1 000"], ["К списанию", "2,50 ₽"], ["Текущий баланс", "125,00 ₽"], ["После заказа", "122,50 ₽"]],
+        "buttons": [["Подтвердить · 2,50 ₽"], ["Изменить данные"], ["↶ Количество"]]
+      },
+      "insufficient": {"title": "Не хватает средств", "text": "К списанию {total}. На балансе {balance}. Не хватает {shortage}. Данные заказа сохранены.", "buttons": [["💳 Пополнить баланс"], ["↶ Проверить заказ"]]},
+      "top_up": {
+        "title": "💳 Баланс Proxima Likes",
+        "fields": [["Доступно", "125,00 ₽"], ["Оплачено и ждёт зачисления", "100,00 ₽"]],
+        "text": "Выбери, сколько рублей зачислить. Crypto Bot покажет сумму оплаты в USDT. Если планируешь несколько заказов, удобнее пополнить баланс один раз.",
+        "buttons": [["100 ₽", "300 ₽", "500 ₽", "Другая сумма"], ["↶ Назад"]]
+      },
+      "invoice": {"title": "Счёт на пополнение", "text": "На баланс поступит {rub_amount}. Оплата в USDT через Crypto Bot. Счёт действует до {expires_at_local}.", "buttons": [["Оплатить в Crypto Bot"], ["Проверить оплату"], ["↶ Назад"]]},
+      "payment_pending": {"title": "⏳ Оплата получена", "text": "{rub_amount} ждёт зачисления. Обычно это занимает до 15–30 минут. Ночью зачисление может занять время до утра. Сообщим, когда сумма появится на балансе.", "buttons": [["Обновить статус"], ["↶ Баланс"]]},
+      "payment_credited": {"title": "✅ Баланс пополнен", "text": "Зачислено {rub_amount}. Доступно {wallet_balance}.", "buttons": [["Вернуться к заказу"], ["Баланс"]]},
+      "order_accepted": {"title": "✅ Заказ №{id} принят", "text": "Proxima Likes · @comment_author · 50 лайков. Сумма 2,50 ₽. Статус появится в «Моих заказах».", "buttons": [["Открыть заказ"], ["Мои заказы"]]},
+      "order_unknown": {"title": "⏳ Уточняем отправку", "text": "Заказ №{id} проверяется. Сумма {total} зарезервирована. Повторная отправка сейчас недоступна.", "buttons": [["Открыть заказ"], ["Мои заказы"]]},
+      "order_detail": {"title": "♡ Заказ №{id}", "fields": [["Способ", "Proxima Likes"], ["Статус", "{worker_status}"], ["Автор", "@comment_author"], ["Заказано", "50 лайков"], ["По данным сервиса", "{reported_delivery_or_dash}"], ["Сумма заказа", "2,50 ₽"], ["Возврат", "{refund_or_dash}"]], "buttons": [["Обновить"], ["↶ Мои заказы"]]},
+      "policy_note": "TikTok ограничивает искусственное увеличение вовлечённости и может удалить такие лайки."
+    },
+    "input_and_quote": [
+      "Trim one leading @, validate the comment author's handle using audited syntax, and store a normalized case-insensitive key separately from the printable value. Reject embedded whitespace, URLs in the username field and more than one handle. Use safe fictional examples in production text and tests.",
+      "Require a HTTPS TikTok video URL. Reject comment/reply selectors on the provider branch and reject non-TikTok hosts, credentials, fragments and unrelated paths. For short TikTok links, use the existing bounded TikTok resolver with strict allowed host and redirect validation, or ask for the full /video/ URL when that cannot safely resolve a video. Never fetch arbitrary pasted hosts. Store canonical video identity for active-order and ambiguous-duplicate checks. The video's owner is not necessarily the comment's author.",
+      "Use the live validated supplier min/max and retail rule at quote. Hide quantity presets outside bounds. Display the rate, quantity, total and remaining available balance in the same card. Requote on changed price, supplier contract, expired nonce or changed parameters, and require a new confirmation. A zero or insufficient wallet may browse and quote. Confirm only when the rounded retail price is at least one kopeck and spendable balance covers it. Rate settings that would produce a zero-price minimum order are invalid.",
+      "The form labels its input as a top-level comment request. Syntax checks cannot verify which author's comment Boost will choose. Present that limitation before confirmation and route precise targeting to Soft. Proxima Likes uses no user proxy traffic."
+    ]
+  },
+  "owner_experience": {
+    "route": ["Hub owner menu", "TikTok owner panel", "Boost Likes"],
+    "screens": {
+      "dashboard": {
+        "title": "♡ Boost Likes",
+        "fields": [
+          ["Баланс Boost", "400,00 ₽ · проверен {checked_at}"],
+          ["Доступно на балансах траферов", "300,00 ₽"],
+          ["Зарезервировано в заказах", "0,00 ₽"],
+          ["Нужно держать на Boost", "300,00 ₽"],
+          ["Свободный резерв", "100,00 ₽"],
+          ["Оплачено, ждёт зачисления", "150,00 ₽ · 1 платёж"],
+          ["Не хватает для всех зачислений", "50,00 ₽"],
+          ["Цена траферу", "50 ₽ / 1 000"],
+          ["Тариф Boost", "45 ₽ / 1 000"]
+        ],
+        "warning_examples": ["⚠️ На Boost не хватает {amount} ₽ под текущие обязательства.", "⚠️ Для зачисления всех оплаченных пополнений нужно добавить {amount} ₽.", "⚠️ Баланс Boost не проверен. Автозачисление ждёт сверки."],
+        "buttons": [["Заказы", "Пополнения"], ["Балансы траферов", "Оборот и маржа"], ["Настройки", "↻ Проверить баланс"], ["↶ Панель TikTok"]]
+      },
+      "orders": {
+        "title": "Заказы Boost Likes",
+        "filters": ["Все", "В работе", "Завершены", "Нужна проверка", "Отменены"],
+        "card_fields": ["Локальный №", "Трафер и Telegram ID", "Дата и статус", "Видео и @username", "Запрошено", "Подтверждено API / оценка", "Цена и возврат", "Внешний ID", "Стоимость Boost · фактическая или оценка", "Маржа", "Последняя сверка"],
+        "card_buttons": ["Обновить статус", "Сверить отправку", "↶ Заказы"],
+        "review_actions": ["Bind an external ID only after reading that order from the original supplier credentials. Check it is unused and corresponds to this target and quantity. If status/recent-order metadata omits target identity, show it as unverified and require explicit documented manual confirmation.", "Confirm a definitive rejection with an audit note and release exactly once. Missing from a paged provider list is insufficient evidence on its own.", "Resolve partial/error with recorded evidence and an explicit retained amount or refund. Require a separate confirmation and audit note for changes with financial effect. No blind resubmit button."]
+      },
+      "topups": {
+        "title": "Пополнения Proxima Likes",
+        "filters": ["Ждут зачисления", "Зачислены", "Открыты", "Нужна сверка", "Истекли"],
+        "card_fields": ["Трафер и Telegram ID", "Сумма в рублях", "Фактически оплачено в USDT", "Комиссия Crypto Pay, если известна", "ID счёта", "Оплачен", "Статус", "Свободный резерв Boost"],
+        "buttons": ["Проверить оплату", "Проверить Boost и зачислить", "↶ Пополнения"],
+        "rules": "The owner tops up Boost manually in its existing web portal. Both the refresh button and the periodic job use the same reconciliation and coverage functions. There is no generic mark-paid or bypass-reserve button for Crypto Pay. If an invoice cannot ultimately be fulfilled and the owner refunds it externally, allow an audited terminal record of that confirmed refund under manual review. Keep it out of spendable balance. For an already credited payment, resolve any later dispute through an auditable compensating entry and owner review rather than editing the original record."
+      },
+      "balances": {
+        "title": "Балансы траферов",
+        "fields": ["Трафер", "Доступно", "Зарезервировано", "Оплачено и ждёт", "Зачислено за всё время", "Потрачено на заказы", "Возвраты"],
+        "actions": ["Search by Telegram ID or handle, open wallet operations and filter user orders/top-ups.", "If a support correction is needed, require owner confirmation, amount, reason and unique action ID. A positive manual correction is backed by the same supplier reserve rule. A debit cannot overdraw or consume holds. Mark it as admin adjustment, not a Crypto Pay payment."]
+      },
+      "statistics": {
+        "title": "Оборот и маржа · {period}",
+        "period_buttons": ["Сегодня", "7 дней", "30 дней", "Всё время"],
+        "fields": ["Создано заказов", "Заказано лайков", "Подтверждено данными API", "Оценка по завершённым заказам", "Оплачены пополнения", "Зачислено на балансы", "Сумма заказов до возвратов", "Возвраты по заказам", "Выручка по закрытым заказам", "Себестоимость Boost", "Валовая маржа", "Комиссии Crypto Pay", "К сверке · заказы и суммы"],
+        "kpi_labels": {"estimated": "≈ По оценке", "unknown": "Нет данных", "gross_margin": "Валовая маржа без комиссий", "known_fees": "Известные комиссии Crypto Pay"}
+      },
+      "settings": {
+        "title": "⚙️ Boost Likes · настройки",
+        "fields": ["Приём заказов", "Цена за 1 000 для трафера", "Тариф поставщика · по каталогу", "Минимум и максимум · по каталогу", "Лимит Proxima Soft на комментарий", "API Boost · настроен или отсутствует", "API Crypto Pay · настроен или отсутствует", "Сеть Crypto Pay", "Последняя успешная проверка API"],
+        "buttons": [["Цена для трафера", "Предел Proxima Soft"], ["Токен Boost", "Токен Crypto Pay"], ["Проверить подключения", "Приостановить новые заказы"], ["↶ Boost Likes"]],
+        "rules": ["Set retail RUB per 1000, accepting valid decimal RUB input. Default 50. Changes apply to new confirmations only. Show a zero/negative estimated margin warning with explicit owner confirmation before activating a loss-making rate. Any later increase in the supplier catalogue that would make an order loss-making requires owner acknowledgement of the current rates or a new quote. Never charge a user more than their confirmed price.", "Reuse admin order_volume_caps/set_order_volume_cap for likesPerItem. Default 100; allow lower values down to 1. Preserve separate comment and reply settings for publication modes.", "Tokens are accepted in a private owner-only credential flow. Store ciphertext with the existing persistent key scheme, validate before activation, display only connection state and optional fingerprint, and delete the credential message where possible. Exclude plaintext from input drafts, persisted updates, receipts, exception strings, traces and backups. HTTP logging must never print the Boost query string or Crypto Pay header.", "Validate a candidate Boost key with authenticated RUB balance and matching service fields. Validate a candidate Crypto Pay token with getMe in the selected network. Store credential revisions or prevent old-credential removal while linked orders/invoices are unresolved. Bind a revision/network to every attempt before issuing the request. Use an operator-confirmed funding scope for Boost and prohibit switching to a different wallet while liabilities remain unless all balances are explicitly backed on the new account. Testnet uses separate records and cannot credit production wallets.", "Pause new confirmations and new invoices when the module is paused. A pause, stale token or provider outage must leave polling, reconciliation, read-only history and liabilities functional as far as credentials allow."]
+      }
+    },
+    "notification_examples": {
+      "paid_waiting": "💳 Оплата Proxima Likes получена\n{worker_label} · Telegram ID {uid}\nПолучено {paid_usdt} USDT · к зачислению {amount_rub}\nСчёт №{invoice_number}. Свободный резерв {free_rub}.\nЧтобы зачислить платёж, пополни Boost минимум на {shortage_rub}.\n[Проверить Boost и зачислить] [Открыть платёж]",
+      "paid_auto": "✅ Пополнение Proxima Likes зачислено\n{worker_label} · Telegram ID {uid}\nПолучено {paid_usdt} USDT · зачислено {amount_rub}\nСчёт №{invoice_number}. Свободный резерв Boost {free_after_rub}.\n[Открыть платёж]",
+      "paid_unverified_balance": "💳 Оплата Proxima Likes получена\n{worker_label} · {paid_usdt} USDT · к зачислению {amount_rub}\nБаланс Boost пока не подтверждён. Проверь подключение или обнови баланс.\n[Открыть платёж]",
+      "reserve_shortfall": "⚠️ На Boost не хватает {shortage_rub} под текущие обязательства. Оплачено и ждёт зачисления {pending_rub}.\n[Проверить баланс]",
+      "status_review": "⚠️ Заказ Boost Likes №{id} требует сверки · {reason}.\n[Открыть заказ]"
+    }
+  },
+  "storage_and_accounting": {
+    "schema_contract": {
+      "likes_settings": "Singleton global settings: enabled, retail_rate_k, quote_revision, configured service_id, margin acknowledgement and active credential references. Reuse the existing settings/secret infrastructure where suitable.",
+      "likes_wallets": "user_id PK, available_k INTEGER CHECK >= 0. Create lazily. Never use floating point for wallet amounts. Use timezone only for presentation and reporting boundaries, with timestamps in UTC.",
+      "likes_ledger": "event_key UNIQUE, user_id, kind, delta_k, resulting_available_k, source_id, actor_id nullable, safe reason and created_at. Append-only. Stable event keys: topup:{invoice_id}, hold:{order_id}, release:{order_id}, adjustment:{action_id}. Zero-release orders need no ledger credit. The wallet equals the signed sum of its ledger.",
+      "likes_topups": "local ID PK, user_id, origin_workspace, amount_k, invoice_payload UNIQUE, credential_revision, network, nullable external_invoice_id, state, displayed URL, created/expiry/paid/credited times, paid_asset/paid_amount as decimal strings, fee_asset/fee_amount and receipt review metadata. Unique non-null external invoice ID within its payment credential/app scope. One unresolved invoice creation per user to avoid repeated creation attempts, optionally reuse the same still-active invoice for that user and same amount.",
+      "likes_orders": "local order ID PK, user_id, origin_workspace, quote/confirm nonce UNIQUE, canonical video ID/URL, normalized username and display username, quantity, retail_rate_k, total_k, estimated_supplier_cost_k, supplier currency/service/account/credential revision, state, created/started/settled timestamps, external ID, last provider observation, charge_k nullable, delivered (reported or estimated with provenance) nullable, retained_k and refunded_k. Unique external ID within the supplier account. Index user/history, state/next check and unresolved target. Index and uniqueness policies should match when an order is actually in flight, so a later intentional repeat remains possible.",
+      "likes_form": "One independent Likes draft per user and origin workspace, fields and a short public nonce, scoped return target and quote pricing revision. Persist or use a clearly scoped existing durable draft mechanism that preserves the existing Tokora draft.",
+      "delivery_intent": "Persist paid/credited/order review notification intents with the transition that produces them. Use deterministic event keys and existing outbox relay; a central changes table is unnecessary if the source rows and state-derived events can support an idempotent relay."
+    },
+    "wallet_transitions": [
+      "A verified payment moves to paid_waiting_coverage first. It is prepaid income received but unavailable to spend, and never becomes a wallet ledger entry until credited.",
+      "Crediting an invoice increases available_k and appends the topup ledger row in one immediate transaction that marks the same invoice credited. Duplicate checks, payment confirmations and bot restarts cannot credit twice.",
+      "Confirming an order reserves its exact total: subtract from available_k with a guarded UPDATE and insert the durable order and negative hold ledger row in the same immediate transaction. A second confirmation for the same nonce returns the original order. Keep the reservation visible while outcome is uncertain.",
+      "On final settlement release any refundable amount, write the positive release once, set the retained amount and terminal status atomically. A Completed order retains its full customer price. A definite zero-fill rejection releases all. For a partial completion, apply the rounding and evidence rules below. No financial transaction performs HTTP or Telegram calls."
+    ],
+    "coverage_rules": {
+      "available_liability_k": "Sum of available_k for all production wallet users, including inactive and blocked users whose money remains on account.",
+      "reserved_liability_k": "Sum of outstanding refundable retail holds for nonterminal orders. Including these is conservative while the supplier has debited its cost and the user may still be owed a release.",
+      "required_provider_k": "available_liability_k + reserved_liability_k. Use the full retail liability the owner requested. Do not multiply it by 45/50.",
+      "effective_provider_k": "Last valid fresh RUB supplier balance minus the upper quoted cost for any earlier ambiguous/unsettled add whose debit is not proven reflected by that balance. Do not separately subtract debts confirmed already inside the snapshot. If a debit cannot be bounded or the snapshot is unknown, disable automatic allocation until reconciliation. Clamp displayed free reserve to zero and show shortfall separately.",
+      "free_coverage_k": "max(0, effective_provider_k - required_provider_k)",
+      "current_shortage_k": "max(0, required_provider_k - effective_provider_k)",
+      "pending_shortage_k": "max(0, required_provider_k + sum_of_verified_pending_topups_k - effective_provider_k)",
+      "instant_credit": "If one verified pending payment fits free_coverage_k, credit the entire amount; equality is sufficient. Credit oldest paid invoices that fit in deterministic paid_at/local-ID order. A large unmatched invoice does not block a smaller one that fits. Show each payment separately. Recompute within the same transaction and decrease free reserve after each credit. Partial invoice credits are out of scope.",
+      "examples": [
+        {"wallets_rub": [250, 50], "provider_rub": 400, "new_top_up_rub": 100, "result": "Credited immediately after verification. Required reserve becomes 400 RUB and free reserve is 0."},
+        {"wallets_rub": [250, 50], "provider_rub": 400, "new_top_up_rub": 150, "result": "Paid and waiting. Owner needs 50 RUB more on Boost to credit this payment."},
+        {"wallets_rub": [250, 50], "provider_rub": 280, "new_top_up_rub": 100, "result": "Current wallet shortfall is 20 RUB. A total 120 RUB more is required before crediting the new payment."},
+        {"wallets_rub": [250, 50], "provider_rub": 400, "new_top_ups_rub": [70, 70], "result": "One payment is credited. The other waits with 30 RUB free reserve and a 40 RUB shortage."}
+      ],
+      "freshness_and_concurrency": [
+        "Use a freshly fetched balance before allocations and a fresh supplier balance before dispatching a paid external order. Do not treat an API failure as zero balance or funds available. A dashboard may show a labeled stale last value. Recheck pending credits on verified payment, owner refresh, and the normal bounded background poll after a supplier deposit.",
+        "Use one global provider cash-operation lane, not an asyncio lock per cabinet. In one process an asyncio lock plus immediate transactions and SQL compare-and-set claims suffice only if the app is deployed as one active service. For overlapping/restarted processes put the lane under a durable fenced lease in the primary store or share the existing single-writer mechanism. Lease ownership, snapshot epoch and attempt identity must be checked immediately before local allocation. Never let a late read or attempt result overwrite a newer state.",
+        "Serialize provider balance reads used for allocation with calls that can debit that account. Invalidate a cached balance when an add starts, an account changes, or remote funds are adjusted. Recovery of a claimed add without receipt changes it to submission_unknown and budgets its unresolved cost rather than issuing another add. A fresh read can still be ambiguous when the previous request may debit later. The provider owner should use a dedicated RUB balance for this feature; unrelated external spending is not serialized by this application, so the next check must surface any shortfall.",
+        "The strict full-retail reserve gates new topup credits. It must not stop an existing funded user's order solely because the aggregate reserve is below target. For order dispatch check this order's provider cost, subtract unresolved supplier exposure, then either submit or put the order in a funded-user queue with a clear status and a safe cancel/release before the external add starts. A known provider prepaid balance shortage is different from an unknown submission."
+      ]
+    },
+    "reporting_rules": [
+      "Count local accepted confirmations as created orders, including waiting or cancelled orders. Exclude drafts and duplicate confirmations. Aggregate requested likes separately from delivered likes.",
+      "A provider-reported delivered count is exact only if a validated field in the actual API contract supports it. For Completed with no count, show requested quantity as a provider-status-based estimate. Partial or unresolved without delivery data remains unknown. Never count a status payload's quantity as likes delivered. Retain a data provenance flag and sample timestamp.",
+      "Tender topups, credited amounts and balances are cash/credit figures. Order turnover is customer order amounts before refunds, paid-order revenue is retained amounts on settled orders, and gross margin is settled revenue minus net confirmed supplier charges. Show missing or estimated supplier charges separately with their own margin estimate. Sum charges using the order's recorded funding scope and currency. Avoid counting active holds as realized revenue.",
+      "At 50 RUB retail and 45 RUB supplier rate, 1000 likes gives 5.00 RUB indicative gross margin. A 50-like order is 2.50 RUB retail and approximately 2.25 RUB cost, leaving 0.25 RUB before fees. Record real net supplier charge where the API or owner-confirmed data establishes it. A provider cost estimate never silently becomes actual. Show Crypto Pay fees separately and keep fee currency explicit. Only report a net fee-adjusted RUB figure when conversion evidence is available and consistently applied.",
+      "Use confirmed clock cutoffs for each metric: order created_at for order volume, settled_at for sales and margin, paid_at for receipts, credited_at for wallet credit. Show period and timezone in the owner UI. Do not mix activity from old backups into the new reports."
+    ]
+  },
+  "crypto_pay_integration": {
+    "requests": {
+      "production_base": "https://pay.crypt.bot/api/",
+      "testnet_base": "https://testnet-pay.crypt.bot/api/",
+      "authentication": "Crypto-Pay-API-Token request header. Use the dedicated @CryptoBot payment app created by the owner, not the Telegram Bot API token.",
+      "create_method": "POST createInvoice",
+      "create_fixture": {"currency_type": "fiat", "fiat": "RUB", "accepted_assets": "USDT", "amount": "100.00", "payload": "pl:opaque-intent-id", "description": "Пополнение баланса Proxima Likes", "allow_comments": false, "allow_anonymous": false, "expires_in": 1800},
+      "check_method": "POST getInvoices with invoice_ids as comma-separated IDs and no status filter when reconciling mixed states. Accept the documented array and a verified items wrapper if the actual response uses it. A missing row is not a paid, expired or rejected receipt.",
+      "url_field": "bot_invoice_url. Allow only HTTPS Telegram invoice links from the expected Crypto Bot or CryptoTestnetBot namespace. User-facing preview shows RUB credit and states payment is in USDT. Display a USDT estimate only when using a current authoritative quote and label it as an estimate. The paid_asset and paid_amount fields are the receipt values to show after payment.",
+      "minimal_update_path": "Poll open/uncertain invoices in bounded batches with retry/backoff. A user 'Проверить оплату' button and owner refresh call the same verifier with rate limiting. No new webhook endpoint is required. If adding a webhook later, verify the Crypto Pay signature over raw bytes using the official HMAC key derivation and reuse the same idempotent settlement path."
+    },
+    "state_machine": [
+      "Persist creating with a random payload, amount, owner ID and credential revision before calling createInvoice. Claim each attempt once. Activate the invoice only after its ID, opaque payload, RUB amount, URL and scope have been validated. Save verified provider expiration_date where available; keep it distinct from local retry deadlines.",
+      "A definitive creation rejection goes to creation_failed; a timeout or unreadable response goes to creation_unknown. Do not issue another createInvoice for the same intent just because a response was lost. Reconcile by listing recent invoices under the original credential and matching exact payload, fixture amount, asset/currency policy and time window. If missing or multiple, surface a review state. A provider-confirmed expiry or operator-supported definitive outcome releases the creation guard. Keep searching an existing invoice ID after a local timeout so genuine late confirmations are not lost.",
+      "A paid receipt is accepted only from the original Crypto Pay scope and expected network, with matching external ID, opaque payload, status paid, currency_type fiat, fiat RUB, exact face amount and positive paid_amount in USDT. Ownership comes from the local intent rather than a Telegram payer identifier. Bind verified receipt metadata once and never interpret screenshots, messages, a client-side redirect or a guessed exchange rate as payment.",
+      "In the same transaction as recording the first verified payment, persist the paid event. Schedule coverage check immediately. If covered, retain one combined paid-and-credited owner notice and send the user the success notice. If not covered or the balance check is inconclusive, send both sides the waiting status. Later credit sends a new result once. Coalesce an immediate credit with the paid event to avoid a false waiting notice. If coverage check is delayed, release the waiting notice through the persisted event and let credit notify later.",
+      "Repeat callbacks, restarts and polling use the stored payment and quote; paying never submits a Likes order automatically. The user returns to the saved quote and explicitly confirms with a still-current price. A verified provider-expired invoice with no payment can be replaced. Never delete a paid/pending invoice to free a slot."
+    ]
+  },
+  "boost_integration": {
+    "transport": "Reuse the old provider adapter shape for HTTPS GET https://boost-project.pro/api/v1. The key parameter is sensitive. Pin the origin, disable redirects and sanitize logs and errors before storing. Reuse the shared session for reads. For action=add ensure one wire attempt, including HTTP-client connection retries and middleware; check the installed aiohttp version because retryable GET connections can otherwise replay the request below the adapter. Use a supported no-replay transport or isolated session if required. Do not change the method unless the supplier contract confirms support. Bounded retries for read-only catalogue/balance/status/orders are safe.",
+    "contracts": {
+      "services": {"request_fields": ["key", "action=services"], "validation": "Find the configured service ID in the authenticated service list. Require expected category/product and link,username semantics, valid positive Decimal rate and positive min/max; consume the actual bounds. A reused ID for another type, unknown/malformed payload or missing auth disables paid confirmations. Reference ID 5 and 45 RUB are defaults only."},
+      "balance": {"request_fields": ["key", "action=balance"], "validation": "Require explicit RUB and a finite nonnegative value. Parse a Decimal, flooring at the kopeck boundary for coverage so spendable capacity is never rounded up. Unknown balance is a separate result."},
+      "add": {"request_fields": ["key", "action=add", "service", "link", "quantity", "username"], "validation": "Send the normalized author handle without @ and the canonical video URL. Classify a valid ID receipt, a definite provider rejection with no receipt, and ambiguous submission distinctly. A valid ID combined with an error, conflicting IDs, apparent success without an ID, timeout, broken body, unexpected HTTP/gateway errors or lost persistence is ambiguous. Never retry add automatically."},
+      "status": {"request_fields": ["key", "action=status", "order"], "validation": "Check that the returned order identity matches. Accept only known states and valid bounded fields. Save status, optional charge and optional independently documented delivery count with provenance. Unknown/missing/mismatched responses keep the prior state and update check-health metadata. A canceled response alone does not imply a zero charge or delivery if the actual provider contract allows a mixed result."},
+      "orders": {"request_fields": ["key", "action=orders", "limit"], "validation": "Use for owner reconciliation candidates. Do not auto-bind from time proximity or a non-unique video/author match. Never use its absence alone to justify repeating a charge."}
+    },
+    "order_state_machine": [
+      "reserved or waiting_supplier_balance → submitting → accepted/running → completed. Persist submitting with a single claim, immutable request parameters and cost protection before remote mutation. A queued order that has not reached submitting may be canceled and released by its owner. New insufficient-provider orders remain funded and cancelable instead of being reported sent.",
+      "submitting → submission_unknown when the outcome cannot be proven, including process death between network send and local persistence. Show 'Уточняем отправку'. Keep the hold. For the same user and canonical target, prevent a duplicate until reconciled. Permit explicit later orders when the previous one is resolved. Known receipt IDs can be reattached only after validation.",
+      "submitting → rejected on a confirmed terminal rejection with no accepted receipt. Release the customer amount exactly once. accepted/running → canceled only after confirmed zero fill/full refund under the provider's semantics. Partial or contradictory cancellation enters review pending verified settlement.",
+      "completed consumes the hold at its agreed total, records verified charge when available and marks estimated delivery if there is no direct count. For confirmed partial delivery D of Q, retain min(total, round_half_up(rate_k × D / 1000)); release the difference. If D is unavailable or disputed, keep the reserved state in review and require an explicit audited outcome. A terminal stale or duplicate observation must not reopen, double-settle or overwrite the state.",
+      "Do not assume the seller's actual charge equals its rate at confirmation. Retain the quote-time and dispatch-time estimate for diagnostics where relevant. Verify charge against the supplier's account scope and documented currency. Mark anomalous or altered terminal accounting for owner review and use ledger corrections where needed."
+    ]
+  },
+  "unified_history": {
+    "worker_view": "Keep the existing Мои заказы entry and tab labels. Merge provider and original local Soft rows before pagination using created timestamp and stable source plus ID tie-breaker. Preserve page sizes, existing access and display rules. Include Proxima Likes in Все, active reservations/running in Активные, definitive terminal rows in История, provider-waiting in Очередь, and failed/review rows as appropriate in Ошибки. Localize status labels, and make a review still visible in All and Active if the hold is open. Avoid a public Likes-specific orders menu.",
+    "projection": "Use a lightweight projection with source, public ID, name, owner ID, state group, created_at, status label, subtitle and detail callback. For one DB an indexed SQL UNION ALL projection is simple. For alternate cabinet DBs use bounded sorted reads and a merge, or a safe same-transaction query over an attached database if consistent with current storage. Include the owner's own provider-backed orders in their existing local Мои заказы view, distinct from remote Tokora Все задачи. Filter both sources before merging and paginate the combined result. Show assigned cabinet Soft history as before and the same user's globally scoped Proxima Likes history. Never project another user's records.",
+    "detail": "Use BotApp.tasks/order_entry style and the matching owner/member route. A new pl:o:<id> route opens the provider card after checking user ownership. The existing task:<id>, reports, stop and refresh routes remain for Tokora orders. Owner-only Boost filters come from the central provider table and do not depend on Tokora availability.",
+    "provider_status_labels_ru": {
+      "reserved": "В очереди",
+      "waiting_supplier_balance": "Ожидает запуска",
+      "submitting": "Отправляется",
+      "submission_unknown": "Уточняем отправку",
+      "accepted": "Заказ принят",
+      "running": "В работе",
+      "completed": "Завершён",
+      "review": "Идёт проверка",
+      "partial_settled": "Частично выполнен",
+      "canceled": "Отменён · сумма возвращена",
+      "rejected": "Не запущен · сумма возвращена"
+    },
+    "privacy_and_status": "User cards show the Proxima method, local ID, target, count, snapshot price, reserve/refund and readable status. Hide the supplier name, external ID, rates, balance and diagnostics from public output without using a proprietary fulfillment claim. Present waiting, taken, running, completed, partial, canceled and review states truthfully."
+  },
+  "reference_code": {
+    "reading_note": "Each lines array is a Python example. Join with newline characters. Pure money and request/receipt helpers are copyable. Integration snippets intentionally refer to explicit service and Store interfaces to implement on top of this repository. Keep the surrounding ownership, error-handling and transaction rules when adapting them.",
+    "money_and_invoice_body": {
+      "file": "soft/proxima_bot/likes_store.py for money, likes_api.py for the request builder",
+      "lines": [
+        "from decimal import Decimal, InvalidOperation",
+        "",
+        "def price_k(rate_k: int, quantity: int) -> int:",
+        "    if type(rate_k) is not int or rate_k <= 0 or type(quantity) is not int or quantity <= 0:",
+        "        raise ValueError('Invalid rate or quantity')",
+        "    return (rate_k * quantity + 500) // 1000",
+        "",
+        "def exact_rub_k(value: str) -> int:",
+        "    try:",
+        "        rub = Decimal(value)",
+        "    except (InvalidOperation, TypeError, ValueError):",
+        "        raise ValueError('Invalid RUB amount') from None",
+        "    if not rub.is_finite() or not Decimal('0') <= rub <= Decimal('1000000000'):",
+        "        raise ValueError('Invalid RUB amount')",
+        "    kopecks = rub * 100",
+        "    if kopecks != kopecks.to_integral_value():",
+        "        raise ValueError('RUB amount must be whole kopecks')",
+        "    return int(kopecks)",
+        "",
+        "def rub_text(amount_k: int) -> str:",
+        "    rubles, kopecks = divmod(amount_k, 100)",
+        "    return f'{rubles}.{kopecks:02d}'",
+        "",
+        "def create_invoice_body(amount_k: int, opaque_payload: str, expires_in: int = 1800) -> dict:",
+        "    if type(amount_k) is not int or amount_k <= 0:",
+        "        raise ValueError('Invalid top-up')",
+        "    return {'currency_type': 'fiat', 'fiat': 'RUB', 'accepted_assets': 'USDT',",
+        "            'amount': rub_text(amount_k), 'payload': opaque_payload,",
+        "            'description': 'Пополнение баланса Proxima Likes', 'allow_comments': False,",
+        "            'allow_anonymous': False, 'expires_in': expires_in}"
+      ]
+    },
+    "crypto_pay_client_and_receipt": {
+      "file": "soft/proxima_bot/likes_api.py",
+      "lines": [
+        "import asyncio",
+        "from decimal import Decimal, InvalidOperation",
+        "import aiohttp",
+        "",
+        "class CryptoPayUnavailable(RuntimeError):",
+        "    pass",
+        "",
+        "async def crypto_call(session, token, testnet, method, body):",
+        "    if method not in {'getMe', 'createInvoice', 'getInvoices'}:",
+        "        raise ValueError('Unsupported Crypto Pay method')",
+        "    host = 'testnet-pay.crypt.bot' if testnet else 'pay.crypt.bot'",
+        "    try:",
+        "        async with session.post(f'https://{host}/api/{method}', json=body,",
+        "                                headers={'Crypto-Pay-API-Token': token},",
+        "                                timeout=aiohttp.ClientTimeout(total=10),",
+        "                                allow_redirects=False) as reply:",
+        "            status, data = reply.status, await reply.json()",
+        "    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):",
+        "        raise CryptoPayUnavailable('Crypto Pay response unavailable') from None",
+        "    if not 200 <= status < 300 or not isinstance(data, dict) or data.get('ok') is not True:",
+        "        raise CryptoPayUnavailable('Crypto Pay request unconfirmed')",
+        "    return data.get('result')",
+        "",
+        "def verified_paid_receipt(row, invoice):",
+        "    # Call only with a server-side response under row's original credential and network.",
+        "    if not isinstance(invoice, dict) or invoice.get('status') != 'paid':",
+        "        return False",
+        "    invoice_id = invoice.get('invoice_id')",
+        "    if type(invoice_id) is not int or invoice_id <= 0 or invoice_id != row['external_invoice_id']:",
+        "        return False",
+        "    try:",
+        "        paid = Decimal(invoice['paid_amount'])",
+        "        return (invoice.get('payload') == row['invoice_payload']",
+        "                and invoice.get('currency_type') == 'fiat' and invoice.get('fiat') == 'RUB'",
+        "                and exact_rub_k(invoice['amount']) == row['amount_k']",
+        "                and invoice.get('paid_asset') == 'USDT' and paid.is_finite() and paid > 0)",
+        "    except (InvalidOperation, KeyError, TypeError, ValueError):",
+        "        return False"
+      ],
+      "notes": "Import exact_rub_k from the chosen money location. The sample intentionally maps API errors conservatively. Add a narrow typed rejection classification only for documented structured errors that conclusively exclude invoice creation. Retry the read path outside the adapter, honor 429 backoff and never retry createInvoice blindly. A receipt with paid status but mismatched immutable fields goes to owner review; an ordinary active response remains open."
+    },
+    "boost_add_parameters": {
+      "file": "soft/proxima_bot/likes_api.py",
+      "lines": [
+        "def boost_add_params(secret, claimed_order):",
+        "    return {'key': secret, 'action': 'add',",
+        "            'service': claimed_order['service_id'],",
+        "            'link': claimed_order['video_url'],",
+        "            'username': claimed_order['normalized_username'],",
+        "            'quantity': claimed_order['quantity']}",
+        "",
+        "async def dispatch_claimed_order(store, boost, claimed_order):",
+        "    # The SQL claim already committed (state=submitting), before any call that can charge.",
+        "    # add_once is the adapted legacy create_order with one-attempt classification.",
+        "    reply = await boost.add_once(claimed_order)",
+        "    if reply.outcome == 'accepted':",
+        "        store.bind_receipt_once(claimed_order['id'], reply.external_id, reply.metadata)",
+        "    elif reply.outcome == 'definitely_rejected':",
+        "        store.release_rejected_order_once(claimed_order['id'], reply.safe_reason)",
+        "    else:",
+        "        store.mark_submission_unknown(claimed_order['id'], reply.safe_reason)"
+      ],
+      "notes": "Caller holds the provider cash lane. If the call raises or save fails after send, the durable submitting row is still recoverable; background recovery marks it unknown. Enforce expected state and unique external ID in the Store methods. No branch may resubmit."
+    },
+    "atomic_ledger_and_coverage": {
+      "file": "soft/proxima_bot/likes_store.py",
+      "lines": [
+        "def append_wallet_event_locked(conn, event_key, uid, delta_k, kind, source_id, now):",
+        "    # Caller owns an immediate transaction and aborts it if any invariant fails.",
+        "    if conn.execute('SELECT 1 FROM likes_ledger WHERE event_key=?', (event_key,)).fetchone():",
+        "        return False",
+        "    conn.execute('INSERT INTO likes_wallets (user_id, available_k) VALUES (?, 0) '",
+        "                 'ON CONFLICT(user_id) DO NOTHING', (uid,))",
+        "    update = conn.execute('UPDATE likes_wallets SET available_k=available_k+? '",
+        "                          'WHERE user_id=? AND available_k+?>=0', (delta_k, uid, delta_k))",
+        "    if update.rowcount != 1:",
+        "        raise ValueError('Insufficient available balance')",
+        "    (available_k,) = conn.execute('SELECT available_k FROM likes_wallets WHERE user_id=?', (uid,)).fetchone()",
+        "    conn.execute('INSERT INTO likes_ledger '",
+        "                 '(event_key,user_id,kind,delta_k,resulting_available_k,source_id,created_at) '",
+        "                 'VALUES (?,?,?,?,?,?,?)', (event_key, uid, kind, delta_k, available_k, source_id, now))",
+        "    return True",
+        "",
+        "def credit_covered_topups(store, snapshot, now):",
+        "    with store.db._write_transaction():",
+        "        # Snapshot is already fetched. Validate account, currency, freshness and fenced lane.",
+        "        store.assert_allocation_snapshot_locked(snapshot, now)",
+        "        free_k = max(0, store.effective_provider_k_locked(snapshot) - store.wallet_liability_k_locked())",
+        "        for row in store.pending_topups_that_may_fit_locked(free_k):",
+        "            if row['amount_k'] > free_k:",
+        "                continue",
+        "            if not store.mark_credited_if_pending_locked(row['id'], now):",
+        "                continue",
+        "            applied = append_wallet_event_locked(store.db.conn, f\"topup:{row['id']}\",",
+        "                                                 row['user_id'], row['amount_k'], 'topup', row['id'], now)",
+        "            if not applied:",
+        "                raise RuntimeError('Duplicate wallet credit for a pending invoice')",
+        "            free_k -= row['amount_k']",
+        "            store.insert_event_intent_locked('credited', row['id'])"
+      ],
+      "notes": "pending_topups_that_may_fit_locked returns already verified paid-waiting rows ordered by paid_at and local ID with a bounded batch. Preserve the primary transaction scope and unique ledger constraint. Reserve order funds with the same helper using hold:{id} and a negative total. Poll/refresh callers use the same allocation lane. Check the configured application amount bounds and integer capacity before persistence."
+    },
+    "routing_integration": {
+      "file": "soft/proxima_bot/extended.py and likes_ui.py",
+      "lines": [
+        "# Inside the callback router, after workspace callback resolution:",
+        "if data == 'new:commentlike':",
+        "    return await self.likes_method_menu(uid)",
+        "if data == 'pl:soft':",
+        "    if not self.db.is_active(uid, self.cfg.owner_id):",
+        "        return await self.access(uid)",
+        "    if self.mode_restricted(uid, 'commentlike') or not self.has_order_pool(uid):",
+        "        return await self.likes_soft_unavailable(uid)",
+        "    return await self.begin(uid, 'commentlike')",
+        "if data.startswith('pl:'):",
+        "    return await self.likes_ui.callback(uid, query)",
+        "",
+        "# Inside the provider confirm route:",
+        "# 1. Load a worker-owned quote from the opaque nonce and revalidate eligibility.",
+        "# 2. If price/expiry/parameters changed, issue a new quote and stop.",
+        "# 3. In one transaction insert the unique order, apply hold:{id} and save dispatch intent.",
+        "# 4. Wake the shared service. Render the order card from persisted state."
+      ],
+      "notes": "Validate no conflict with old new:commentlike delivery from stale keyboards. Wire the Soft intro copy and Back into the first existing like_links wizard screen, avoiding an extra confirmation screen. Admin callbacks must route through the existing owner gate. Keep the normal text intake for all unrelated drafts and commands."
+    }
+  },
+  "implementation_order": [
+    "Read the named working-tree source, local developer instructions and both API contracts. The existing repo has user edits. Work additively and preserve them. Preserve the legacy repository and its data.",
+    "Add central migration and finance helpers with checks and uniqueness first. Wire one shared service instance to the primary Soft DB. Use the existing DB backup and deployment assumptions; report any secrets-key restoration dependency.",
+    "Adapt the minimal Boost reads and one-attempt add and implement Crypto Pay getMe/createInvoice/getInvoices. Keep the initial public feature paused until keys and the validated catalogue are usable.",
+    "Build durable invoice and order state transitions, the coverage allocation and terminal settlement, and reuse the background worker lifecycle and notification outbox. Enforce owner/user authorization at each route and operation before writing UI.",
+    "Wire the existing TikTok order entry to the method selector. Reuse the Soft wizard and layout. Add the provider-backed form, quote and wallet. Merge the two types in the existing order list. Add the Boost Likes owner dashboard, orders, topups, wallet views, statistics and settings.",
+    "Run the specified mocked tests and existing regression suites. Keep production tests read-only unless the operator explicitly provides authorization and calls for a controlled paid live test. Deliver a summary with changed files, verifications and any behavior the operator needs to configure."
+  ],
+  "acceptance_tests": [
+    "Navigation: both choices open from TikTok/New Order/Лайки комментариев; Proxima Likes is reachable without a pool; Soft still asks for a pool when needed. Pending top-up returns to the same quote and does not erase the Soft draft. Back works on rich and plain fallbacks, invoice return, filtered history pages and expired callbacks.",
+    "Tokora: main-comment links, reply links and ID formats produce the existing valid payload; use a mocked POST /v1/tasks and inspect kind, one target representation, likesPerComment, accountFolder and requestId. Check 100 default and lowered likesPerItem admin cap at input, confirmation and queued dispatch. Existing collection/failed/upgrade/retry paths bypass the new selector. Confirm proxy copy matches actual personal, shared or purchased scope, and existing accounting and access still apply.",
+    "Validation: Boost accepts one canonical video+author; rejects a comment/reply selector and a hostile or misdirected URL. Quantity at live min/max is accepted; invalid/changed catalogue disables submission. Confirm two different accounts on the same video are independent distinct orders. Same author with multiple top-level comments clearly warns about ambiguity.",
+    "Price: 50 likes × 50 RUB per 1000 = 2.50 RUB retail, supplier reference cost 2.25 RUB, indicative gross margin 0.25 RUB. Lower and higher volumes, rounding ties, repriced quote, invalid decimal input, high input bounds and insufficient wallet have deterministic outcomes. New prices never alter settled orders or the face value of open invoices.",
+    "Wallet and payments: valid RUB + USDT receipt is verified by server, same invoice delivered twice credits once, mismatched ID/payload/amount/asset/credential never credits, no screenshot confirmation, expiry/redelivery works, paid while access expired still settles, and testnet cannot credit mainnet. Cover timeout on invoice creation and matching the pending payload after restart.",
+    "Coverage: all numeric scenarios above plus simultaneous topups, a stale balance, foreign currency, a failed balance check, a supplier debit interleaving the snapshot, owner account/key change, restart during an invoice credit, and external top-up followed by recheck. Test a provider funded order waiting and its valid cancel/release. Owner notice is idempotent and shows the right deficit; customer waiting copy does not send on immediate fiat credit.",
+    "Orders: double-click and two concurrent confirmations do not double debit or duplicate an external add; unknown responses and process failure after send can be reconciled; only a confirmed rejection releases all. Check partial handling, explicit unknown delivery, no double refund, same-target unknown guard and no stale state regression. Credit and order reservation events survive restart.",
+    "History and admin: interleaved equal-time rows sort deterministically across pages; no records disappear or repeat within pagination. Own history details open and return to the correct filtered list, an expired user can see owned history, and a forged user or admin callback cannot read another wallet or mutate privileged state. Owner filters and metrics use trustworthy counts, actual vs estimated spend is labeled, and no secrets leak to inbox, logs, worker screens or outbox.",
+    "Regression baseline: run the relevant files under soft/tests for order flows, guided order form, order policy, all order cards, order recovery, owner console, rich UI, edit-in-place and Hub draft preservation. New focused tests are justified for the new money/concurrency paths and API fixtures."
+  ],
+  "scope_guardrails": [
+    "Use the existing bot, database, lifecycle, UI layouts and update transport. The legacy bot stays an offline code reference. Do not install a second Telegram bot, payment SDK, web server or database for this feature unless the implementation proves an existing component cannot meet the contract.",
+    "Keep xRocket, subscriptions, traffic payout balances, offers, account assignment, order templates, media flows, proxy accounting and Tokora task scheduling isolated from the new wallet. Keep existing callers and historical rows working.",
+    "Keep production credentials out of this brief, examples, repo and committed fixtures. Do not copy legacy balances, tokens, logs, database backups or user data. Do not automate supplier funding or crypto transfers in v1."
+  ]
+}

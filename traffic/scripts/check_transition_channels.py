@@ -705,7 +705,7 @@ def _test_database_rules() -> None:
                         "show_caption_above_media": False,
                     },
                 )
-                assert valid
+                assert not valid and _reason == runtime.RESTRICTED
                 assert link_fingerprint(OLD_LINK) in own
                 assert link_fingerprint(FOREIGN_LINK) in foreign
 

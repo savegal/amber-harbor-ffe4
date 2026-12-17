@@ -8,10 +8,13 @@ import inspect
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import EditMessageText, SendMessage
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -19,6 +22,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import app
+import db
 from db import Worker, session
 
 
@@ -250,7 +254,13 @@ def main() -> int:
         assert feedback_pos > min(render_positions), handler.__name__
 
     assert "message is not modified" in inspect.getsource(app.adm_worker_payments)
-    asyncio.run(check_worker_card_refresh())
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    try:
+        db.Base.metadata.create_all(engine)
+        with patch.object(db, "SessionLocal", sessionmaker(bind=engine, expire_on_commit=False)):
+            asyncio.run(check_worker_card_refresh())
+    finally:
+        engine.dispose()
 
     links_source = inspect.getsource(app.offer_links_refresh)
     legacy_links_source = inspect.getsource(app.offer_links_refresh_noid)

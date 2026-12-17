@@ -1,13 +1,32 @@
 import asyncio
 import logging
+import os
 import signal
 import sys
+from ipaddress import IPv4Address
+from socket import AF_INET
 import aiohttp
+from aiohttp.resolver import ThreadedResolver
 from .api import Telegram
 from .config import Config
 from .advanced_db import ExtendedStore
 from .hub_server import HubHttpServer
 from .workspace_app import WorkspaceApp
+
+
+class _TelegramIPv4Resolver(ThreadedResolver):
+    def __init__(self, address: str):
+        super().__init__()
+        self.address = str(IPv4Address(address))
+
+    async def resolve(self, host, port=0, family=AF_INET):
+        return await super().resolve(self.address if host == "api.telegram.org" else host, port, family)
+
+
+def _create_http_session() -> aiohttp.ClientSession:
+    address = os.getenv("TELEGRAM_API_IPV4", "").strip()
+    connector = aiohttp.TCPConnector(resolver=_TelegramIPv4Resolver(address)) if address else None
+    return aiohttp.ClientSession(connector=connector)
 
 
 def _install_shutdown_signals(loop: asyncio.AbstractEventLoop, run_task: asyncio.Task):
@@ -63,7 +82,7 @@ async def main() -> None:
     db=ExtendedStore(cfg.database_path,timezone_name=cfg.timezone_name)
     db.owner_id=cfg.owner_id
     try:
-        async with aiohttp.ClientSession() as session:
+        async with _create_http_session() as session:
             tg=Telegram(session,cfg.telegram_token)
             app=WorkspaceApp(cfg,db,tg,session)
             hub_server = (

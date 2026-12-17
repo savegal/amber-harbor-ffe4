@@ -34,7 +34,7 @@ from sqlalchemy.orm import aliased
 
 from config import CFG
 from admin_audit import add_admin_audit_tx
-from db import Offer, Worker, WorkerOfferLink, session
+from db import Offer, Setting, Worker, WorkerOfferLink, session
 from teamlead_access import is_owner
 from autoresponder_models import (
     ReplyAccount,
@@ -43,6 +43,8 @@ from autoresponder_models import (
     ReplyDialog,
     ReplyInbox,
     ReplyJob,
+    ReplyLinkAutomation,
+    ReplyLinkJob,
     ReplyNotice,
     ReplyPairing,
     ReplyProfile,
@@ -57,6 +59,12 @@ PAIRING_ACCOUNT_IN_USE = (
 ACCESS_DENIED_TEXT = (
     "Администратор запретил вам пользоваться автоответчиком. "
     "Автоответ остановлен. Включить его можно будет только после разрешения администратора."
+)
+AUTORESPONDER_TRAFFERS_SETTING_KEY = "autoresponder_traffers_enabled"
+GLOBAL_DISABLED_TEXT = "Автоответчик отключён администратором."
+HELPER_GLOBAL_DISABLED_TEXT = (
+    "Доступ к боту с этого аккаунта заблокирован на время пока не включена функция автоответчика, "
+    "пользуйтесь ботом со своего личного аккаунта"
 )
 _UNSET = object()
 # Keep optional SQL outside the default executor used by durable lead ingest.
@@ -83,6 +91,32 @@ def allowed(worker):
         and not worker.is_blocked
         and (worker.is_approved or is_owner(worker.tg_id))
     )
+
+
+def traffers_autoresponder_enabled_tx(s) -> bool:
+    row = s.scalar(
+        select(Setting).where(Setting.key == AUTORESPONDER_TRAFFERS_SETTING_KEY)
+    )
+    if row is None or row.value is None:
+        return True
+    return str(row.value).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def traffers_autoresponder_enabled() -> bool:
+    with session() as s:
+        return traffers_autoresponder_enabled_tx(s)
+
+
+def traffer_autoresponder_feature_enabled_tx(s, tg_id: int | None) -> bool:
+    if tg_id is not None and is_owner(tg_id):
+        return True
+    return traffers_autoresponder_enabled_tx(s)
+
+
+def traffer_autoresponder_feature_enabled(tg_id: int | None) -> bool:
+    if tg_id is not None and is_owner(tg_id):
+        return True
+    return traffers_autoresponder_enabled()
 
 
 class ReplyError(ValueError):
@@ -131,7 +165,15 @@ async def _run_db(executor, function, args, kwargs):
     return result
 
 
-def _worker(s, *, tg_id=None, worker_id=None, lock=True, allow_denied=False):
+def _worker(
+    s,
+    *,
+    tg_id=None,
+    worker_id=None,
+    lock=True,
+    allow_denied=False,
+    allow_globally_disabled=False,
+):
     q = (
         select(Worker).where(Worker.tg_id == tg_id)
         if tg_id is not None
@@ -142,6 +184,10 @@ def _worker(s, *, tg_id=None, worker_id=None, lock=True, allow_denied=False):
         raise ReplyError(
             "Автоответчик доступен одобренному трафферу с действующим доступом."
         )
+    if not allow_globally_disabled and not traffer_autoresponder_feature_enabled_tx(
+        s, w.tg_id
+    ):
+        raise ReplyError(GLOBAL_DISABLED_TEXT)
     if not allow_denied and _access_denied(s, w.id):
         raise ReplyError(ACCESS_DENIED_TEXT)
     return w
@@ -402,20 +448,21 @@ class Repository:
                     )
                     .values(status="cancelled")
                 )
-            _notice(
-                s, w.tg_id,
-                "⊘ <b>Доступ к автоответчику запрещён</b>\n\n"
-                "Администратор запретил вам пользоваться функцией автоответчика. "
-                "Если автоответ был включён, сейчас он остановлен. "
-                "Приостановите трафик на этот рабочий аккаунт. "
-                "Включить автоответ пока невозможно без разрешения администратора."
-                if denied else
-                "✓ <b>Доступ к автоответчику разрешён</b>\n\n"
-                "Администратор снова разрешил вам пользоваться автоответчиком. "
-                "Включите его самостоятельно: главное меню → Профиль → Автоответчик.",
-                urgent=denied,
-            )
-            if denied:
+            if traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
+                _notice(
+                    s, w.tg_id,
+                    "⊘ <b>Доступ к автоответчику запрещён</b>\n\n"
+                    "Администратор запретил вам пользоваться функцией автоответчика. "
+                    "Если автоответ был включён, сейчас он остановлен. "
+                    "Приостановите трафик на этот рабочий аккаунт. "
+                    "Включить автоответ пока невозможно без разрешения администратора."
+                    if denied else
+                    "✓ <b>Доступ к автоответчику разрешён</b>\n\n"
+                    "Администратор снова разрешил вам пользоваться автоответчиком. "
+                    "Включите его самостоятельно: главное меню → Профиль → Автоответчик.",
+                    urgent=denied,
+                )
+            if denied and traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
                 _notify_owners_of_stop(
                     s, w, "Доступ к автоответчику отозван администратором (<code>access_denied</code>).",
                     s.get(ReplyAccount, p.active_account_id) if p and p.active_account_id else None,
@@ -581,6 +628,212 @@ class Repository:
                 )
             return data
 
+    def set_traffers_autoresponder_enabled(self, actor, enabled: bool):
+        if not is_owner(actor):
+            raise ReplyError("Только владелец может управлять автоответчиком.")
+        enabled = bool(enabled)
+        owner_ids = [int(value) for value in CFG.ADMIN_IDS]
+        with session() as s, s.begin():
+            _begin_pairing_write(s)
+            row = s.scalar(
+                select(Setting)
+                .where(Setting.key == AUTORESPONDER_TRAFFERS_SETTING_KEY)
+                .with_for_update()
+            )
+            if row is None:
+                from sqlalchemy.dialects.postgresql import insert as pg_insert
+                from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+                insert = (
+                    pg_insert
+                    if s.get_bind().dialect.name == "postgresql"
+                    else sqlite_insert
+                )
+                s.execute(
+                    insert(Setting)
+                    .values(key=AUTORESPONDER_TRAFFERS_SETTING_KEY, value="1")
+                    .on_conflict_do_nothing(index_elements=["key"])
+                )
+                row = s.scalar(
+                    select(Setting)
+                    .where(Setting.key == AUTORESPONDER_TRAFFERS_SETTING_KEY)
+                    .with_for_update()
+                )
+            was_enabled = (
+                row is None
+                or row.value is None
+                or str(row.value).strip().lower() not in {"0", "false", "no", "off"}
+            )
+            row.value = "1" if enabled else "0"
+            stopped_profiles = 0
+            cancelled_jobs = 0
+            if not enabled:
+                from autoresponder_links import _cleanup as _cleanup_link_job
+
+                traffer_filter = (
+                    Worker.tg_id.notin_(owner_ids) if owner_ids else literal(True)
+                )
+                affected_ids = sorted(
+                    set(
+                        s.scalars(
+                            select(Worker.id)
+                            .outerjoin(ReplyProfile, ReplyProfile.worker_id == Worker.id)
+                            .outerjoin(
+                                ReplyLinkAutomation,
+                                ReplyLinkAutomation.worker_id == Worker.id,
+                            )
+                            .where(
+                                traffer_filter,
+                                or_(
+                                    ReplyProfile.worker_id.is_not(None),
+                                    ReplyLinkAutomation.enabled.is_(True),
+                                ),
+                            )
+                        ).all()
+                    )
+                    | set(
+                        s.scalars(
+                            select(ReplyJob.worker_id)
+                            .join(Worker, Worker.id == ReplyJob.worker_id)
+                            .where(
+                                traffer_filter,
+                                ReplyJob.status.in_(["queued", "processing"]),
+                            )
+                        ).all()
+                    )
+                    | set(
+                        s.scalars(
+                            select(ReplyPairing.worker_id)
+                            .join(Worker, Worker.id == ReplyPairing.worker_id)
+                            .where(
+                                traffer_filter,
+                                ReplyPairing.status.in_(
+                                    ["approval_pending", "waiting", "claimed", "ready"]
+                                ),
+                            )
+                        ).all()
+                    )
+                    | set(
+                        s.scalars(
+                            select(ReplyLinkJob.worker_id)
+                            .join(Worker, Worker.id == ReplyLinkJob.worker_id)
+                            .where(
+                                traffer_filter,
+                                ReplyLinkJob.status.in_(
+                                    ["queued", "processing", "retry"]
+                                ),
+                            )
+                        ).all()
+                    )
+                )
+                if affected_ids:
+                    s.scalars(
+                        select(Worker)
+                        .where(Worker.id.in_(affected_ids))
+                        .order_by(Worker.id)
+                        .with_for_update()
+                    ).all()
+                    for profile in s.scalars(
+                        select(ReplyProfile)
+                        .where(ReplyProfile.worker_id.in_(affected_ids))
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    ).all():
+                        if profile.enabled:
+                            stopped_profiles += 1
+                        profile.enabled = False
+                        profile.revision += 1
+                    cancelled_jobs = int(
+                        s.execute(
+                            update(ReplyJob)
+                            .where(
+                                ReplyJob.worker_id.in_(affected_ids),
+                                ReplyJob.status.in_(["queued", "processing"]),
+                            )
+                            .values(
+                                status="cancelled",
+                                error=GLOBAL_DISABLED_TEXT,
+                            )
+                        ).rowcount
+                        or 0
+                    )
+                    s.execute(
+                        update(ReplyPairing)
+                        .where(
+                            ReplyPairing.worker_id.in_(affected_ids),
+                            ReplyPairing.status.in_(
+                                ["approval_pending", "waiting", "claimed", "ready"]
+                            ),
+                        )
+                        .values(status="cancelled")
+                    )
+                    for auto_link in s.scalars(
+                        select(ReplyLinkAutomation)
+                        .where(
+                            ReplyLinkAutomation.worker_id.in_(affected_ids),
+                            ReplyLinkAutomation.enabled.is_(True),
+                        )
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    ).all():
+                        auto_link.enabled = False
+                        auto_link.version += 1
+                        auto_link.status = "off"
+                        auto_link.reason = GLOBAL_DISABLED_TEXT
+                        auto_link.updated_at = now()
+                    for lj in s.scalars(
+                        select(ReplyLinkJob)
+                        .where(
+                            ReplyLinkJob.worker_id.in_(affected_ids),
+                            ReplyLinkJob.status.in_(["queued", "processing", "retry"]),
+                        )
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    ).all():
+                        _cleanup_link_job(s, lj)
+                        lj.status = "cancelled"
+                        lj.error = GLOBAL_DISABLED_TEXT
+                non_owner_tg_ids = select(Worker.tg_id).where(traffer_filter)
+                s.execute(
+                    update(ReplyNotice)
+                    .where(
+                        ReplyNotice.status.in_(["queued", "queued_urgent"]),
+                        ReplyNotice.chat_id.in_(non_owner_tg_ids),
+                        ReplyNotice.callback.like("ar:%"),
+                    )
+                    .values(status="cancelled")
+                )
+            if bool(was_enabled) != enabled:
+                add_admin_audit_tx(
+                    s,
+                    actor,
+                    category="settings",
+                    action_key=(
+                        "autoresponder_traffers_enabled"
+                        if enabled
+                        else "autoresponder_traffers_disabled"
+                    ),
+                    summary=(
+                        "Включил автоответчик для трафферов"
+                        if enabled
+                        else "Отключил автоответчик для трафферов"
+                    ),
+                    target_type="Настройки",
+                    target_id="autoresponder_traffers",
+                    target_label="Автоответчик для трафферов",
+                    details={
+                        "status": "Включено" if enabled else "Отключено",
+                        "stopped_profiles": stopped_profiles,
+                        "cancelled_jobs": cancelled_jobs,
+                    },
+                )
+            return dict(
+                changed=bool(was_enabled) != enabled,
+                enabled=enabled,
+                stopped_profiles=stopped_profiles,
+                cancelled_jobs=cancelled_jobs,
+            )
+
     def helper_account(self, tg_id):
         with session() as s:
             a = s.get(ReplyAccount, tg_id)
@@ -588,6 +841,22 @@ class Repository:
                 return False
             w = s.scalar(select(Worker).where(Worker.tg_id == tg_id))
             return a is not None and not allowed(w)
+
+    def helper_globally_blocked(self, tg_id):
+        with session() as s:
+            if traffers_autoresponder_enabled_tx(s):
+                return False
+            a = s.get(ReplyAccount, tg_id)
+            if a is None:
+                return False
+            w = s.scalar(select(Worker).where(Worker.tg_id == tg_id))
+            if allowed(w):
+                return False
+            if a.worker_id is not None:
+                owner_worker = s.get(Worker, a.worker_id)
+                if owner_worker and is_owner(owner_worker.tg_id):
+                    return False
+            return True
 
     def request_pairing(self, tg_id, *, submit=True):
         with session() as s, s.begin():
@@ -679,8 +948,9 @@ class Repository:
             s.execute(update(ReplyPairing).where(
                 ReplyPairing.worker_id == worker_id, ReplyPairing.status.in_(("waiting", "claimed", "ready")),
             ).values(status="cancelled"))
-            _notice(s, w.tg_id, "⊘ <b>Разрешение на привязку аккаунтов отозвано</b>\n\n"
-                    "Для новой привязки потребуется согласие владельца.", "ar:home")
+            if traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
+                _notice(s, w.tg_id, "⊘ <b>Разрешение на привязку аккаунтов отозвано</b>\n\n"
+                        "Для новой привязки потребуется согласие владельца.", "ar:home")
             add_admin_audit_tx(s, actor, category="workers", action_key="worker_autoresponder_pairing_revoked",
                                summary="Отозвал разрешение на привязку автоответчика", target_type="Траффер",
                                target_id=w.tg_id, target_label=w.display_name or str(w.tg_id))
@@ -943,7 +1213,7 @@ class Repository:
                     p.enabled = False
                     p.revision += 1
                     _cancel(s, p.worker_id)
-                    if w:
+                    if w and traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
                         loss_reason = reason or (
                             "Telegram отключил подключение рабочего аккаунта." if not event.is_enabled
                             else "Telegram снял право отвечать от имени рабочего аккаунта." if not can_reply
@@ -987,6 +1257,18 @@ class Repository:
         with session() as s, s.begin():
             w = _worker(s, tg_id=tg_id)
             p = _profile(s, w.id)
+            if field in {"reply_text", "button_text", "button_url"}:
+                from traffic_link_policy import RESTRICTED, allows_input, remember_reply_offer_url
+
+                previous = getattr(p, field)
+                if field == "button_url":
+                    permitted = allows_input(s, w, urls=(value,), previous_urls=(previous,))
+                else:
+                    permitted = allows_input(s, w, (value,), previous_texts=(previous,))
+                if not permitted:
+                    raise ReplyError(RESTRICTED)
+                if field == "button_url" and previous != value:
+                    remember_reply_offer_url(s, w.id, previous)
             if field == "enabled" and expected_revision is not None:
                 # Explicit run/pause buttons are idempotent. Repeated clicks
                 # cannot undo the first one or invalidate its fresh queue.
@@ -1087,9 +1369,10 @@ class Repository:
             if not account or account.worker_id != worker_id:
                 raise ReplyError("Привязка изменилась. Обновите карточку траффера.")
             self._disconnect_tx(s, worker_id, profile, account)
-            _notice(s, worker.tg_id, "⊘ <b>Рабочий аккаунт отвязан владельцем</b>\n\n"
-                    f"ID аккаунта <code>{account_id}</code>. Автоответ остановлен. "
-                    "Если на этот аккаунт ещё идёт трафик, приостановите его.", "ar:home", urgent=True)
+            if traffer_autoresponder_feature_enabled_tx(s, worker.tg_id):
+                _notice(s, worker.tg_id, "⊘ <b>Рабочий аккаунт отвязан владельцем</b>\n\n"
+                        f"ID аккаунта <code>{account_id}</code>. Автоответ остановлен. "
+                        "Если на этот аккаунт ещё идёт трафик, приостановите его.", "ar:home", urgent=True)
             add_admin_audit_tx(s, actor, category="workers", action_key="worker_autoresponder_detached",
                                summary="Отвязал рабочий аккаунт автоответчика", target_type="Траффер",
                                target_id=worker.tg_id, target_label=worker.display_name or str(worker.tg_id),
@@ -1188,6 +1471,7 @@ class Repository:
                             and cr
                             and not blocked
                             and (approved or is_owner(primary))
+                            and traffer_autoresponder_feature_enabled_tx(s, primary)
                             and not _primary(s, aid)
                         ),
                     ]
@@ -1261,6 +1545,7 @@ class Repository:
             # but cannot extend the current worker's audience or enqueue replies.
             if (
                 not allowed(w)
+                or not traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
                 or _access_denied(s, w.id)
                 or not p
                 or p.active_account_id != a.tg_id
@@ -1361,6 +1646,7 @@ class Repository:
                 return None
             if (
                 not allowed(w)
+                or not traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
                 or _access_denied(s, w.id)
                 or not p
                 or not p.enabled
@@ -1425,6 +1711,7 @@ class Repository:
             d = s.get(ReplyDialog, (j.account_id, j.peer_id))
             if not (
                 allowed(w)
+                and traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
                 and not _access_denied(s, w.id)
                 and p
                 and p.enabled
@@ -1498,6 +1785,7 @@ class Repository:
             c, d = _connection(s, a), s.get(ReplyDialog, (j.account_id, j.peer_id))
             if not (
                 allowed(w)
+                and traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
                 and not _access_denied(s, w.id)
                 and p
                 and p.enabled
@@ -1529,6 +1817,15 @@ class Repository:
             if reason:
                 j.status, j.error = "cancelled", reason
                 return None
+            from traffic_link_policy import access as link_access, clean_reply_settings
+
+            settings = json.loads(j.settings)
+            if not link_access(s, w.tg_id).existing_allowed:
+                settings = clean_reply_settings(s, w.id, settings)
+                j.settings = json.dumps(settings, ensure_ascii=False)
+            if part in {"url", "button"} and not settings["button_url"]:
+                j.status, j.error = "cancelled", "Нет действующей ссылки оффера для автоответа."
+                return None
             delivery = ReplyDelivery(
                 id=uuid4().hex,
                 job_id=j.id,
@@ -1551,7 +1848,7 @@ class Repository:
                 )
             j.status = "sending"
             return (
-                dict(id=delivery.id, settings=json.loads(j.settings),
+                dict(id=delivery.id, settings=settings,
                      connection_stamp=_connection_stamp(s, j.connection_id))
                 if return_settings
                 else delivery.id
@@ -1950,6 +2247,13 @@ class Automation:
             )
 
     async def process_notice(self, bot, row):
+        if (
+            row["callback"]
+            and row["callback"].startswith("ar:")
+            and not await run_db(traffer_autoresponder_feature_enabled, row["chat_id"])
+        ):
+            await run_db(self.repo.notice_result, row["id"], "cancelled")
+            return
         await self.notice_pacer.wait()
         keyboard = (
             InlineKeyboardMarkup(

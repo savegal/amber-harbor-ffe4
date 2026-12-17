@@ -241,3 +241,48 @@ def test_daily_quota_resets_at_configured_timezone_midnight(monkeypatch):
         assert tid2
     finally:
         db.close()
+
+
+def test_quick_home_does_not_flash_refresh_button_unless_stats_unavailable():
+    async def run():
+        db = ExtendedStore(':memory:')
+        api = MockAPI(
+            stats_payload={'today': {'comments': 3, 'replies': 1, 'moderation': 0},
+                           'day': {'comments': 3, 'replies': 1, 'moderation': 0},
+                           'week': {'comments': 3, 'replies': 1, 'moderation': 0},
+                           'all': {'comments': 3, 'replies': 1, 'moderation': 0}},
+            accounts_payload={'accounts': [], 'total': 5, 'counts': {'total': 5, 'active': 4}},
+        )
+        app = ProximaApp(Config('token', 'key', 99), db, MockTG(), api)
+        try:
+            # 1. Empty cache -> stats_pending without temporary refresh button
+            await app.show_home(99, quick=True)
+            pending_text, pending_markup = app.tg.out[-1][1], app.tg.out[-1][2]
+            assert 'Обновляем сводку публикаций…' in pending_text
+            assert 'Данные обновляются…' in pending_text
+            assert 'Данные временно недоступны' not in pending_text
+            assert all(b.get('callback_data') != 'home' for row in pending_markup['inline_keyboard'] for b in row)
+
+            # 2. Stale (>20s) cache -> renders cached disclosure without flashing refresh button
+            metrics = await app.get_main_menu_data(99)
+            app._home_stats_cache['owner'] = (time.monotonic() - 30.0, metrics)
+            await app.show_home(99, quick=True)
+            stale_text, stale_markup = app.tg.out[-1][1], app.tg.out[-1][2]
+            assert '<details><summary>Статистика публикаций</summary>' in stale_text
+            assert 'Последняя загруженная сводка' not in stale_text
+            assert all(b.get('callback_data') != 'home' for row in stale_markup['inline_keyboard'] for b in row)
+
+            # 3. Actual API failure -> shows manual retry button and does not pin failed cache
+            app._home_stats_cache.clear()
+            api.fail = True
+            await app.show_home(99)
+            err_text, err_markup = app.tg.out[-1][1], app.tg.out[-1][2]
+            assert 'Статистика публикаций временно недоступна.' in err_text
+            assert any(b.get('callback_data') == 'home' for row in err_markup['inline_keyboard'] for b in row)
+            calls_before = len(api.calls)
+            await app.get_main_menu_data(99)
+            assert len(api.calls) > calls_before
+        finally:
+            db.close()
+
+    asyncio.run(run())

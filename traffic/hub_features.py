@@ -18,6 +18,7 @@ class HubFeatures:
     greetings: bool = False
     audience_collection: bool = False
     teamleads: bool = False
+    lead_notifier_ui: bool = False
 
 
 HUB_FEATURES = HubFeatures()
@@ -37,6 +38,8 @@ def disabled_feature_for_callback(
         return "audience_collection"
     if not features.teamleads and data.startswith("tl:"):
         return "teamleads"
+    if not features.lead_notifier_ui and data.startswith(("adm_notifier", "adm_wln")):
+        return "lead_notifier_ui"
     return None
 
 
@@ -49,6 +52,8 @@ def disabled_feature_for_state(
     if not state_name:
         return None
     state_group = state_name.split(":", 1)[0]
+    if not features.lead_notifier_ui and state_group.rsplit(".", 1)[-1] == "AdminNotifierTokenFlow":
+        return "lead_notifier_ui"
     if not features.greetings and (
         state_group == "GreetingInput" or state_group.endswith(".GreetingInput")
     ):

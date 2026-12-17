@@ -22,7 +22,7 @@ from .account_checks import PoolChecks, read_workspace_account_check, start_work
 from .account_console import AccountConsoleMixin, public_account_username
 from .account_import_ui import AccountImportUI
 from .accounts import ACCOUNT_STATUS, account_health_summary, check_status, pool_burn_warnings, session_state, valid_task_folder
-from .bot import BotApp, MAIN_MENU_ALIASES, PUBLICATION_REPORT_KINDS, safe_api_error
+from .bot import BotApp, HUB_OFFERS_LABEL, HUB_TIKTOK_LABEL, MAIN_MENU_ALIASES, PUBLICATION_REPORT_KINDS, safe_api_error
 from .admin_panel import AdminPanelMixin, ORDERS_WITH_VIDEOS, csv_safe
 from .catalog import (
     HIDEABLE_ORDER_MODES, MODES, OWNER_ONLY, MODE_KIND, TEMPLATE_EXCLUDED_MODES,
@@ -66,10 +66,13 @@ from .payments import PaymentsMixin
 from .proxy_traffic_ui import ProxyTrafficMixin
 from .proxy_traffic import PROXY_SOURCE_LABELS
 from .home_cover import HOME_COVER_DRAFT, HomeCoverMixin
+from .likes_service import LikesService
+from .likes_store import LikesStore
+from .likes_ui import LikesUI
 from .provider_alerts import diagnostic_section, diagnostic_value, report_diagnostics
 from .order_analytics import OrderAnalyticsMixin
 from .order_quality import PUBLICATION_KINDS, TEMPLATE_REUSE_THRESHOLD, low_publication_rate, template_reuse, text_variants
-from .rich_ui import HOME_BACK, screen, button_row, disclosure, home_card, order_entry, order_launch
+from .rich_ui import HOME_BACK, HOME_TITLE, screen, button_row, disclosure, home_card, order_entry, order_launch
 from .updates import TOKEN_TEXT
 
 log=logging.getLogger(__name__)
@@ -325,6 +328,39 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         self.init_order_images()
         self.init_payments()
         self.init_flash()
+        self.mount_likes_system()
+
+    def mount_likes_system(self, store: LikesStore | None = None, service: LikesService | None = None) -> None:
+        if store is None:
+            cipher = getattr(self, 'payment_cipher', None)
+            store = LikesStore(self.db, cipher_provider=cipher)
+        if service is None:
+            session = getattr(self, 'payment_session', None) or getattr(self.tg, 'session', None) or getattr(self.api, 'session', None)
+            service = LikesService(
+                store,
+                session=session,
+                owner_id=self.cfg.owner_id,
+                tg=self.tg,
+                outbox=getattr(self, 'notification_outbox', None),
+                is_hub_mode=lambda: bool(self.cfg.hub_mode),
+            )
+        self.likes_store = store
+        self.likes_service = service
+        self.likes_ui = LikesUI(self, store, service)
+
+    def likes_available_for_user(self, uid: int) -> bool:
+        return bool(self.likes_store.likes_available_for_workers() and not self.mode_restricted(uid, 'commentlike'))
+
+    def is_likes_key_message(self, uid: int, message: dict) -> bool:
+        return bool(hasattr(self, 'likes_ui') and self.likes_ui.is_pending_key_message(uid, message))
+
+    def soft_proxy_source_label(self, uid: int) -> str:
+        mode = self.db.order_proxy_mode(uid)
+        if mode == 'personal':
+            return 'Твои прокси'
+        if mode == 'purchased':
+            return 'Твой пакет прокси'
+        return 'Общие прокси кабинета'
 
     def pack_owner_route(self,callback:str)->str:
         route='route:'+blake2s(callback.encode(),digest_size=12).hexdigest()
@@ -418,6 +454,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         ))
 
     def leave_for_home(self,uid:int)->None:
+        if hasattr(self, 'likes_ui'):
+            self.likes_ui.clear_ephemeral_inputs(uid)
         draft=self.db.draft(uid)
         if draft and draft['mode']!='suspended_order' and not self._is_suspendable_draft(draft):
             self.db.clear_draft(uid)
@@ -455,12 +493,15 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         active=self.db.is_active(uid,self.cfg.owner_id)
         member=self.db.user(uid) or {}
         if quick:
-            cache=getattr(self,'_home_stats_cache',{})
-            entry=cache.get('owner' if is_owner else f'user:{uid}')
-            metrics=entry[1] if entry else {'total_accounts':len(self.db.account_ids(uid)),
-                                             'stats_unavailable':True}
+            entry = self._home_stats_cache.get('owner' if is_owner else f'user:{uid}')
+            if entry:
+                metrics = dict(entry[1])
+            else:
+                metrics = {'total_accounts': len(self.db.account_ids(uid)), 'stats_pending': True}
+                if is_owner:
+                    metrics['accounts_unavailable'] = True
         else:
-            metrics=await self.get_main_menu_data(uid)
+            metrics = await self.get_main_menu_data(uid)
 
         pool_switch=getattr(self,'can_switch_cabinet',None)
         can_switch=bool(pool_switch and pool_switch(uid))
@@ -474,21 +515,26 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             if active:
                 access='Подписка до '+self.format_date(member['expires_at'])
             else:
-                access='Доступ ограничен' if member.get('blocked') else 'Подписка не активна'
+                access='Доступ ограничен' if member.get('blocked') else 'Подписка неактивна' if self.cfg.hub_mode else 'Подписка не активна'
             counts=self.db.task_counts(uid)
             orders=(sum(counts.get(state,0) for state in ACTIVE_STATES),counts.get('queued',0))
         accounts=('◇ '+('Аккаунты' if is_owner else 'Мои аккаунты'),'accounts',None)
         subscription=('◇ Подписка','access',None)
+        resume = None
         if not active:
             primary=('◇ Подписка','access','primary')
         elif not self.has_order_pool(uid):
             primary=('↑ Загрузить аккаунты','acctimp:self','primary')
-        elif self.resumable_order(uid):
-            primary=('↪ Продолжить заказ','wiz_continue','primary')
         else:
             primary=('＋ Новый заказ','create','success')
+            if self.resumable_order(uid):
+                resume = ('Продолжить черновик', 'wiz_continue', None)
         rich,plain=home_card(metrics,access=access,pool=pool,orders=orders,primary=primary,
-                             order_label='Заказы бота' if is_owner else 'Мои заказы')
+                             secondary=resume,
+                             order_label='Заказы бота' if is_owner else 'Мои заказы',
+                             title=HUB_TIKTOK_LABEL if self.cfg.hub_mode else HOME_TITLE,
+                             description='Заказы и аккаунты TikTok.'
+                             if self.cfg.hub_mode else '')
         shortcuts=[]
         if is_owner:
             attention=sum(self.attention_counts(now()).values())
@@ -497,27 +543,39 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         elif active:
             if orders[0] or counts.get('reconcile'):shortcuts.append(('Активные заказы','local_orders:open:0',None))
             if orders[1]:shortcuts.append((f'В очереди · {number(orders[1])}','local_orders:queued:0',None))
+        likes_row=[]
+        if not is_owner and not member.get('blocked'):
+            if active and not self.has_order_pool(uid) and self.likes_available_for_user(uid):
+                likes_row.append(('♡ Proxima Likes · NEW','pl:intro','success'))
+            if self.likes_store.user_has_wallet_activity(uid):
+                likes_row.append(('💳 Баланс Proxima Likes','pl:wallet',None))
         rows=(
             shortcuts,
-            [('▣ '+('Все задачи' if is_owner else 'Мои заказы'),'tasks',None)]
+            likes_row,
+            [('↻ Обновить сводку','home',None)]
+                if metrics.get('stats_unavailable') else [],
+            [('▣ '+('Все заказы' if is_owner else 'Мои заказы'),'tasks',None)]
                 +([accounts] if primary[1]!='accounts' else []),
-            [('＋ Новый заказ','create',None)] if primary[1]=='wiz_continue' else [],
-            [('▧ Шаблоны','templates',None),('▣ Изображения','images',None)] if active else [],
-            [('◈ Прокси','proxies',None),('⚙ Настройки','settings',None)] if active else [],
+            [('Шаблоны','templates',None),('Изображения','images',None)] if active else [],
+            ([('◈ Прокси','proxies',None)] if is_owner or self.db.proxy_mode_for(uid)=='personal'
+              or not self.cfg.hub_mode else [])+[('⚙ Настройки','settings',None)] if active else [],
             [('▥ Отчёты и расписание','tools',None)]+([subscription] if active else []),
             [('▦ Рабочие пулы','ws:menu',None)] if can_switch else [],
-            [('◆ Офферы и статистика','hub:traffic','primary')] if self.cfg.hub_mode else [],
+            [(HUB_OFFERS_LABEL,'hub:traffic',None)] if self.cfg.hub_mode else [],
+            [('↶ Назад','hub:back',None),('⌂ Главная','hub:main',None)] if self.cfg.hub_mode else [],
             [('▣ Панель владельца','admin','primary')] if is_owner else [],
         )
-        full=keyboard([primary],*rows)
-        await self.section_screen(uid,'home',rich,plain,keyboard(*rows),fallback_keyboard=full,native=quick)
+        top = [primary, resume] if resume else [primary]
+        full=keyboard(top,*rows)
+        await self.section_screen(uid,'home',rich,plain,keyboard(*rows),fallback_keyboard=full)
 
     async def tools_menu(self,uid:int)->None:
         rich,plain=screen('Отчёты и расписание')
-        traffic=[('Трафик команды','traffic:admin:0',None)] if self.owner(uid) else [('Мой трафик','traffic',None)]
+        traffic=[('Расход прокси команды','traffic:admin:0',None)] if self.owner(uid) else [('Расход прокси','traffic',None)]
         await self.tg.rich(uid,rich,plain,keyboard(
             [('Статистика заказов','stats','primary'),('Расписание','schedules',None)],
             traffic+[('Лимиты и очередь','order_help',None)],
+            [('◈ Прокси','proxies',None)],
             [HOME_BACK]))
 
     async def order_help(self,uid:int)->None:
@@ -534,6 +592,16 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
     async def create(self,uid:int)->None:
         if not self.db.is_active(uid,self.cfg.owner_id):return await self.access(uid)
         if not self.has_order_pool(uid):
+            if self.likes_available_for_user(uid):
+                rich,plain=screen(
+                    '◇ Новый заказ',
+                    subtitle='Для заказов на комментариях через Proxima Soft нужен пул аккаунтов. '
+                             'Лайки комментариев через Proxima Likes доступны без пула.',
+                )
+                return await self.tg.rich(
+                    uid,rich,plain,
+                    keyboard([('♡ Лайки комментариев · NEW','new:commentlike','primary')],
+                             [('↑ Загрузить аккаунты','acctimp:self',None)],[HOME_BACK]))
             rich,plain=screen('◇ Нужны аккаунты',subtitle='Добавь аккаунты в свой пул, чтобы создать заказ.')
             return await self.tg.rich(uid,rich,plain,keyboard([('↑ Загрузить аккаунты','acctimp:self','primary')],[HOME_BACK]))
         draft=self.resumable_order(uid)
@@ -556,7 +624,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 row=[]
                 for mode in group:
                     if self.mode_restricted(uid,mode):continue
-                    row.append((MODES[mode][0],'new:'+mode,'primary' if mode=='publish' and not draft else None))
+                    btn_label = '♡ Лайки комментариев · NEW' if (mode=='commentlike' and self.likes_available_for_user(uid)) else MODES[mode][0]
+                    row.append((btn_label,'new:'+mode,'primary' if mode=='publish' and not draft else None))
                 if row:visible.append(row)
             if visible:
                 rich+='<h3>'+h(section)+'</h3>'+''.join(button_row(*row) for row in visible)
@@ -572,20 +641,22 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             await self.tg.rich(uid,rich,plain,compact,fallback_keyboard=full)
         else:await self.tg.rich(uid,rich,plain,full)
 
-    async def begin(self,uid:int,mode:str,*,auto_name:bool=False)->None:
+    async def begin(self,uid:int,mode:str,*,auto_name:bool=False,from_likes_selector:bool=False)->None:
         if mode not in MODES or self.mode_restricted(uid,mode):return
         if mode=='check':return await self.owner_show(uid,'accounts_check')
         if not self.db.is_active(uid,self.cfg.owner_id) or not self.has_order_pool(uid):return await self.create(uid)
+        self.likes_ui.clear_ephemeral_inputs(uid)
+        extra = {'from_likes_selector': True} if (from_likes_selector and mode == 'commentlike') else {}
         if mode in COMMENT_TEMPLATE_MODES:
             title=MODES[mode][0]+' · '+datetime.now(self.schedule_zone).strftime('%d.%m %H:%M')
-            self.save_wizard_step(uid,mode,'choose_template',self.personal_defaults_for(uid,mode,{'name':title,'auto_name':True}))
+            self.save_wizard_step(uid,mode,'choose_template',self.personal_defaults_for(uid,mode,{'name':title,'auto_name':True,**extra}))
             return await self.order_template_picker(uid)
         if auto_name:
             title=MODES[mode][0]+' · '+datetime.now(self.schedule_zone).strftime('%d.%m %H:%M')
             step=self.wizard_steps(mode)[1]
-            self.save_wizard_step(uid,mode,step,self.personal_defaults_for(uid,mode,{'name':title,'auto_name':True}))
+            self.save_wizard_step(uid,mode,step,self.personal_defaults_for(uid,mode,{'name':title,'auto_name':True,**extra}))
         else:
-            self.save_wizard_step(uid,mode,'name',self.personal_defaults_for(uid,mode,{}))
+            self.save_wizard_step(uid,mode,'name',self.personal_defaults_for(uid,mode,dict(extra)))
         await self.show_wizard(uid)
 
     def matching_order_templates(self,uid:int,mode:str)->list[dict]:
@@ -644,11 +715,12 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         required=mode in COMMENT_TEMPLATE_MODES
         if required and draft['step'] in ('choose_template','replies'):
             target='comments' if mode=='publish' else 'replies'
-            rows.append([('↑ Только фото · загрузить пачку',f'images:batch:{target}:{token}','primary')])
+            rows.append([('↑ Только фото · загрузить пачку',f'images:batch:{target}:{token}',None)])
             if self.personal_images(uid):
                 rows.append([('Только фото · из библиотеки',f'{prefix}:images_only:{token}',None)])
         create='tpl_new:order' if mode=='publish' else 'tpl_new:reply' if required else 'tpl_new:'+mode
-        rows.append([('＋ Создать шаблон',create,None),('Мои шаблоны','templates',None)])
+        rows.append([('＋ Создать шаблон',create,'primary' if required and not items else None)]
+                    +([('Мои шаблоны','templates',None)] if items or self.db.template_approval_required() else []))
         if source:
             back=('↶ К проверке','source:review:'+token,None) if draft['step']=='review' else ('↶ К количеству','source:back:'+token,None)
             rows.append([back,('× Отменить заказ','source:cancel:'+token,None)])
@@ -945,11 +1017,27 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if self.wizard_optional(step) and step not in ('fetch_count','fetch_replies'):
             label={'when':'В ближайшую очередь','fetch_keywords':'Собирать без фильтра'}.get(step,'→ Пропустить')
             buttons.append([(label,'wiz:skip:'+token,'success' if step=='when' else None)])
-        back_label = '↶ К проверке' if data.get('review_edit') else '↶ К видам заказов' if (
-            step=='name' or data.get('auto_name') and step==self.wizard_steps(mode)[1]) else '↶ Назад'
+        is_soft_intro = (mode == 'commentlike' and step == 'like_links')
+        back_label = '↶ К проверке' if data.get('review_edit') else (
+            '↶ Способ заказа' if data.get('from_likes_selector') and (step == 'name' or data.get('auto_name') and step == self.wizard_steps(mode)[1])
+            else '↶ К видам заказов' if (step=='name' or data.get('auto_name') and step==self.wizard_steps(mode)[1])
+            else '↶ Назад'
+        )
         buttons.append([(back_label,'wiz:back:'+token,None),
                         ('× Отменить','wiz:cancel:'+token,None)])
         prompt=PROMPTS[step]
+        if is_soft_intro:
+            cap_val = volume_maximum(limits, 'likesPerItem')
+            proxy_label = self.soft_proxy_source_label(uid)
+            likes_hint = '\n\nДля заказа от 50 лайков на один главный комментарий по видео и @username можно выбрать Proxima Likes.' if self.likes_available_for_user(uid) else ''
+            prompt = (
+                f'♡ <b>Proxima Soft</b>\n'
+                f'Лимит · <b>До {cap_val} лайков на комментарий</b>\n'
+                f'Прокси · <b>{h(proxy_label)}</b>\n\n'
+                'Пришли ссылки на главные комментарии или ответы. Можно отправить несколько ссылок, по одной на строку. '
+                'Лайки поступают постепенно. Начни с небольшого количества, если хочешь экономить прокси-трафик.'
+                + likes_hint + '\n\nПришли ссылки сообщением на этом же экране.'
+            )
         if step=='fetch_count':
             prompt+=f' Выбери количество или отправь число от 1 до {number(volume_maximum(limits,"fetchCount"))}.'
         if step=='likes' and 'likesPerItem' in limits:
@@ -1261,7 +1349,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 return await self.preview(uid)
             steps=self.wizard_steps(mode)
             index=steps.index(step)
-            if not index or (index==1 and data.get('auto_name')):return await self.create(uid)
+            if not index or (index==1 and data.get('auto_name')):
+                return await (self.likes_ui.method_menu(uid) if data.get('from_likes_selector') else self.create(uid))
             if mode in COMMENT_TEMPLATE_MODES:
                 data.pop('template_steps',None)
             self.save_wizard_step(uid,mode,steps[index-1],data)
@@ -1676,7 +1765,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         except (ApiError,ValueError) as exc:
             text=safe_api_error(exc.code) if isinstance(exc,ApiError) else h(exc)
             await self.say(uid,'<b>! Заказ не создан</b>\n'+text+'\n\nЧерновик сохранён.',keyboard(
-                [('↶ К проверке','wiz_continue','primary')],[('↶ Мои задачи','tasks',None)]))
+                [('↶ К проверке','wiz_continue','primary')],[('↶ Мои заказы','tasks',None)]))
 
     async def tasks(self,uid:int,page:int=0,*,active_only:bool=False)->None:
         if not self.owner(uid):
@@ -1698,6 +1787,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         controls=[
             issues,
             [('Заказы команды','adm:jobs:all:0',None),('Мои заказы','bot_tasks:0',None)],
+            [('♡ Boost Likes','pl:adm:dash',None)],
             [('＋ Новый заказ','create','success'),HOME_BACK],
         ]
         try:
@@ -2348,7 +2438,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             return await self.order_limit_prompt(uid,exc.limit,token)
         except ValueError as exc:
             await self.say(uid,'<b>! Копия не создана</b>\n'+h(exc),keyboard(
-                [('↶ К проверке','wiz_continue',None)],[('↶ Мои задачи','tasks',None)]))
+                [('↶ К проверке','wiz_continue',None)],[('↶ Мои заказы','tasks',None)]))
 
     async def schedules(self,uid:int,page:int=0):
         size=8
@@ -3576,7 +3666,14 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if action=='noop':return
         if action.startswith('new:'):
             if not self.db.is_active(uid,self.cfg.owner_id):return await self.access(uid)
-            return await self.begin(uid,action[4:],auto_name=True)
+            mode=action[4:]
+            if mode=='commentlike':
+                if self.likes_available_for_user(uid):
+                    return await self.likes_ui.method_menu(uid)
+                if not self.has_order_pool(uid):
+                    return await self.create(uid)
+            self.likes_ui.clear_ephemeral_inputs(uid)
+            return await self.begin(uid,mode,auto_name=True)
         if action.startswith('owner_show:'):
             key, sep, page = action[11:].partition(':')
             if not sep or re.fullmatch(r'[0-9]{1,7}',page):
@@ -3789,6 +3886,13 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             self.db.register(uid)
             if not self.db.is_active(uid,self.cfg.owner_id):return await self.access(uid)
             if await self.handle_upload(uid,msg):return
+        if chat.get('type')=='private' and text and text not in MAIN_MENU_ALIASES and not text.startswith('/'):
+            uid=int(actor['id'])
+            self.db.register(uid)
+            if update.get('_likes_key_input') is True or self.likes_ui.is_pending_key_message(uid,msg):
+                if await self.likes_ui.receive_secret_key(uid,msg):return
+            if self.owner(uid) and await self.likes_ui.handle_admin_input(uid,text):return
+            if await self.likes_ui.handle_user_input(uid,text):return
         return await super().handle(update)
 
     async def command(self,uid:int,text:str)->bool:
@@ -3797,7 +3901,14 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             return True
         if await self.admin_command(uid,text):return True
         cmd=text.split(maxsplit=1)[0].lower().split('@')[0]
-        if cmd=='/cancel':self.account_imports.clear_preview(uid)
+        if cmd in ('/start', '/home'):
+            self.likes_ui.clear_ephemeral_inputs(uid)
+        if cmd=='/cancel':
+            self.account_imports.clear_preview(uid)
+            if self.likes_ui.has_active_input(uid):
+                self.likes_ui.clear_ephemeral_inputs(uid)
+                await self.say(uid,'Ввод отменён.')
+                return True
         if cmd=='/promo':
             fields=text.split()
             if len(fields)!=2 or not re.fullmatch(r'[a-fA-F0-9]{16}',fields[1]):
@@ -3860,6 +3971,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                                       keyboard([('↶ Панель владельца','admin',None)]))
             query={**query,'data':data}
         if await self.home_cover_callback(uid,data):return
+        if data.startswith('pl:'):return await self.likes_ui.callback(uid,data)
         if data.startswith('flash:'):return await self.flash_callback(uid,data)
         if await self.admin_callback(uid,data):return
         if await self.account_console_callback(uid,data):return

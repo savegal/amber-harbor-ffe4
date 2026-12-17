@@ -19,6 +19,7 @@ from aiogram.exceptions import (
     TelegramAPIError,
     TelegramBadRequest,
     TelegramForbiddenError,
+    TelegramNotFound,
     TelegramNetworkError,
     TelegramRetryAfter,
     TelegramServerError,
@@ -55,7 +56,13 @@ from db import (
     session,
     set_setting,
 )
+from funnel_service import trusted_bot_urls
+from offer_tool_links import TRANSITION, assigned_link
 from telegram_mutations import telegram_mutation_gate
+from traffic_link_policy import (
+    RESTRICTED, access as link_access, clean_snapshot, fallback_offer_url, is_allowed, known_urls, reference_key,
+    snapshot_references,
+)
 from transition_posts import (
     classify_snapshot_links,
     distinct_snapshot_urls,
@@ -684,6 +691,19 @@ def validate_binding_snapshot_tx(
     snapshot: dict[str, Any],
 ) -> tuple[bool, str, set[str], set[str]]:
     own, foreign = _ownership_for_snapshot_tx(s, int(worker_id), snapshot)
+    worker = s.get(Worker, worker_id)
+    references = set(snapshot_references(snapshot))
+    if references:
+        if worker and link_access(s, worker.tg_id).active:
+            return True, "", own, foreign
+        known = known_urls(s, worker_id)
+        known.update(reference_key(url) for url in distinct_snapshot_urls(snapshot) if link_fingerprint(url) in own)
+        if any(not is_allowed(value, known) for value in references):
+            return False, RESTRICTED, own, foreign
+        if foreign:
+            return False, "В посте найдена ссылка другого траффера.", own, foreign
+        if not own:
+            return True, "", own, foreign
     matched_own_urls = {
         normalized
         for normalized in distinct_snapshot_urls(snapshot)
@@ -1972,6 +1992,9 @@ def _record_channel_post_locked(
         if channel_username is not None:
             transition.channel_username = str(channel_username or "").lstrip("@")[:64]
         worker = s.get(Worker, int(transition.worker_id))
+        permission = link_access(s, worker.tg_id) if worker else None
+        external_allowed = bool(permission and permission.existing_allowed)
+        control_links = control_links and not external_allowed
         post_url = transition_post_url(
             int(transition.channel_id),
             transition.channel_username,
@@ -1979,6 +2002,9 @@ def _record_channel_post_locked(
         )
         own, foreign = _ownership_for_snapshot_tx(s, int(transition.worker_id), snapshot)
         all_urls = set(distinct_snapshot_urls(snapshot))
+        funnel_urls = trusted_bot_urls(s, int(transition.worker_id),
+                                       distinct_snapshot_urls(snapshot, include_mentions=True))
+        all_urls -= funnel_urls
         own_urls = {
             url
             for url in all_urls
@@ -2007,6 +2033,14 @@ def _record_channel_post_locked(
         )
         ready_notification_id: int | None = None
         if is_current:
+            if permission and permission.grace:
+                previous = _load_snapshot(transition.snapshot_json)
+                previously_allowed = {reference_key(value) for value in snapshot_references(previous)}
+                previously_allowed.difference_update(previous.get("_link_policy_blocked", ()))
+                known = known_urls(s, transition.worker_id) | previously_allowed
+                blocked = {reference_key(value) for value in snapshot_references(snapshot) if not is_allowed(value, known)}
+                if blocked:
+                    snapshot = {**snapshot, "_link_policy_blocked": sorted(blocked)}
             transition.last_ingest_sequence = incoming_sequence
             if len(own_urls) == 1:
                 installed_source_url = next(iter(own_urls))
@@ -2084,7 +2118,8 @@ def _record_channel_post_locked(
                     token=transition.content_fingerprint,
                     text=current_alert_text,
                 )
-            if len(own_urls) == 0:
+            direct_destination = bool(funnel_urls and not all_urls or external_allowed and any(snapshot_references(snapshot)))
+            if not own_urls and not direct_destination:
                 if previous_status == "awaiting_link" and not foreign:
                     transition.status = "awaiting_link"
                     transition.status_reason = (
@@ -2187,7 +2222,7 @@ def _record_channel_post_locked(
                 else:
                     transition.status = "active"
                     transition.status_reason = ""
-                    if transition.auto_replace_enabled:
+                    if transition.auto_replace_enabled and own_urls:
                         sole = sole_open_offer_tx(s)
                         if sole is not None:
                             target_link = s.scalar(
@@ -2462,7 +2497,7 @@ def _job_context(job_id: int) -> dict[str, Any] | None:
             return {"skip": "Траффер или переходник больше не активны."}
         if sole is None or int(sole.id) != int(offer.id):
             return {"skip": "Автозамена доступна только для одного открытого оффера."}
-        link = s.scalar(
+        link = assigned_link(s, worker.id, offer, TRANSITION) or s.scalar(
             select(WorkerOfferLink)
             .where(WorkerOfferLink.offer_id == int(offer.id))
             .where(WorkerOfferLink.worker_id == int(worker.id))
@@ -3145,13 +3180,11 @@ def _promote_unique_candidate_after_missing(context: dict[str, Any]) -> bool:
         viable: list[tuple[TransitionPostCandidate, dict[str, Any]]] = []
         for candidate in candidates:
             snapshot = _load_snapshot(candidate.snapshot_json)
-            valid, _reason, _own, _foreign = validate_binding_snapshot_tx(
+            valid, _reason, own, _foreign = validate_binding_snapshot_tx(
                 s, int(transition.worker_id), snapshot
             )
-            # Additional links never block replacing the one known link that
-            # belongs to this traffer.  Link control only decides whether the
-            # administrator receives a warning about those extra links.
-            if valid:
+            # Recheck ownership and subscription before adopting a saved post.
+            if valid and (own or trusted_bot_urls(s, transition.worker_id, distinct_snapshot_urls(snapshot))):
                 viable.append((candidate, snapshot))
         if len(viable) != 1:
             return False
@@ -3209,6 +3242,19 @@ def _assert_edit_context_current(
     with session() as s:
         transition = s.get(TransitionChannel, int(context["transition_id"]))
         worker = s.get(Worker, int(context["worker_id"]))
+        if context.get("link_policy_cleanup"):
+            if (
+                not automation_enabled_tx(s) or transition is None or worker is None or transition.binding_pending
+                or transition.channel_id != context["channel_id"] or transition.message_id != context["message_id"]
+                or transition.version != context["transition_version"]
+                or str(transition.content_fingerprint or "") != expected_source_fingerprint
+                or not worker.is_approved or worker.is_blocked
+            ):
+                raise TransitionContextChanged("Публикация переходника изменилась.")
+            permission = link_access(s, worker.tg_id)
+            if not permission.confirmed or permission.active or bool(context.get("link_policy_grace")) != permission.grace:
+                raise TransitionContextChanged("Условия доступа к ссылкам изменились.")
+            return
         sole = sole_open_offer_tx(s)
         if (
             transition is None
@@ -3315,6 +3361,70 @@ async def _edit_transition_post(
             priority=BACKGROUND_TELEGRAM_PRIORITY,
         )
     raise RuntimeError("Неподдерживаемый тип публикации переходника.")
+
+
+def _link_cleanup_batch(after_id, limit):
+    with session() as s:
+        if not automation_enabled_tx(s):
+            return 0, []
+        rows = s.execute(select(TransitionChannel, Worker).join(Worker, Worker.id == TransitionChannel.worker_id).where(
+            TransitionChannel.id > after_id, TransitionChannel.binding_pending.is_(False),
+            Worker.is_approved.is_(True), Worker.is_blocked.is_(False),
+        ).order_by(TransitionChannel.id).limit(limit)).all()
+        work = []
+        for post, worker in rows:
+            permission = link_access(s, worker.tg_id)
+            if not permission.confirmed or permission.active:
+                continue
+            snapshot = _load_snapshot(post.snapshot_json)
+            references = set(snapshot_references(snapshot))
+            if not references:
+                continue
+            known = known_urls(s, worker.id)
+            if permission.grace:
+                blocked = set(snapshot.get("_link_policy_blocked", ()))
+                if not blocked:
+                    continue
+                known.update(reference_key(value) for value in references if reference_key(value) not in blocked)
+            if all(is_allowed(value, known) for value in references):
+                continue
+            fallback = fallback_offer_url(s, worker.id, "transition", post.current_source_url)
+            snapshot.pop("_link_policy_blocked", None)
+            work.append(({
+                "link_policy_cleanup": True, "transition_id": post.id, "worker_id": worker.id,
+                "channel_id": post.channel_id, "message_id": post.message_id, "transition_version": post.version,
+                "link_policy_grace": permission.grace,
+            }, str(post.content_fingerprint or ""), clean_snapshot(snapshot, known, fallback)))
+        return (rows[-1][0].id if len(rows) == limit else 0), work
+
+
+def _save_link_cleanup(context, fingerprint, snapshot):
+    with session() as s, s.begin():
+        post = s.get(TransitionChannel, context["transition_id"], with_for_update=True)
+        if not post or post.version != context["transition_version"] or str(post.content_fingerprint or "") != fingerprint:
+            return
+        post.snapshot_json = snapshot_json(snapshot)
+        post.content_fingerprint = snapshot_fingerprint(snapshot)
+        post.version += 1
+        post.updated_at = utc_now()
+
+
+async def clean_transition_links(bot, after_id, *, limit=25):
+    cursor, work = await asyncio.to_thread(_link_cleanup_batch, after_id, limit)
+    for context, fingerprint, snapshot in work:
+        try:
+            await _edit_transition_post(bot, context, snapshot, expected_source_fingerprint=fingerprint)
+        except TransitionContextChanged:
+            continue
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                logging.warning("Telegram rejected link cleanup for transition %s", context["transition_id"])
+                continue
+        except (TelegramForbiddenError, TelegramNotFound):
+            logging.warning("Telegram denied link cleanup for transition %s", context["transition_id"])
+            continue
+        await asyncio.to_thread(_save_link_cleanup, context, fingerprint, snapshot)
+    return cursor
 
 
 def _mark_success(
@@ -3485,16 +3595,27 @@ async def process_one_job(
             foreign_fingerprints=foreign,
             target_url=target_url,
         )
+        with session() as s:
+            funnel_urls = trusted_bot_urls(s, int(context["worker_id"]),
+                                           distinct_snapshot_urls(snapshot, include_mentions=True))
+            worker = s.get(Worker, int(context["worker_id"]))
+            external_allowed = bool(worker and link_access(s, worker.tg_id).existing_allowed)
+        inspected_urls = set(classification.all_urls) - funnel_urls
         target_normalized = normalize_url(target_url)
         old_own_links = set(classification.own_links) - {target_normalized}
         unknown_links = (
-            set(classification.all_urls)
+            inspected_urls
             - set(classification.own_links)
             - set(classification.foreign_links)
         )
-        control_links = link_control_enabled()
+        control_links = link_control_enabled() and not external_allowed
 
-        if control_links and classification.own_links and len(classification.all_urls) > 1:
+        if funnel_urls and not inspected_urls:
+            return _finish_job(job_id, status="done", target_link_id=link_id)
+        if external_allowed and not classification.own_links and any(snapshot_references(snapshot)):
+            return _finish_job(job_id, status="done", target_link_id=link_id)
+
+        if control_links and classification.own_links and len(inspected_urls) > 1:
             with session() as s:
                 transition = s.get(TransitionChannel, int(context["transition_id"]))
                 if transition is not None:
@@ -3505,7 +3626,7 @@ async def process_one_job(
                         token=snapshot_fingerprint(snapshot),
                         offer_id=int(context["offer_id"]),
                         text=(
-                            f"Обнаружено разных ссылок: {len(classification.all_urls)}. "
+                            f"Обнаружено разных ссылок: {len(inspected_urls)}. "
                             "Среди них есть известная ссылка этого траффера."
                         ),
                     )
@@ -3570,13 +3691,26 @@ async def process_one_job(
             raise RuntimeError(
                 "После замены старая кликабельная ссылка осталась в посте."
             )
+        output = replacement.snapshot
+        with session() as s:
+            worker = s.get(Worker, context["worker_id"])
+            permission = link_access(s, worker.tg_id) if worker else None
+            if permission and permission.confirmed and not permission.active:
+                known = known_urls(s, worker.id) | {reference_key(target_url)}
+                blocked = set(snapshot.get("_link_policy_blocked", ()))
+                if permission.grace:
+                    known.update(reference_key(url) for url in snapshot_references(snapshot)
+                                 if reference_key(url) not in blocked)
+                if any(not is_allowed(url, known) for url in snapshot_references(output)):
+                    output = clean_snapshot(output, known, target_url)
+                    output.pop("_link_policy_blocked", None)
 
         try:
             context["operation_stage"] = "post_edit"
             await _edit_transition_post(
                 bot,
                 context,
-                replacement.snapshot,
+                output,
                 expected_source_fingerprint=source_fingerprint,
             )
         except TransitionContextChanged as exc:
@@ -3699,7 +3833,7 @@ async def process_one_job(
 
         success_recorded = _mark_success(
             context,
-            snapshot=replacement.snapshot,
+            snapshot=output,
             link_id=link_id,
             already_current=False,
         )

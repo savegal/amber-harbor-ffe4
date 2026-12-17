@@ -243,10 +243,17 @@ class LocalTemplatesMixin:
         review=self.db.template_review(uid,tid)
         if not review or review['state']!='pending' or self.owner(uid):return
         route=getattr(self,'template_notice_route','tr:view')
+        text = soft_notice('<b>Шаблон на одобрение</b>\n' + h(review['name']) +
+                           '\nАвтор · <code>' + str(uid) + '</code>')
+        markup = keyboard([('Проверить шаблон', route + ':' + review['revision'], 'primary')])
+        outbox = getattr(self, 'notification_outbox', None)
+        if outbox is not None:
+            outbox.enqueue(f"template:{self.notification_workspace}:{review['revision']}", self.cfg.owner_id,
+                           'operations', 'Шаблон на одобрение', text=text, markup=markup,
+                           workspace=self.notification_workspace)
+            return
         try:
-            await self.say(self.cfg.owner_id,soft_notice('<b>Шаблон на одобрение</b>\n'+h(review['name'])+
-                           '\nАвтор · <code>'+str(uid)+'</code>'),keyboard(
-                               [('▤ Проверить',route+':'+review['revision'],'primary')]))
+            await self.say(self.cfg.owner_id, text, markup)
         except TelegramError:
             pass
 

@@ -92,14 +92,14 @@ def main() -> int:
             with patch.object(app, "_edit_main_menu_panel", side_effect=AssertionError("must not fall back to Traffic!")):
                 ok = await app._hub_open_soft(c_down, state=st_5001, admin=False)
                 assert ok is False
-            assert c_down.answer.await_args.kwargs.get("show_alert") is True
+            c_down.answer.assert_awaited_once_with()
             assert c_msg.answer.await_count == 1
             retry_cbs = [
                 btn.callback_data
                 for row in c_msg.answer.await_args.kwargs["reply_markup"].inline_keyboard
                 for btn in row
             ]
-            assert retry_cbs == ["hub:soft", "hub:traffic"]
+            assert retry_cbs == ["hub:soft", "hub:main"]
             with db.session() as s:
                 assert s.scalar(select(db.Worker).where(db.Worker.tg_id == 5001)).last_section == "traffic"
 
@@ -162,7 +162,8 @@ def main() -> int:
             )
             with (
                 patch.object(app, "_hub_open_soft", side_effect=AssertionError("deep link must stay in Traffic")),
-                patch.object(app, "_answer_main_menu", new=AsyncMock()) as main_menu_mock,
+                patch.object(app, "_install_hub_keyboard", new=AsyncMock()),
+                patch.object(app, "_open_hub_main_menu", new=AsyncMock()) as main_menu_mock,
                 patch.object(app, "_get_bot_username", new=AsyncMock(return_value="test_bot")),
             ):
                 await app.on_start(deep_msg, st_5001)
@@ -219,6 +220,26 @@ def main() -> int:
             # 9. Verify _required_polling_update_types(dp) still includes message, callback_query, chat_join_request, chat_member, my_chat_member
             allowed_updates = set(app._required_polling_update_types(app.dp))
             assert {"message", "callback_query", "chat_join_request", "chat_member", "my_chat_member"} <= allowed_updates, allowed_updates
+
+            # 10. Serializing updates containing Aiogram Default(...) sentinels does not fail with PydanticSerializationError
+            cb_preview = Update.model_validate({
+                "update_id": 778,
+                "callback_query": {
+                    "id": "cb-preview",
+                    "from": {"id": 5001, "is_bot": False, "first_name": "Softy", "username": "softy"},
+                    "chat_instance": "private",
+                    "data": "wc:test",
+                    "message": {
+                        "message_id": 78,
+                        "date": int(now.timestamp()),
+                        "chat": {"id": 5001, "type": "private"},
+                        "text": "link preview",
+                        "link_preview_options": {"is_disabled": True},
+                    },
+                },
+            }, context={"bot": app.bot})
+            serialized_preview = app._serialize_hub_update(cb_preview.callback_query, cb_preview)
+            assert serialized_preview["callback_query"]["message"]["link_preview_options"] == {"is_disabled": True}
 
         asyncio.run(run())
 

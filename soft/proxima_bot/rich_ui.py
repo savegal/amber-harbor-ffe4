@@ -6,7 +6,7 @@ from .presentation import date_from_unix, h, number, rich_table, rich_time
 
 
 STAGES=('Материалы','Объём','Проверка')
-HOME_BACK=('↶ Главное меню','home',None)
+HOME_BACK=('↶ В кабинет','home',None)
 
 
 def stage_html(stage:int)->str:
@@ -88,10 +88,17 @@ def order_entry(title:str,action:str,status:str,kind:str,progress:str='',context
 
 
 def home_card(metrics:dict,*,access:str='',pool:str='',orders:tuple[int,int]|None=None,
-              order_label:str='Мои заказы',primary:tuple[str,str,str|None]|None=None)->tuple[str,str]:
-    rich,plain=screen(HOME_TITLE,subtitle='' if pool.strip().casefold()=='основной' else pool)
-    if primary:
-        rich+=button_row(primary)
+              order_label:str='Мои заказы',primary:tuple[str,str,str|None]|None=None,
+              secondary:tuple[str,str,str|None]|None=None,
+              title:str=HOME_TITLE,description:str='')->tuple[str,str]:
+    pool_label = '' if pool.strip().casefold() == 'основной' else pool
+    rich, plain = screen(title, subtitle=description)
+    if pool_label:
+        rich += '<p>' + h(pool_label) + '</p>'
+        plain += '\n' + h(pool_label)
+    actions = [button for button in (primary, secondary) if button is not None]
+    if actions:
+        rich += button_row(*actions)
     if access:
         rich+='<p>'+h(access)+'</p>'
         plain+='\n'+h(access)
@@ -101,7 +108,10 @@ def home_card(metrics:dict,*,access:str='',pool:str='',orders:tuple[int,int]|Non
     accounts=(f'Всего {total} · статус уточняется' if available is None
               else f'{number(available)} из {total} активны')
     if total=='0':
-        accounts='Данные временно недоступны' if metrics.get('accounts_unavailable') else 'Нет аккаунтов'
+        if metrics.get('stats_pending') and metrics.get('accounts_unavailable'):
+            accounts='Данные обновляются…'
+        else:
+            accounts='Данные временно недоступны' if metrics.get('accounts_unavailable') else 'Нет аккаунтов'
     if metrics.get('web_only') and available is not None:
         accounts=f'По сводке {number(available)} из {total}'
     overview=[('Аккаунты',accounts)]
@@ -117,11 +127,15 @@ def home_card(metrics:dict,*,access:str='',pool:str='',orders:tuple[int,int]|Non
     if metrics.get('stats_unavailable'):
         note='Статистика публикаций временно недоступна.'
         return rich+'<footer>'+note+'</footer>',plain+'\n\n'+note
+    if metrics.get('stats_pending'):
+        note='Обновляем сводку публикаций…'
+        return rich+'<footer>'+note+'</footer>',plain+'\n\n'+note
 
     today=(f'Комментарии <b>{number(metrics.get("comments_today"))}</b>'
            f' · Ответы <b>{number(metrics.get("replies_today"))}</b>')
-    stats='<h3>Публикации сегодня</h3><p>'+today+'</p>'
-    plain+='\n\n'+('<blockquote expandable>' if primary else '')+'<b>Публикации сегодня</b>\n'+today
+    today_title = 'Публикации в заказах за сегодня' if metrics.get('by_order_date') else 'Публикации сегодня'
+    stats=f'<h3>{today_title}</h3><p>'+today+'</p>'
+    plain+='\n\n'+('<blockquote expandable>' if primary else '') + f'<b>{today_title}</b>\n'+today
     if moderation:=metrics.get('moderation_today'):
         text='На модерации · <b>'+number(moderation)+'</b>'
         stats+='<p>'+text+'</p>'

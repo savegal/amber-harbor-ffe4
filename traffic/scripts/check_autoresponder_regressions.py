@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 import sys
@@ -19,6 +20,7 @@ from aiogram.types import BusinessConnection, Message, Update, User
 from sqlalchemy import event as sql_event, update
 from autoresponder_models import ReplyInbox, ReplyJob, ReplyPairing
 from autoresponder_service import Automation, Repository, now
+from traffic_link_policy import SNAPSHOT_KEY, store_subscriptions
 
 db = fixture.db
 repo = Repository()
@@ -53,6 +55,9 @@ def bind(api, worker, account, key, *, create=True):
     ticket = repo.claim_pairing(token, event.user)
     repo.observe_connection(event, 10)
     repo.confirm(worker, ticket, key)
+    data = json.loads(db.get_setting(SNAPSHOT_KEY) or "{}")
+    expiry = int(now().timestamp()) + 3600
+    store_subscriptions({**data.get("subscriptions", {}), str(worker): expiry})
     repo.change(worker, "button_url", "https://t.me/test")
     repo.change(worker, "delay_seconds", 0)
     # These regression scenarios exercise a single message with a URL button.

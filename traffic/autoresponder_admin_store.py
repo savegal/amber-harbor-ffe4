@@ -48,6 +48,8 @@ from autoresponder_service import (
     _worker,
     allowed,
     now,
+    traffer_autoresponder_feature_enabled_tx,
+    traffers_autoresponder_enabled_tx,
     utc,
 )
 from autoresponder_content import build_request
@@ -389,16 +391,24 @@ def recover(s):
     # Existing primary-account bindings from an earlier version are stopped.
     for p in s.scalars(select(ReplyProfile).where(ReplyProfile.enabled.is_(True))):
         w = s.get(Worker, p.worker_id)
-        if not allowed(w) or (p.active_account_id and _primary(s, p.active_account_id)):
+        feature_enabled = traffer_autoresponder_feature_enabled_tx(
+            s, w.tg_id if w else None
+        )
+        if (
+            not allowed(w)
+            or not feature_enabled
+            or (p.active_account_id and _primary(s, p.active_account_id))
+        ):
             p.enabled = False
             p.revision += 1
             _cancel(s, p.worker_id)
-            _notice(
-                s,
-                w.tg_id,
-                "! Автоответ выключен: доступ траффера отозван или подключён основной аккаунт. Проверьте доступ и рабочий аккаунт в профиле.",
-                "ar:home",
-            )
+            if w and feature_enabled:
+                _notice(
+                    s,
+                    w.tg_id,
+                    "! Автоответ выключен: доступ траффера отозван или подключён основной аккаунт. Проверьте доступ и рабочий аккаунт в профиле.",
+                    "ar:home",
+                )
 
 
 def _responder_query(*columns):
@@ -536,6 +546,7 @@ class AdminStore:
                     .where(ReplyOutgoing.status == "sent")
                 )
                 or 0,
+                traffers_enabled=traffers_autoresponder_enabled_tx(s),
             )
 
     def users(self, actor, section="all", page=0, query=""):

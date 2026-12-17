@@ -306,8 +306,9 @@ class WorkspaceRegistry:
         self.conn.execute('INSERT OR IGNORE INTO hub_image_albums VALUES (?,?,?,?,?)',
                           (actor, album, workspace, batch_token, timestamp+86400))
 
-    def pack_callback(self, workspace: str, callback: str) -> str:
-        token = 'wc:' + hashlib.blake2s(f'{workspace}:{callback}'.encode(), digest_size=16).hexdigest()
+    def pack_callback(self, workspace: str, callback: str, *, readable: bool = False) -> str:
+        prefix = 'wc:r:' if readable else 'wc:'
+        token = prefix + hashlib.blake2s(f'{workspace}:{callback}'.encode(), digest_size=16).hexdigest()
         self.conn.execute('INSERT OR IGNORE INTO tokora_callback_routes VALUES (?, ?, ?)',
                           (token, workspace, callback))
         return token
