@@ -7,7 +7,7 @@ from secrets import token_hex
 from .api import ApiError, Telegram
 from .operations import VALID_ID
 from .presentation import h, keyboard
-from .rich_ui import screen
+from .rich_ui import screen, kv_block, callout_block, compose_screen
 
 
 MEDIA_SWITCHES={'comments':'Разрешить комментарии','duet':'Разрешить дуэты',
@@ -85,17 +85,20 @@ class MediaOrderFormMixin:
             if field=='accountIds':rows.append([('Все подходящие аккаунты',route('all'),None)])
             if field in MEDIA_TEXT_FIELDS:rows.append([('Очистить',route('clear'),None)])
             rows.append([('↶ К параметрам',route('back'),None)])
-            text='<b>Параметры публикации</b>\n\n'+prompts[field]
             current=settings[field]
             if field=='accountIds':
                 ids=current
                 current='Все подходящие аккаунты' if settings['allAccounts'] else '\n'.join(ids[:10]) or 'Аккаунты не выбраны'
                 if not settings['allAccounts'] and len(ids)>10:current+=f'\nЕщё аккаунтов: {len(ids)-10}'
-            text+='\n\n<b>Сейчас</b>\n<code>'+h(current if current!='' else 'Не задано')+'</code>'
-            if error:text+='\n\n<b>Проверь ввод</b>\n'+h(error)
-            rich,_=screen('Параметры публикации',subtitle=prompts[field])
-            rich+='<p>Сейчас · <b>'+h(current if current!='' else 'Не задано')+'</b></p>'
-            if error:rich+='<blockquote><b>Проверь ввод</b><br>'+h(error)+'</blockquote>'
+            callouts=[callout_block(prompts[field],label='Как заполнить')]
+            if error:
+                callouts.append(callout_block(error,prefix='⚠️',label='Проверь ввод'))
+            rich,text=compose_screen(
+                'Параметры публикации',
+                subtitle=data['name'],
+                blocks=[kv_block('Текущее значение',('Поле','Значение'),[('Сейчас',current if current!='' else 'Не задано')],code_values=True)],
+                callouts=callouts,
+            )
             return await self.tg.rich(uid,rich,text,keyboard(*rows))
         kind='Фотоальбом' if data['kind']=='photo' else 'Видео'
         rows=[('Черновик',data['name']),('Тип',kind),('Публикаций на аккаунт',settings['perAccount']),
@@ -104,17 +107,20 @@ class MediaOrderFormMixin:
               ('Хештеги',(settings['hashtags'][:150]+('…' if len(settings['hashtags'])>150 else '')) or 'Без хештегов')]
         if settings['accountIds'] and not settings['allAccounts']:
             rows.insert(4,('Публикаций до проверки',len(settings['accountIds'])*settings['perAccount']))
-        rich,plain=screen('▷ Новая публикация',rows)
         extra=[(label,'Вкл.' if settings[key] else 'Выкл.') for key,label in MEDIA_SWITCHES.items()]
+        callouts=[callout_block(error,prefix='⚠️',label='Проверь ввод')] if error else []
+        note='Следующий шаг — подготовка плана и проверка аккаунтов. Публикация начнётся только после отдельного подтверждения плана.'
+        rich,plain=compose_screen(
+            '▷ Новая публикация',
+            blocks=[kv_block('Параметры публикации',('Параметр','Значение'),rows)],
+            callouts=callouts,
+            footer=note,
+        )
         rich+='<details><summary>Параметры публикации · нажми, чтобы изменить</summary>'
         for key,label in MEDIA_SWITCHES.items():
             rich+='<p><tg-button type="callback_data" style="link" data="'+route('toggle_'+key)+'">'+h(label)+' · '+('Вкл.' if settings[key] else 'Выкл.')+'</tg-button></p>'
         rich+='</details>'
-        plain+='\n\n'+' · '.join(label+': '+value for label,value in extra)
-        note='Следующий шаг — подготовка плана и проверка аккаунтов. Публикация начнётся только после отдельного подтверждения плана.'
-        rich+='<footer>'+note+'</footer>'
-        plain+='\n\n'+note
-        if error:rich+='<p>'+h(error)+'</p>';plain+='\n\n'+h(error)
+        plain+='\n\n'+kv_block('Настройки публикации',('Опция','Состояние'),extra)[1]
         buttons=[[( '✓ Подготовить план',route('prepare'),'success')],
                  [('✎ Публикаций на аккаунт',route('edit_perAccount'),None)],
                  [('✎ Выбрать аккаунты',route('edit_accountIds'),None)],

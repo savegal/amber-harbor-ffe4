@@ -72,7 +72,7 @@ from .likes_ui import LikesUI
 from .provider_alerts import diagnostic_section, diagnostic_value, report_diagnostics
 from .order_analytics import OrderAnalyticsMixin
 from .order_quality import PUBLICATION_KINDS, TEMPLATE_REUSE_THRESHOLD, low_publication_rate, template_reuse, text_variants
-from .rich_ui import HOME_BACK, HOME_TITLE, screen, button_row, disclosure, home_card, order_entry, order_launch
+from .rich_ui import HOME_BACK, HOME_TITLE, screen, button_row, disclosure, home_card, order_entry, order_launch, kv_block, callout_block, compose_screen
 from .updates import TOKEN_TEXT
 
 log=logging.getLogger(__name__)
@@ -593,26 +593,45 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if not self.db.is_active(uid,self.cfg.owner_id):return await self.access(uid)
         if not self.has_order_pool(uid):
             if self.likes_available_for_user(uid):
-                rich,plain=screen(
+                rich,plain=compose_screen(
                     '◇ Новый заказ',
-                    subtitle='Для заказов на комментариях через Proxima Soft нужен пул аккаунтов. '
-                             'Лайки комментариев через Proxima Likes доступны без пула.',
+                    blocks=[kv_block('Доступные способы',('Способ','Условие'),[
+                        ('♡ Proxima Likes · NEW','Без пула аккаунтов'),
+                        ('▣ Proxima Soft','Требуется пул аккаунтов'),
+                    ])],
+                    callouts=[callout_block(
+                        'Для заказов на комментариях через Proxima Soft нужен пул аккаунтов. '
+                        'Лайки комментариев через Proxima Likes доступны без пула.',
+                        prefix='ℹ️',
+                    )],
                 )
                 return await self.tg.rich(
                     uid,rich,plain,
                     keyboard([('♡ Лайки комментариев · NEW','new:commentlike','primary')],
                              [('↑ Загрузить аккаунты','acctimp:self',None)],[HOME_BACK]))
-            rich,plain=screen('◇ Нужны аккаунты',subtitle='Добавь аккаунты в свой пул, чтобы создать заказ.')
+            rich,plain=compose_screen(
+                '◇ Новый заказ',
+                callouts=[callout_block('Добавь аккаунты в свой пул, чтобы создать заказ.',prefix='ℹ️')],
+            )
             return await self.tg.rich(uid,rich,plain,keyboard([('↑ Загрузить аккаунты','acctimp:self','primary')],[HOME_BACK]))
         draft=self.resumable_order(uid)
-        rich,plain=screen('＋ Новый заказ',subtitle='Выбери вид заказа. Перед запуском можно проверить и изменить параметры.')
-        rows=[]
+        blocks=[]
         if draft:
             mode=draft['mode']
             title=draft['data'].get('name') or TEMPLATE_LABELS.get(mode,'Заказ')
+            blocks.append(kv_block('Незавершённый черновик',('Поле','Значение'),[
+                ('Заказ',title),
+                ('Вид',TEMPLATE_LABELS.get(mode,MODES.get(mode,('Заказ',))[0])),
+            ]))
+        rich,plain=compose_screen(
+            '＋ Новый заказ',
+            subtitle='Выбери вид заказа. Перед запуском можно проверить и изменить параметры.',
+            blocks=blocks,
+        )
+        rows=[]
+        if draft:
             resume=[('↪ Продолжить черновик','wiz_continue','primary')]
-            rich+='<p>Черновик · <b>'+h(title)+'</b></p>'+button_row(*resume)
-            plain+='\n\nЧерновик · <b>'+h(title)+'</b>'
+            rich+=button_row(*resume)
             rows.append(resume)
         for section,groups in (
             ('Комментарии и ответы',[('publish',),('reply_links','keyword_reply')]),
@@ -738,17 +757,20 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             hint='Создай и сохрани подходящий шаблон. Он сразу появится здесь.'
         subtitle=TEMPLATE_LABELS.get(mode,'Заказ')+f' · Подходящих шаблонов · {len(items)}'
         if len(items)>size:subtitle+=f' · Страница {page+1} из {(len(items)+size-1)//size}'
-        rich,plain=screen('Выбор шаблона',subtitle=subtitle,stage=1 if draft['step'] in ('choose_template','replies') else None)
         if required and self.personal_images(uid):
             hint+=' Конкретные файлы можно выбрать при проверке заказа.'
-        rich+='<p>'+h(hint)+'</p>'
-        plain+='\n\n'+h(hint)
+        callouts=[callout_block(hint,prefix='ℹ️')]
+        if error:
+            callouts.append(callout_block(error,prefix='⚠️',label='Проверь выбор'))
+        rich,plain=compose_screen(
+            'Выбор шаблона',
+            subtitle=subtitle,
+            stage=1 if draft['step'] in ('choose_template','replies') else None,
+            callouts=callouts,
+        )
         for entry,body in entries:
             rich+=entry
             plain+=body
-        if error:
-            rich+='<blockquote>'+h(error)+'</blockquote>'
-            plain+='\n\n'+h(error)
         markup=keyboard(*rows)
         if isinstance(self.tg,Telegram):
             await self.tg.rich(uid,rich,plain,keyboard(*rows[option_rows:]),fallback_keyboard=markup)
@@ -1025,51 +1047,76 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         )
         buttons.append([(back_label,'wiz:back:'+token,None),
                         ('× Отменить','wiz:cancel:'+token,None)])
-        prompt=PROMPTS[step]
+
+        info_rows=[]
         if is_soft_intro:
-            cap_val = volume_maximum(limits, 'likesPerItem')
-            proxy_label = self.soft_proxy_source_label(uid)
-            likes_hint = '\n\nДля заказа от 50 лайков на один главный комментарий по видео и @username можно выбрать Proxima Likes.' if self.likes_available_for_user(uid) else ''
-            prompt = (
-                f'♡ <b>Proxima Soft</b>\n'
-                f'Лимит · <b>До {cap_val} лайков на комментарий</b>\n'
-                f'Прокси · <b>{h(proxy_label)}</b>\n\n'
-                'Пришли ссылки на главные комментарии или ответы. Можно отправить несколько ссылок, по одной на строку. '
-                'Лайки поступают постепенно. Начни с небольшого количества, если хочешь экономить прокси-трафик.'
-                + likes_hint + '\n\nПришли ссылки сообщением на этом же экране.'
-            )
-        if step=='fetch_count':
-            prompt+=f' Выбери количество или отправь число от 1 до {number(volume_maximum(limits,"fetchCount"))}.'
-        if step=='likes' and 'likesPerItem' in limits:
-            prompt=f'Сколько лайков на комментарий? Введи целое число от 1 до {limits["likesPerItem"]}.'
+            cap_val=volume_maximum(limits,'likesPerItem')
+            proxy_label=self.soft_proxy_source_label(uid)
+            info_rows.extend([
+                ('Способ','♡ Proxima Soft'),
+                ('Лимит',f'До {cap_val} лайков на комментарий'),
+                ('Прокси',proxy_label),
+            ])
+        if selected_template:
+            info_rows.append(('Шаблон',selected_template['name']))
         if step in TARGET_VOLUME_KEYS and (limit_key:=TARGET_VOLUME_KEYS[step]) in limits:
-            prompt+='\n\nПредел кабинета · '+number(limits[limit_key])+' на заказ.'
+            info_rows.append(('Предел кабинета',f'{number(limits[limit_key])} на заказ'))
+        if step=='fetch_count':
+            info_rows.append(('Допустимо',f'1 – {number(volume_maximum(limits,"fetchCount"))}'))
+        if step=='likes' and 'likesPerItem' in limits:
+            info_rows.append(('Допустимо',f'1 – {limits["likesPerItem"]} на комм.'))
         if step=='when':
-            prompt=prompt.format(zone=h(self.cfg.timezone_name))
-            prompt+='\n\nСейчас · '+datetime.now(self.schedule_zone).strftime('%d.%m.%Y %H:%M')+'. Выбранное время появится на проверке.'
-        if step=='videos' and mode=='usernames':
-            prompt+='\n\nПоиск проверит комментарии и ответы под этими видео на упоминания Telegram-юзернеймов.'
-        if step=='videos' and mode=='keyword_reply':
-            prompt+='\n\nБот будет искать комментарии по твоим фразам под этими видео.'
+            info_rows.append(('Часовой пояс',self.cfg.timezone_name))
+            info_rows.append(('Сейчас',datetime.now(self.schedule_zone).strftime('%d.%m.%Y %H:%M')))
         if step=='fetch_replies' and keep is not None:
-            prompt+='\n\nРанее выбрано · '+('С ответами' if keep else 'Только комментарии')
+            info_rows.append(('Ранее выбрано','С ответами' if keep else 'Только комментарии'))
         elif keep:
             value=(self.format_date(keep) if step=='when' else f'{number(len(keep))} строк' if isinstance(keep,list)
                    else f'{number(len(keep))} параметров' if isinstance(keep,dict) else
                    'Все доступные' if step=='fetch_count' and keep=='all' else str(keep))
-            prompt+='\n\nРанее введено · <code>'+h(value)+'</code>'
-        if error:prompt+='\n\n<b>! Проверь ввод</b>\n'+h(error)
-        plain_template=f'\nШаблон · <b>{h(selected_template["name"])}</b>' if selected_template else ''
-        plain=f'<b>{MODE_SYMBOLS[mode]} {h(MODES[mode][0])}</b>\n{h(progress)}{plain_template}\n\n'+prompt
-        rich,_=screen(MODE_SYMBOLS[mode]+' '+MODES[mode][0],stage=1 if step not in ('name','when') else None)
-        rich+='<h3>'+h(STEP_LABELS[step])+'</h3>'
-        if selected_template:
-            rich+='<p>Шаблон · <b>'+h(selected_template['name'])+'</b></p>'
-        rich+='<p>'+prompt.replace('\n\n','</p><p>').replace('\n','<br>')+'</p>'
+            info_rows.append(('Ранее введено',value))
+
+        guide=PROMPTS[step]
+        if is_soft_intro:
+            guide=('Пришли ссылки на главные комментарии или ответы (по одной на строку).\n'
+                   'Лайки поступают постепенно — начни с небольшого количества для экономии прокси-трафика.')
+        elif step=='fetch_count':
+            guide=f'Выбери количество кнопками или отправь число от 1 до {number(volume_maximum(limits,"fetchCount"))}.'
+        elif step=='likes' and 'likesPerItem' in limits:
+            guide=f'Сколько лайков нужно на один комментарий? Введи целое число от 1 до {limits["likesPerItem"]}.'
+        elif step=='when':
+            guide=(f'Поставь задачу в очередь сейчас или укажи дату и время в формате ДД.ММ.ГГГГ ЧЧ:ММ ({self.cfg.timezone_name}).')
+        elif step=='warm_json':
+            guide='Напиши тему сбора (например: обзор телефона). Можно до 20 тем, по одной на строку.'
+        elif step=='videos' and mode=='usernames':
+            guide+='\nПоиск проверит комментарии и ответы под этими видео на упоминания Telegram-юзернеймов.'
+        elif step=='videos' and mode=='keyword_reply':
+            guide+='\nБот будет искать комментарии по твоим фразам под этими видео.'
+
+        callouts=[callout_block(guide,label='Как заполнить')]
+        if is_soft_intro and self.likes_available_for_user(uid):
+            callouts.append(callout_block(
+                'Для заказа от 50 лайков на один главный комментарий по видео и @username можно выбрать Proxima Likes.',
+                prefix='ℹ️',
+            ))
+        if error:
+            callouts.append(callout_block(error,prefix='⚠️',label='Проверь ввод'))
+
+        footer=''
         if step in ('comments','replies'):
-            note='Это варианты текста. Количество публикаций выберешь на следующем этапе.'
-            rich+='<footer>'+note+'</footer>'
-            plain+='\n\n'+note
+            footer='Это варианты текста. Количество публикаций выберешь на следующем этапе.'
+        elif step not in ('fetch_replies','options'):
+            footer='Пришли данные ответным или обычным сообщением в этот чат.'
+
+        step_subtitle=STEP_LABELS[step]+(f' · Шаблон · {selected_template["name"]}' if selected_template else '')
+        rich,plain=compose_screen(
+            f'{MODE_SYMBOLS[mode]} {MODES[mode][0]}',
+            subtitle=step_subtitle,
+            stage=1 if step not in ('name','when') else None,
+            blocks=[kv_block('Параметры шага',('Параметр','Значение'),info_rows,code_values=(keep is not None and step not in ('when','fetch_replies')))] if info_rows else [],
+            callouts=callouts,
+            footer=footer,
+        )
         await self.tg.rich(uid,rich,plain,keyboard(*buttons))
 
     async def order_form_field(self,uid:int,mode:str,data:dict,token:str,*,error:str='',prefix:str='wiz')->None:
@@ -1082,45 +1129,58 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         title='↪ Ответы на собранное' if mode=='source_reply' else MODE_SYMBOLS[mode]+' '+MODES[mode][0]
         if field:
             current=field_value(field,data)
-            text='<b>'+h(title)+'</b>\n<b>Объём и действия</b>\n\n'
-            text+='<b>'+h(field.label)+'</b>\n'+h(field.hint)+f'\nДопустимо · <b>{field.minimum}–{field.maximum}</b>'
-            text+='\n\nСейчас · <b>'+h(field_text(field,current))+'</b>'
             buttons=[(str(n),route('value_'+str(n)),'primary' if n==current else None)
                      for n in field_presets(field)]
             rows=[buttons[i:i+4] for i in range(0,len(buttons),4)]
             rows.append([('↶ К объёму заказа',route('form_back'),None)])
-            if error:text+='\n\n<b>Проверь ввод</b>\n'+h(error)
-            rich,_=screen(title,subtitle='Своё значение',stage=None if prefix=='lt' else 2)
-            rich+='<h3>'+h(field.label)+'</h3><p>Введи целое число · <b>'+str(field.minimum)+'–'+str(field.maximum)+'</b>.</p>'
-            rich+='<p>Сейчас · <b>'+h(field_text(field,current))+'</b></p>'
-            if field.hint:rich+='<footer>'+h(field.hint)+'</footer>'
-            if error:rich+='<blockquote><b>Проверь ввод</b><br>'+h(error)+'</blockquote>'
+            callouts=[]
+            if field.hint:
+                callouts.append(callout_block(field.hint,prefix='ℹ️'))
+            if error:
+                callouts.append(callout_block(error,prefix='⚠️',label='Проверь ввод'))
+            rich,text=compose_screen(
+                title,
+                subtitle=f'Объём и действия · {field.label}',
+                stage=None if prefix=='lt' else 2,
+                blocks=[kv_block('Настройка параметра',('Поле','Значение'),[
+                    ('Параметр',field.label),
+                    ('Сейчас',field_text(field,current)),
+                    ('Допустимо',f'{field.minimum}–{field.maximum}'),
+                ],code_values=True)],
+                callouts=callouts,
+                footer='Выбери пресет кнопкой или введи целое число в чат.',
+            )
             return await self.tg.rich(uid,rich,text,keyboard(*rows))
-        rich,plain=screen(title,subtitle='Объём и действия'+(' · Шаблон' if prefix=='lt' else ''),stage=None if prefix=='lt' else 2)
+
+        mat_rows=[]
         if prefix=='wiz':
-            materials=[label+' · '+number(len(data[key])) for key,label in
-                       [('videos','Видео'),('like_links','Цели для лайков'),('reply_links','Цели для ответов'),
-                        ('keywords','Ключевые фразы'),('fetch_keywords','Фразы для сбора')] if data.get(key)]
+            for key,label in (('videos','Видео'),('like_links','Цели для лайков'),('reply_links','Цели для ответов'),
+                               ('keywords','Ключевые фразы'),('fetch_keywords','Фразы для сбора')):
+                if data.get(key):
+                    mat_rows.append((label,number(len(data[key]))))
             if mode=='feedwarm':
-                materials.append('Темы поиска · '+number(len(video_search_terms(data.get('warm_json')))))
-            if materials:
-                rich+='<p>'+h('   /   '.join(materials))+'</p>'
-                plain+='\n'+h('   /   '.join(materials))
+                mat_rows.append(('Темы поиска',number(len(video_search_terms(data.get('warm_json'))))))
         if mode=='source_reply' and prefix!='lt':
             count=data.get('target_count') or (data.get('options') or {}).get('targetCount') or 100
-            rich+='<p>Выбрано комментариев для ответов · <b>'+h(count)+'</b></p>'
-            plain+='\nВыбрано комментариев для ответов · '+h(count)
+            mat_rows.append(('Выбрано комментариев для ответов',str(count)))
         photos={}
+        photo_err=''
         if prefix!='lt' and mode in COMMENT_TEMPLATE_MODES:
             try:
                 photos=self.selected_order_images(uid,mode,data,include_inactive=True)
             except ValueError as exc:
-                rich+='<p>'+h(exc)+'</p>'
-                plain+='\n'+h(exc)
+                photo_err=str(exc)
         if photos:
-            caption=' / '.join(f'{PLACEMENTS[target]} · {len(files)} фото' for target,files in photos.items())
-            rich+='<p>'+h(caption)+'</p>'
-            plain+='\n'+h(caption)
+            for target,files in photos.items():
+                mat_rows.append((f'Фото · {PLACEMENTS[target].lower()}',f'{len(files)} шт.'))
+
+        rich,plain=compose_screen(
+            title,
+            subtitle='Объём и действия'+(' · Шаблон' if prefix=='lt' else ''),
+            stage=None if prefix=='lt' else 2,
+            blocks=[kv_block('Материалы заказа',('Материал','Значение'),mat_rows,code_values=True)] if mat_rows else [],
+            callouts=[callout_block(photo_err,prefix='⚠️')] if photo_err else [],
+        )
         primary=[f for f in fields if f.key in VOLUME_KEYS]
         secondary=[f for f in fields if f.key not in VOLUME_KEYS]
         def controls(items,*,short:bool=False):
@@ -1144,33 +1204,36 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             if main:rich+='<h3>Основные комментарии</h3>'+controls(main,short=True)
             if replies:rich+='<h3>Ответы на комментарии</h3>'+controls(replies,short=True)
         else:rich+=controls(primary)
+
+        plain_vol=[(item.label,field_text(item,field_value(item,data))) for item in primary]
         if mode=='commentlike':
-            rich+='<p>Лайков на каждый комментарий · <b>'+h(data.get('likes','—'))+'</b></p>'
-            plain+='\nЛайков на комментарий · '+h(data.get('likes','—'))
+            plain_vol.append(('Лайков на комментарий',data.get('likes','—')))
+            rich+=kv_block('Параметры лайков',('Поле','Значение'),[('Лайков на комментарий',data.get('likes','—'))],code_values=True)[0]
         if mode=='fetch':
-            for label,value in order_settings_rows(mode,order_settings(mode,data)):
-                rich+='<p>'+h(label)+' · <b>'+h(value)+'</b></p>'
-                plain+='\n'+h(label)+' · '+h(value)
-        for item in primary:plain+='\n<b>'+h(item.label)+'</b> · '+h(field_text(item,field_value(item,data)))
-        summary=' · '.join(item.label+': '+field_text(item,field_value(item,data)) for item in secondary)
+            fetch_rows=order_settings_rows(mode,order_settings(mode,data))
+            rich+=kv_block('Параметры сбора',('Поле','Значение'),fetch_rows,code_values=True)[0]
+            plain_vol.extend(fetch_rows)
+        if plain_vol:
+            plain+='\n\n'+kv_block('Выбранный объём',('Параметр','Значение'),plain_vol,code_values=True)[1]
         if secondary:
             overview='Параметры · стандартные и дополнительные'
             rich+='<details'+(' open' if data.get('form_more') else '')+'><summary>'+h(overview)+'</summary>'+controls(secondary)+'</details>'
-            plain+='\n\n'+h(summary)
-        note='Можно отправить несколько значений одним сообщением. Каждый параметр пиши с новой строки.'
+            sec_rows=[(item.label,field_text(item,field_value(item,data))) for item in secondary]
+            plain+='\n\n'+kv_block('Дополнительные параметры',('Параметр','Значение'),sec_rows,code_values=True)[1]
+        note='Можно отправить несколько значений одним сообщением (каждый параметр с новой строки).'
         if mode=='publish' and publication_blocks(mode,data)[0]:
             quantities={f.key:field_value(f,data) for f in fields}
             reply_total=min(quantities.get('commentsPerVideo',50)*quantities.get('repliesPerComment',0),
                             volume_maximum(data.get(FORM_LIMITS,{}),'repliesPerVideo'))
             plan='На каждое видео: '+str(quantities.get('commentsPerVideo',50))+' основных · '+('до '+str(reply_total)+' ответов.' if reply_total else 'без ответов.')
             rich+='<footer>'+h(plan)+'</footer>'
-            plain+='\n\n'+h(plan)
+            plain+='\n\n<i>'+h(plan)+'</i>'
         elif mode=='source_reply' and prefix!='lt':
             reply_field=next((f for f in fields if f.key=='repliesPerComment'),None)
             if reply_field:
                 plan='Ответов по плану · '+str(int(count)*field_value(reply_field,data))
                 rich+='<footer>'+h(plan)+'</footer>'
-                plain+='\n\n'+h(plan)
+                plain+='\n\n<i>'+h(plan)+'</i>'
         if fields:
             example='<pre>'+h(volume_example(mode,data))+'</pre>'
             help_body='<p>'+h(note)+'</p>'+example
@@ -1227,8 +1290,9 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if prefix=='lt':rows.append([('Выбирать при создании заказа',route('skip'),None)])
         rows.append([('↶ Назад',route('back'),None),('Отменить',route('cancel'),None)])
         if error:
-            rich+='<p><b>Проверь ввод</b> '+h(error)+'</p>'
-            plain+='\n\nПроверь ввод: '+h(error)
+            err_r,err_p=callout_block(error,prefix='⚠️',label='Проверь ввод')
+            rich+=err_r
+            plain+='\n\n'+err_p
         # Rich embeds editors beside their values; fallback needs keyboard editors.
         if isinstance(self.tg,Telegram):
             await self.tg.rich(uid,rich,plain,keyboard(*rows),fallback_keyboard=keyboard(*fallback_rows,*rows))
@@ -1640,22 +1704,33 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         entries=[item for item in entries if item[0] not in secondary_labels and item[0] not in ('Тексты комментариев','Тексты ответов','Ключи')]
         limit_min=task_execution_limit_seconds({'awemeIds':data.get('videos') or [],'replyLinks':data.get('reply_links') or [],'likeLinks':data.get('like_links') or []})//60
         launch=order_launch(data.get('fire_at'),self.cfg.timezone_name,paused=not self.dispatch_active())
-        rich,plain=screen('▤ Проверка заказа',entries,subtitle=data['name'],stage=3,lead=launch,
-                          caption=f'Лимит с запуска — {minutes_label(limit_min)}, включая подготовку аккаунтов.')
+
+        secondary_labels={field.label for field in order_fields(mode,data) if field.key not in VOLUME_KEYS}
+        volume_labels={field.label for field in order_fields(mode,data) if field.key in VOLUME_KEYS}|set(ORDER_LIMIT_LABELS.values())|{
+            'Лайков на комментарий','Лайков по плану','Ответов по плану','Кому отвечать','Лимит по всем видео',
+            'Лимит комментариев','Ответы под комментариями','Где искать','Прогноз трафика','Предупреждение',
+        }
+        secondary=[item for item in entries if item[0] in secondary_labels]
+        main_rows=[item for item in entries if item[0] not in secondary_labels and item[0] not in volume_labels and item[0] not in ('Тексты комментариев','Тексты ответов','Ключи')]
+        vol_rows=[item for item in entries if item[0] in volume_labels]
+
+        blocks=[kv_block('Основные параметры',('Параметр','Значение'),main_rows)]
+        if vol_rows:
+            blocks.append(kv_block('Объём и план',('Показатель','Значение'),vol_rows,code_values=True))
+
+        callouts=[]
         if pool_warning:
-            rich+='<blockquote>'+h(pool_warning)+'</blockquote>'
-            plain+='\n\n'+h(pool_warning)
+            callouts.append(callout_block(pool_warning,prefix='⚠️'))
         if forecast_notice:
-            rich+='<footer>'+h(forecast_notice)+'</footer>'
-            plain+='\n'+h(forecast_notice)
+            callouts.append(callout_block(forecast_notice,prefix='ℹ️'))
         hint=self.template_hint(uid,template,data.get('comments') if comments else (),
                                 data.get('replies') if replies and reply_quantity(data)>0 else ())
         if hint:
-            rich+='<blockquote>'+h(hint)+'</blockquote>'
-            plain+='\n\n'+h(hint)
+            callouts.append(callout_block(hint,prefix='ℹ️'))
         template_actions=[('Сменить шаблон','wiz:templates:'+token,None)] if template else []
         if hint and template['owned']:
             template_actions.append(('Обновить тексты','tpl_edit:'+template['template_id'],None))
+        footer_parts=[f'Лимит с запуска — {minutes_label(limit_min)}, включая подготовку аккаунтов.']
         if mode=='publish' and data.get('videos'):
             count=len(data['videos'])
             plan=[]
@@ -1664,13 +1739,20 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 if comments:plan.append('Ответов по плану: до '+number(count*settings['repliesPerVideo']))
                 else:plan.append('По '+str(settings.get('repliesPerComment',0))+' ответов на каждый найденный основной комментарий')
             if plan:
-                note=' · '.join(plan)+'. Фактический результат зависит от выполнения.'
-                rich+='<footer>'+h(note)+'</footer>'
-                plain+='\n\n'+h(note)
+                footer_parts.append(' · '.join(plan)+'. Фактический результат зависит от выполнения.')
+        rich,plain=compose_screen(
+            '▤ Проверка заказа',
+            subtitle=data['name'],
+            stage=3,
+            lead=launch,
+            blocks=blocks,
+            callouts=callouts,
+            footer='\n'.join(footer_parts),
+        )
         if secondary:
-            block,_=table_html('Параметры',secondary)
+            block,plain_sec=kv_block(None,('Параметр','Значение'),secondary,code_values=True)
             rich+='<details><summary>Дополнительные параметры</summary>'+block+'</details>'
-            plain+='\n\n'+ ' · '.join(h(label)+': '+h(value) for label,value in secondary)
+            plain+='\n\n<b>Дополнительные параметры</b>\n'+plain_sec
         for field in material_fields:
             values=data.get(field,[])
             if values:
@@ -2401,10 +2483,16 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if job.get('usePhoto'):
             entries.append(('Фото из материалов','Включены'))
         launch=order_launch(None,self.cfg.timezone_name,paused=not self.dispatch_active())
-        rich,plain=screen('▤ Проверка копии заказа',entries,subtitle=data['name'],lead=launch)
+        callouts=[]
         if pool_warning:
-            rich+='<blockquote>'+h(pool_warning)+'</blockquote>'
-            plain+='\n\n'+h(pool_warning)
+            callouts.append(callout_block(pool_warning,prefix='⚠️'))
+        rich,plain=compose_screen(
+            '▤ Проверка копии заказа',
+            subtitle=data['name'],
+            lead=launch,
+            blocks=[kv_block('Параметры копии',('Параметр','Значение'),entries,code_values=True)],
+            callouts=callouts,
+        )
         token=self.wizard_token(draft)
         await self.tg.rich(uid,rich,plain,keyboard(
             [('✓ Поставить в очередь','wiz:submit:'+token,'success')],
@@ -4318,28 +4406,34 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             cap=volume_maximum(self.db.order_volume_caps(),'sourceTargets')
             maximum=number(cap)
             choices=sorted({min(n,cap) for n in (10,25,50,100)})
-            text=f'<b>↪ Ответить на собранные комментарии</b>\n\nНа сколько комментариев ответить? Введи число от 1 до {maximum}. Учитываются только комментарии верхнего уровня.'
             rows=[[(str(n),f'source:target_{n}:{token}',None) for n in choices],
                   [('↶ К сбору','source:cancel:'+token,None)]]
             if data.get('review_edit'):
                 rows[1].insert(0,('↶ К проверке','source:back:'+token,None))
+            info=[('Допустимо',f'1 – {maximum} комментариев')]
+            if data.get('target_count'):
+                info.append(('Текущее количество',number(data['target_count'])))
+            callouts=[callout_block('На сколько комментариев ответить? Введи число — учитываются только комментарии верхнего уровня.',label='Количество комментариев')]
+            if error:
+                callouts.append(callout_block(error,prefix='⚠️',label='Проверь ввод'))
+            rich,text=compose_screen(
+                '↪ Ответы на собранное',
+                subtitle='Количество комментариев',
+                stage=1,
+                blocks=[kv_block('Параметры выбора',('Поле','Значение'),info,code_values=True)],
+                callouts=callouts,
+            )
+            return await self.tg.rich(uid,rich,text,keyboard(*rows))
         elif step=='replies':
             return await self.order_template_picker(uid,page,error=error)
         else:
-            text=('<b>↪ Ответы на собранное</b>\nШаг 2 из 2 · Настройки\n\n'
-                  'Выбери количество ответов кнопками.')
             rows=[[('→ Стандартные','source:skip:'+token,'primary')],
                   [('↶ Назад','source:back:'+token,None),('× Отменить','source:cancel:'+token,'danger')]]
-        if error:text+='\n\n<b>! Проверь ввод</b>\n'+h(error)
-        rich,_=screen('↪ Ответы на собранное',stage=1)
-        if step=='target_count':
-            rich+=f'<h3>Количество комментариев</h3><p>Введи число от <b>1</b> до <b>{maximum}</b>. Учитываются только комментарии верхнего уровня.</p>'
-            if data.get('target_count'):
-                count=number(data['target_count'])
-                rich+='<p>Текущее количество · <b>'+count+'</b></p>'
-                text+='\n\nТекущее количество · <b>'+count+'</b>'
-        if error:rich+='<blockquote><b>Проверь ввод</b><br>'+h(error)+'</blockquote>'
-        await self.tg.rich(uid,rich,text,keyboard(*rows))
+            callouts=[callout_block('Выбери количество ответов кнопками.',label='Настройки')]
+            if error:
+                callouts.append(callout_block(error,prefix='⚠️',label='Проверь ввод'))
+            rich,text=compose_screen('↪ Ответы на собранное',subtitle='Настройки',stage=2,callouts=callouts)
+            return await self.tg.rich(uid,rich,text,keyboard(*rows))
 
     async def source_reply_preview(self,uid:int):
         d=self.db.draft(uid)
@@ -4427,16 +4521,21 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if len(selected)*replies_per_comment>per_video_cap:
             rows.append(('Лимит ответов на видео',number(per_video_cap)))
         launch=order_launch(None,self.cfg.timezone_name,paused=not self.dispatch_active())
-        rich,plain=screen('↪ Проверка ответов',rows,stage=3,lead=launch,
-                          caption=f'Лимит с запуска — {minutes_label(limit_min)}, включая подготовку аккаунтов.')
+        callouts=[]
         hint=self.template_hint(uid,template,(),d['data'].get('replies'))
         if hint:
-            rich+='<blockquote>'+h(hint)+'</blockquote>'
-            plain+='\n\n'+h(hint)
+            callouts.append(callout_block(hint,prefix='ℹ️'))
         if replies:=d['data'].get('replies'):
             preview='\n'.join(text[:160] for text in replies[:5])+f'\nПоказано {min(5,len(replies))} из {len(replies)} вариантов.'
-            rich+='<h3>Ответы, которые будут использованы</h3><p>'+h(preview)+'</p>'
-            plain+='\n\nОтветы, которые будут использованы\n'+h(preview)
+            callouts.append(callout_block(preview,label='Ответы, которые будут использованы'))
+        rich,plain=compose_screen(
+            '↪ Проверка ответов',
+            stage=3,
+            lead=launch,
+            blocks=[kv_block('Параметры ответа',('Параметр','Значение'),rows,code_values=True)],
+            callouts=callouts,
+            footer=f'Лимит с запуска — {minutes_label(limit_min)}, включая подготовку аккаунтов.',
+        )
         await self.tg.rich(uid,rich,plain,keyboard(
             [('✓ Поставить в очередь','source:submit:'+token,'success')],
             [('✎ Количество комментариев','source:edit_targets:'+token,None),

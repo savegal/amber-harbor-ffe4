@@ -16,7 +16,7 @@ from .presentation import h, keyboard, pagination, table_html
 from .order_form import (order_fields, form_rows, parse_field, set_field, complete_order_form, edit_order_form, parse_volume_message)
 from .order_limits import FORM_LIMITS, fetch_quick_rows, volume_maximum
 from .order_quality import TEMPLATE_TEXT_TIP
-from .rich_ui import screen, disclosure
+from .rich_ui import screen, disclosure, kv_block, callout_block, compose_screen
 from .media_order_form import MEDIA_DRAFT_SETTINGS_FIELDS, MEDIA_TEXT_FIELDS, MEDIA_TEXT_LIMITS, parse_media_text
 
 
@@ -222,10 +222,15 @@ def template_screen(title:str,mode:str,values:dict,*,subtitle:str='')->tuple[str
     quantities=form_rows(mode,{**values,'form_template':True})
     configured=bool(quantities and (values.get('options') or values.get('form_ready')) and 'options' not in values.get('ask_fields',[]))
     if configured:rows=[row for row in rows if row[0]!=FIELD_LABELS['options']]
-    rich,plain=screen(title,rows,subtitle=subtitle)
+    rich,plain=compose_screen(
+        title,
+        subtitle=subtitle,
+        blocks=[kv_block('Параметры шаблона',('Параметр','Значение'),rows)],
+    )
     if configured:
-        rich+=disclosure('Сохранённый объём',''.join('<p>'+h(label)+' · <b>'+h(value)+'</b></p>' for label,value in quantities))
-        plain+='\n\n<b>Сохранённый объём</b>\n'+'\n'.join(h(label)+' · '+h(value) for label,value in quantities)
+        qty_r,qty_p=kv_block(None,('Показатель','Значение'),quantities,code_values=True)
+        rich+=disclosure('Сохранённый объём',qty_r)
+        plain+='\n\n<b>Сохранённый объём</b>\n'+qty_p
     return rich,plain
 
 
@@ -364,11 +369,10 @@ class LocalTemplatesMixin:
         extra=[[(label,'tpl_new:'+mode,None)] for mode,label in TEMPLATE_LABELS.items()
                if mode not in COMMENT_TEMPLATE_MODES and not self.mode_restricted(uid,mode)]
         rows=[*comment_rows,*extra] if not in_order else comment_rows
-        rich,plain=screen('Новый шаблон',subtitle='Выбери, какие материалы сохранить.')
+        callouts=[]
         if comment_rows:
-            note='Сохрани варианты фраз. Ссылки на видео и комментарии добавишь в заказе.'
-            rich+='<p>'+note+'</p>'
-            plain+='\n\n'+note
+            callouts.append(callout_block('Сохрани варианты фраз. Ссылки на видео и комментарии добавишь в заказе.',prefix='ℹ️'))
+        rich,plain=compose_screen('Новый шаблон',subtitle='Выбери, какие материалы сохранить.',callouts=callouts)
         await self.tg.rich(uid,rich,plain,keyboard(*rows,self.template_order_return(uid),[('↶ Мои шаблоны','templates',None)]))
 
     async def template_card(self,uid:int,tid:str,*,back:str='templates')->None:
@@ -531,25 +535,29 @@ class LocalTemplatesMixin:
             prompt=('Отправь новые варианты, чтобы дополнить список.' if append else
                     'Отправь новый список целиком.' if values.get(field) else 'Отправь варианты текста.')
             prompt+=f' Один вариант на строку. Можно сообщением или файлом TXT. До {TEMPLATE_TEXT_LINES} вариантов по {TEMPLATE_TEXT_LENGTH} символов.'
+        cur_rows=[]
         if field in values:
             value=values[field]
             if field=='fetch_replies':preview='С ответами' if value else 'Без ответов'
-            elif field=='warm_json':preview='\n'.join(video_search_terms(value)[:3])
-            elif isinstance(value,list):preview='\n'.join(value[:3])
-            else:preview=str(value)
-            prompt+='\n\nСейчас сохранено\n<code>'+h(preview[:700])+'</code>'
-        if error:prompt+='\n\n<b>Проверь ввод</b>\n'+h(error)
+            elif field=='warm_json':preview=', '.join(video_search_terms(value)[:3])
+            elif isinstance(value,list):preview=f'{len(value)} шт. · '+(value[0][:80] if value else '')
+            else:preview=str(value)[:160]
+            cur_rows.append(('Сейчас',preview))
         fields=self.template_creation_fields(data)
         subtitle=FIELD_LABELS[field]
         if len(fields)>1 and not data.get('editing_field') and field in fields:
             subtitle+=f' · Шаг {fields.index(field)+1} из {len(fields)}'
         title=COMMENT_TEMPLATE_TYPES[data['template_type']][0] if data.get('template_type') else TEMPLATE_LABELS[mode]
-        rich,plain=screen(title,subtitle=subtitle)
-        rich+='<p>'+prompt.replace('\n\n','</p><p>').replace('\n','<br>')+'</p>'
-        plain+='\n\n'+prompt
-        if text_field:
-            rich+='<footer>'+h(TEMPLATE_TEXT_TIP)+'</footer>'
-            plain+='\n\n'+h(TEMPLATE_TEXT_TIP)
+        callouts=[callout_block(prompt,label='Как заполнить')]
+        if error:
+            callouts.append(callout_block(error,prefix='⚠️',label='Проверь ввод'))
+        rich,plain=compose_screen(
+            title,
+            subtitle=subtitle,
+            blocks=[kv_block('Текущее значение',('Поле','Значение'),cur_rows,code_values=True)] if cur_rows else [],
+            callouts=callouts,
+            footer=TEMPLATE_TEXT_TIP if text_field else '',
+        )
         await self.tg.rich(uid,rich,plain,keyboard(*rows))
 
     @staticmethod

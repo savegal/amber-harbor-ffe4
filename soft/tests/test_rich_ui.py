@@ -782,3 +782,89 @@ def test_admin_queue_retains_local_counts_and_order_actions_without_api_or_rich(
         finally:app.db.close()
 
     asyncio.run(run())
+
+
+def test_all_creation_screens_use_structured_tables_callouts_and_clean_icons():
+    from proxima_bot.operations import load_spec
+    from proxima_bot.presentation import button_text
+    from test_api_coverage import sample
+    from test_order_flows import OrderProvider
+
+    assert button_text('💳 Пополнить баланс') == '💳 Пополнить баланс'
+    assert button_text('↻ Проверить API') == '↻ Проверить API'
+    assert button_text('Аккаунты') == '◇ Аккаунты'
+
+    def _find_cb(payload: dict, prefix: str) -> str:
+        cbs = validate_rich(payload) if 'rich_message' in payload else keyboard_callbacks(payload)
+        return next(c for c in cbs if c.startswith(prefix))
+
+    async def run():
+        app = new_app()
+        app.api = OrderProvider()
+        tid = seed_approved_template(app, 7, 'Готовые', 'publish', {'draft': {'comments': ['Главный'], 'replies': ['Ответ']}})
+        try:
+            for rich in (True, False):
+                app.tg = TelegramTransport(rich)
+                # 1. Commentlike Soft intro (from user screenshot)
+                await app.begin(7, 'commentlike', auto_name=True)
+                payload = app.tg.calls[-1][1]
+                body = payload['rich_message']['html'] if rich else payload['text']
+                if rich:
+                    validate_rich(payload)
+                    assert '<table' in body and '<blockquote>' in body
+                else:
+                    assert ('├' in body or '└' in body) and '<blockquote>' in body
+                assert 'До 100 лайков на комментарий' in body
+
+                # 2. Publish with selected template -> videos step -> options -> form field -> preview
+                await app.begin(7, 'publish')
+                await app.callback(7, {'data': _find_cb(app.tg.calls[-1][1], f'wiz:tpl_{tid}:')})
+                body_vid = app.tg.calls[-1][1]['rich_message']['html'] if rich else app.tg.calls[-1][1]['text']
+                assert ('<table' in body_vid and '<blockquote>' in body_vid) if rich else (('├' in body_vid or '└' in body_vid) and '<blockquote>' in body_vid)
+                assert 'Шаблон ·' in body_vid
+
+                await app.input_draft(7, 'https://www.tiktok.com/@a/video/7400000000000000001')
+                if rich:
+                    validate_rich(app.tg.calls[-1][1])
+                await app.callback(7, {'data': _find_cb(app.tg.calls[-1][1], 'wiz:form_commentsPerVideo:')})
+                body_f = app.tg.calls[-1][1]['rich_message']['html'] if rich else app.tg.calls[-1][1]['text']
+                assert ('<table' in body_f) if rich else ('├' in body_f or '└' in body_f)
+                await app.input_draft(7, '5')
+                await app.callback(7, {'data': _find_cb(app.tg.calls[-1][1], 'wiz:quick:')})
+                body_prev = app.tg.calls[-1][1]['rich_message']['html'] if rich else app.tg.calls[-1][1]['text']
+                assert 'Основные параметры' in body_prev and 'Объём и план' in body_prev
+                if rich:
+                    validate_rich(app.tg.calls[-1][1])
+                    assert body_prev.count('<table') >= 2
+
+                # 3. Template creation step + review
+                await app.edit_local_template(7, 'full')
+                await app.local_template_input(7, 'Чистый шаблон')
+                body_tpl_step = app.tg.calls[-1][1]['rich_message']['html'] if rich else app.tg.calls[-1][1]['text']
+                assert '<blockquote>' in body_tpl_step
+                await app.local_template_input(7, 'Первый вариант')
+                await app.local_template_input(7, 'Второй вариант')
+                body_tpl_rev = app.tg.calls[-1][1]['rich_message']['html'] if rich else app.tg.calls[-1][1]['text']
+                assert ('<table' in body_tpl_rev) if rich else ('├' in body_tpl_rev or '└' in body_tpl_rev)
+
+                # 4. Media order screen & field editor (owner)
+                settings = sample(load_spec()['components']['schemas']['PostSettings'])
+                app.db.save_draft(99, 'media_order', 'review', {
+                    'token': 't1', 'id': 'm1', 'name': 'Пост 1', 'kind': 'video',
+                    'settings': settings, 'patch': {},
+                })
+                await app.media_order_screen(99)
+                body_mo = app.tg.calls[-1][1]['rich_message']['html'] if rich else app.tg.calls[-1][1]['text']
+                assert ('<table' in body_mo) if rich else ('├' in body_mo or '└' in body_mo)
+                if rich:
+                    validate_rich(app.tg.calls[-1][1])
+
+                # 5. Source reply target_count step
+                app.save_wizard_step(7, 'source_reply', 'target_count', {'source_task': 't_src', 'target_count': 25})
+                await app.source_reply_field(7)
+                body_sr = app.tg.calls[-1][1]['rich_message']['html'] if rich else app.tg.calls[-1][1]['text']
+                assert ('<table' in body_sr and '<blockquote>' in body_sr) if rich else (('├' in body_sr or '└' in body_sr) and '<blockquote>' in body_sr)
+        finally:
+            app.db.close()
+
+    asyncio.run(run())

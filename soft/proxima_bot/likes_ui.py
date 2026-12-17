@@ -33,111 +33,16 @@ from .likes_store import (
     rub_display,
 )
 from .order_limits import volume_maximum
-from .presentation import h, keyboard, number, pagination, rich_table
-from .rich_ui import HOME_BACK, disclosure, screen as _raw_screen, stage_html
-
-
-def _clip(value: object, width: int) -> str:
-    txt = ' '.join(str(value if value is not None else '—').split())
-    if len(txt) <= width:
-        return txt
-    return txt[:max(1, width - 1)] + '…'
-
-
-def _kv_section(
-    title: str | None,
-    headers: tuple[str, str],
-    rows: list[tuple[str, object]],
-    *,
-    code_values: bool = False,
-) -> tuple[str, str]:
-    clean = [(str(k), str(v if v is not None else '—')) for k, v in rows]
-    rich = (f'<h3>{h(title)}</h3>' if title else '') + rich_table(headers, clean)
-    plain_lines = [f'<b>{h(title)}</b>'] if title else []
-    for idx, (k, v) in enumerate(clean):
-        branch = '└' if idx == len(clean) - 1 else '├'
-        val_html = f'<code>{h(v)}</code>' if code_values else f'<b>{h(v)}</b>'
-        plain_lines.append(f'{branch} {h(k)} · {val_html}')
-    return rich, '\n'.join(plain_lines)
-
-
-def _grid_section(
-    title: str | None,
-    headers: tuple[str, ...],
-    rows: list[tuple[object, ...]],
-    *,
-    empty: str = 'Пока записей нет.',
-    widths: tuple[int, ...] | None = None,
-) -> tuple[str, str]:
-    if not rows:
-        rich = (f'<h3>{h(title)}</h3>' if title else '') + f'<p>{h(empty)}</p>'
-        plain = (f'<b>{h(title)}</b>\n' if title else '') + h(empty)
-        return rich, plain
-    str_rows = [[str(c if c is not None else '—') for c in r] for r in rows]
-    rich = (f'<h3>{h(title)}</h3>' if title else '') + rich_table(headers, str_rows)
-    col_widths: list[int] = []
-    for i, hdr in enumerate(headers):
-        cap = widths[i] if (widths and i < len(widths)) else 18
-        w = min(cap, max([len(hdr), *(len(' '.join(r[i].split())) for r in str_rows)]))
-        col_widths.append(max(2, w))
-    clipped_rows = [[_clip(r[i], col_widths[i]) for i in range(len(headers))] for r in str_rows]
-    hdr_line = ' │ '.join(_clip(headers[i], col_widths[i]).ljust(col_widths[i]) for i in range(len(headers)))
-    sep_line = '─┼─'.join('─' * w for w in col_widths)
-    body_lines = [
-        ' │ '.join(r[i].ljust(col_widths[i]) for i in range(len(headers)))
-        for r in clipped_rows
-    ]
-    pre = '\n'.join([hdr_line, sep_line, *body_lines])
-    plain = (f'<b>{h(title)}</b>\n' if title else '') + f'<pre>{h(pre)}</pre>'
-    return rich, plain
-
-
-def _callout(text: str, *, prefix: str = '') -> tuple[str, str]:
-    lines = [ln.strip() for ln in str(text or '').split('\n') if ln.strip()]
-    if not lines:
-        return '', ''
-    if prefix and not lines[0].startswith(('⚠️', 'ℹ️', '✅', '❌', '🔑', '⏳')):
-        lines[0] = f'{prefix} {lines[0]}'
-    escaped = [h(ln) for ln in lines]
-    rich = '<blockquote>' + '<br>'.join(escaped) + '</blockquote>'
-    plain = '<blockquote>' + '\n'.join(escaped) + '</blockquote>'
-    return rich, plain
-
-
-def compose_screen(
-    title: str,
-    *,
-    subtitle: str = '',
-    stage: int | None = None,
-    blocks: list[tuple[str, str]] = (),
-    callouts: list[tuple[str, str]] = (),
-    footer: str = '',
-) -> tuple[str, str]:
-    """Build cohesive native Bot API 10.3 Rich + crisp standard Telegram HTML screens."""
-    rich_parts = [f'<h2>{h(title)}</h2>']
-    plain_parts = [f'<b>{h(title)}</b>']
-    if stage is not None:
-        rich_parts.append(stage_html(stage))
-        plain_parts.append(f'Шаг {stage} из 3')
-    if subtitle:
-        rich_parts.append(f'<p>{h(subtitle)}</p>')
-        plain_parts.append(h(subtitle))
-    for r_blk, p_blk in blocks:
-        if r_blk:
-            rich_parts.append(r_blk)
-        if p_blk:
-            plain_parts.append(p_blk)
-    for r_call, p_call in callouts:
-        if r_call:
-            rich_parts.append(r_call)
-        if p_call:
-            plain_parts.append(p_call)
-    if footer:
-        f_lines = [h(ln.strip()) for ln in footer.split('\n') if ln.strip()]
-        if f_lines:
-            rich_parts.append('<footer>' + '<br>'.join(f_lines) + '</footer>')
-            plain_parts.append('<i>' + '\n'.join(f_lines) + '</i>')
-    return ''.join(rich_parts), '\n\n'.join(plain_parts)
+from .presentation import h, keyboard, number, pagination
+from .rich_ui import (
+    HOME_BACK,
+    callout_block as _callout,
+    compose_screen,
+    disclosure,
+    grid_block as _grid_section,
+    kv_block as _kv_section,
+    screen as _raw_screen,
+)
 
 
 def screen(title: str, items=(), *, subtitle: str = '', body: str = '', caption: str = '') -> tuple[str, str]:
@@ -499,15 +404,16 @@ class LikesUI:
         rows.append([('↶ Способ заказа', 'pl:menu', None)])
         if notice:
             callouts.append(_callout(notice, prefix='ℹ️'))
-        callouts.append(_callout(AMBIGUITY_NOTE, prefix='ℹ️'))
         rich, plain = compose_screen(
             '♡ Proxima Likes · NEW',
             subtitle='Найди главный комментарий в TikTok, пришли ссылку на видео и @username автора.',
-            blocks=[_kv_section('Условия и баланс', ('Параметр', 'Значение'), fields)],
+            blocks=[_kv_section('Условия и баланс', ('Параметр', 'Значение'), fields, code_values=True)],
             callouts=callouts,
-            footer=POLICY_NOTE,
+            footer='Учитывается один главный комментарий под видео.',
         )
         rich += disclosure('Точность и ограничения', f'<p>{h(AMBIGUITY_NOTE)}</p><p>{h(POLICY_NOTE)}</p>')
+        _, note_plain = _callout(f'{AMBIGUITY_NOTE}\n{POLICY_NOTE}', prefix='ℹ️')
+        plain += '\n\n' + note_plain
         await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
     async def start_new_form(self, uid: int) -> None:

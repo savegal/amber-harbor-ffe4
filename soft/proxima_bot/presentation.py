@@ -12,7 +12,7 @@ from .order_quality import LOW_QUALITY_HINT, PUBLICATION_KINDS, low_publication_
 from .order_limits import LIMITS_HOLD
 from .message_privacy import ENGINE_REFERENCE
 
-BUTTON_SYMBOLS = frozenset('▣◇◈◆▤▥▧⌂⌕⚙◷✓×↻＋←→↶↪↗⇩↑♡▷▶Ⅱ■✎−·○!💼🎬')
+BUTTON_SYMBOLS = frozenset('▣◇◈◆▤▥▧⌂⌕⚙◷✓×↻＋←→↶↪↗⇩↑♡▷▶Ⅱ■✎−·○!💼🎬💳👛🔑🔐📊🔗⏸◐⏳✅❌ℹ⚠📱📋📄🔎⇄')
 
 STATE_DISPLAY = {
     'queued': ('◷', 'В очереди'),
