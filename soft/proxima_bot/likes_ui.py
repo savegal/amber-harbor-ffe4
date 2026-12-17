@@ -1180,11 +1180,18 @@ class LikesUI:
         if order['delivered'] is not None:
             tag = 'API' if order['delivered_provenance'] == 'reported' else ('аудит' if order['delivered_provenance'] == 'owner_verified' else '≈ оценка')
             deliv_str = f'{number(int(order["delivered"]))} ({tag})'
+        max_charge_k = order.get('max_charge_k')
         if order['charge_k'] is not None:
             cost_str = f'{rub_display(int(order["charge_k"]))} (факт)'
+            if max_charge_k is not None and int(max_charge_k) > int(order['charge_k']):
+                cost_str += f' · пик {rub_display(int(max_charge_k))}'
+            elif order.get('disputed_cancel'):
+                cost_str += ' · спорная отмена'
             cost_val = int(order['charge_k'])
         else:
             cost_str = f'≈ {rub_display(int(order["estimated_supplier_cost_k"]))} (оценка)'
+            if max_charge_k is not None and int(max_charge_k) > 0:
+                cost_str += f' · пик {rub_display(int(max_charge_k))}'
             cost_val = int(order['estimated_supplier_cost_k'])
 
         margin_str = '—'

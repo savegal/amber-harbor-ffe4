@@ -574,8 +574,11 @@ class Store(ProxyTrafficStore):
                 queued=self.conn.execute("SELECT COUNT(*) FROM tasks WHERE user_id=? AND state='queued'",(uid,)).fetchone()[0]
                 if queued>=max_open:raise ValueError('Превышено количество одновременно ожидающих задач.')
             ids=payload_account_ids(payload)
-            if not ids or ids != self.eligible_task_accounts(uid,ids,getattr(self,'owner_id',None)):
+            owner_id=getattr(self,'owner_id',None)
+            if not ids or ids != self.eligible_task_accounts(uid,ids,owner_id):
                 raise ValueError('Назначенные аккаунты изменились. Проверь заказ и подтверди его снова.')
+            if (followup_source or draft_token is not None) and owner_id is not None and uid != owner_id and set(ids) != set(self.account_ids(uid)):
+                raise ValueError('Состав аккаунтов изменился. Проверь пул заказа и подтверди его снова.')
             if followup_source and not resolved_targets:
                 source_row=self.conn.execute('SELECT * FROM tasks WHERE task_id=?',(followup_source,)).fetchone()
                 if source_row:

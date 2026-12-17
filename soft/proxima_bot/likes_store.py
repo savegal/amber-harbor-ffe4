@@ -367,6 +367,10 @@ class LikesStore:
                     next_check_at INTEGER,
                     check_attempts INTEGER NOT NULL DEFAULT 0,
                     charge_k INTEGER,
+                    max_charge_k INTEGER,
+                    max_delivered INTEGER,
+                    disputed_cancel INTEGER NOT NULL DEFAULT 0,
+                    charge_history_json TEXT NOT NULL DEFAULT '[]',
                     delivered INTEGER,
                     delivered_provenance TEXT NOT NULL DEFAULT 'unknown'
                         CHECK (delivered_provenance IN ('unknown', 'reported', 'status_estimate', 'owner_verified')),
@@ -428,6 +432,18 @@ class LikesStore:
         with self.db._write_transaction():
             for stmt in statements:
                 self.conn.execute(stmt)
+            cols = {row[1] for row in self.conn.execute('PRAGMA table_info(likes_orders)').fetchall()}
+            if 'max_charge_k' not in cols:
+                self.conn.execute('ALTER TABLE likes_orders ADD COLUMN max_charge_k INTEGER')
+            if 'max_delivered' not in cols:
+                self.conn.execute('ALTER TABLE likes_orders ADD COLUMN max_delivered INTEGER')
+            if 'disputed_cancel' not in cols:
+                self.conn.execute('ALTER TABLE likes_orders ADD COLUMN disputed_cancel INTEGER NOT NULL DEFAULT 0')
+            if 'charge_history_json' not in cols:
+                self.conn.execute("ALTER TABLE likes_orders ADD COLUMN charge_history_json TEXT NOT NULL DEFAULT '[]'")
+            self.conn.execute(
+                'UPDATE likes_orders SET max_charge_k=charge_k WHERE max_charge_k IS NULL AND charge_k IS NOT NULL'
+            )
             self.conn.execute(
                 'INSERT OR IGNORE INTO likes_settings (id, updated_at) VALUES (1, ?)',
                 (now_ts,),
@@ -894,6 +910,36 @@ class LikesStore:
     def likes_available_for_workers(self) -> bool:
         ok, _ = self.can_accept_new_orders()
         return ok
+
+    def resolve_credential_rev(self, cred_rev: int) -> int:
+        """Resolve a stored credential revision to the latest confirmed token for the same app/account."""
+        base = self.credential_meta(int(cred_rev))
+        if not base:
+            return int(cred_rev)
+        s = self.settings()
+        active_rev = s['cp_cred_rev'] if base['kind'] == 'crypto_pay' else s['boost_cred_rev']
+        if active_rev is not None:
+            active = self.credential_meta(int(active_rev))
+            if (
+                active
+                and active['kind'] == base['kind']
+                and active['network'] == base['network']
+                and active['account_scope'] == base['account_scope']
+            ):
+                return int(active['rev'])
+        latest = self.conn.execute(
+            '''SELECT rev FROM likes_credentials
+               WHERE kind=? AND network=? AND account_scope=?
+               ORDER BY rev DESC LIMIT 1''',
+            (base['kind'], base['network'], base['account_scope']),
+        ).fetchone()
+        if latest and int(latest[0]) > int(cred_rev):
+            return int(latest[0])
+        return int(cred_rev)
+
+    def resolve_credential(self, cred_rev: int) -> tuple[dict, str]:
+        """Decrypt the active confirmed credential for the same app/account as cred_rev."""
+        return self.decrypt_credential(self.resolve_credential_rev(int(cred_rev)))
 
     # ---- Wallets & Ledger ----
 
@@ -1982,13 +2028,26 @@ class LikesStore:
             ).fetchone()
             if dup is not None:
                 raise LikesStoreError(f'Внешний заказ №{external_id} уже привязан к заказу №{dup["id"]}.')
+            obs_meta = self._order_observation_meta(
+                order,
+                provider_status='accepted',
+                charge_k=charge_k,
+                delivered=None,
+                delivered_provenance='unknown',
+                now_ts=now_ts,
+            )
             res = self.conn.execute(
                 '''UPDATE likes_orders
                    SET state='accepted', external_id=?, last_provider_json=?,
-                       charge_k=COALESCE(?, charge_k), next_check_at=?, last_error='',
+                       charge_k=?, max_charge_k=?, charge_history_json=?,
+                       next_check_at=?, last_error='',
                        settle_note=CASE WHEN ?!='' THEN ? ELSE settle_note END
                    WHERE id=? AND state IN ('submitting', 'submission_unknown') AND external_id IS NULL''',
-                (int(external_id), metadata_json, charge_k, int(now_ts) + 15, note.strip()[:240], note.strip()[:240], int(order_id)),
+                (
+                    int(external_id), metadata_json,
+                    obs_meta['preserved_charge_k'], obs_meta['new_max_charge_k'], obs_meta['history_json'],
+                    int(now_ts) + 15, note.strip()[:240], note.strip()[:240], int(order_id),
+                ),
             )
             if res.rowcount != 1:
                 raise LikesStoreError('Не удалось привязать внешний ID.')
@@ -2086,6 +2145,91 @@ class LikesStore:
             recovered += 1
         return recovered
 
+    @staticmethod
+    def _order_observation_meta(
+        order: dict,
+        *,
+        provider_status: str,
+        charge_k: int | None,
+        delivered: int | None,
+        delivered_provenance: str,
+        now_ts: int,
+    ) -> dict:
+        try:
+            raw_hist = json.loads(order.get('charge_history_json') or '[]')
+            history = [e for e in raw_hist if isinstance(e, dict)] if isinstance(raw_hist, list) else []
+        except (TypeError, ValueError):
+            history = []
+
+        charge_priors: list[int] = []
+        if order.get('charge_k') is not None:
+            charge_priors.append(int(order['charge_k']))
+        if order.get('max_charge_k') is not None:
+            charge_priors.append(int(order['max_charge_k']))
+        for item in history:
+            if item.get('charge_k') is not None:
+                charge_priors.append(int(item['charge_k']))
+        prior_max_charge_k = max(charge_priors) if charge_priors else 0
+
+        deliv_priors: list[int] = []
+        if order.get('max_delivered') is not None:
+            deliv_priors.append(int(order['max_delivered']))
+        if order.get('delivered_provenance') == 'reported' and order.get('delivered') is not None:
+            deliv_priors.append(int(order['delivered']))
+        for item in history:
+            if item.get('delivered') is not None:
+                deliv_priors.append(int(item['delivered']))
+        prior_max_delivered = max(deliv_priors) if deliv_priors else 0
+
+        rep_deliv = int(delivered) if (delivered is not None and delivered_provenance == 'reported') else None
+        cur_charge = int(charge_k) if charge_k is not None else None
+        if cur_charge is not None or rep_deliv is not None or provider_status in ('canceled', 'refunded', 'partial', 'error', 'completed'):
+            entry = {
+                'ts': int(now_ts),
+                'status': str(provider_status),
+                'charge_k': cur_charge,
+                'delivered': rep_deliv,
+            }
+            last = history[-1] if history else None
+            if not (
+                last
+                and last.get('status') == entry['status']
+                and last.get('charge_k') == entry['charge_k']
+                and last.get('delivered') == entry['delivered']
+            ):
+                history.append(entry)
+                if len(history) > 30:
+                    history = history[-30:]
+
+        all_charges = list(charge_priors)
+        if cur_charge is not None:
+            all_charges.append(cur_charge)
+        new_max_charge_k = max(all_charges) if all_charges else None
+
+        all_delivs = list(deliv_priors)
+        if rep_deliv is not None:
+            all_delivs.append(rep_deliv)
+        new_max_delivered = max(all_delivs) if all_delivs else None
+
+        existing_charge = int(order['charge_k']) if order.get('charge_k') is not None else None
+        if cur_charge is None:
+            preserved_charge_k = existing_charge
+        elif (existing_charge is not None and existing_charge > 0 and cur_charge == 0) or (
+            prior_max_charge_k > 0 and cur_charge == 0 and provider_status in ('canceled', 'refunded', 'error')
+        ):
+            preserved_charge_k = max(existing_charge or 0, prior_max_charge_k)
+        else:
+            preserved_charge_k = cur_charge
+
+        return {
+            'history_json': json.dumps(history, ensure_ascii=False),
+            'prior_max_charge_k': prior_max_charge_k,
+            'prior_max_delivered': prior_max_delivered,
+            'new_max_charge_k': new_max_charge_k,
+            'new_max_delivered': new_max_delivered,
+            'preserved_charge_k': preserved_charge_k,
+        }
+
     def apply_status_observation(
         self,
         order_id: int,
@@ -2106,6 +2250,19 @@ class LikesStore:
             if order['state'] in TERMINAL_ORDER_STATES or order['external_id'] is None:
                 return order
 
+            obs_meta = self._order_observation_meta(
+                order,
+                provider_status=provider_status,
+                charge_k=charge_k,
+                delivered=delivered,
+                delivered_provenance=delivered_provenance,
+                now_ts=now_ts,
+            )
+            preserved_charge_k = obs_meta['preserved_charge_k']
+            hist_json = obs_meta['history_json']
+            new_max_charge_k = obs_meta['new_max_charge_k']
+            new_max_deliv = obs_meta['new_max_delivered']
+
             if provider_status in ('accepted', 'pending', 'awaiting'):
                 new_state = 'review' if order['state'] == 'review' else ('accepted' if order['state'] == 'accepted' else order['state'])
                 delay = 120 if new_state == 'review' else 30
@@ -2113,9 +2270,12 @@ class LikesStore:
                     '''UPDATE likes_orders
                        SET state=?, last_provider_json=?, last_checked_at=?,
                            next_check_at=?, check_attempts=check_attempts+1,
-                           charge_k=COALESCE(?, charge_k)
+                           charge_k=?, max_charge_k=?, max_delivered=?, charge_history_json=?
                        WHERE id=? AND state IN ('accepted', 'running', 'review')''',
-                    (new_state, raw_json, int(now_ts), int(now_ts) + delay, charge_k, int(order_id)),
+                    (
+                        new_state, raw_json, int(now_ts), int(now_ts) + delay,
+                        preserved_charge_k, new_max_charge_k, new_max_deliv, hist_json, int(order_id),
+                    ),
                 )
                 return self.get_order(order_id)
 
@@ -2126,9 +2286,12 @@ class LikesStore:
                     '''UPDATE likes_orders
                        SET state=?, last_provider_json=?, last_checked_at=?,
                            next_check_at=?, check_attempts=check_attempts+1,
-                           charge_k=COALESCE(?, charge_k)
+                           charge_k=?, max_charge_k=?, max_delivered=?, charge_history_json=?
                        WHERE id=? AND state IN ('accepted', 'running', 'review')''',
-                    (new_state, raw_json, int(now_ts), int(now_ts) + delay, charge_k, int(order_id)),
+                    (
+                        new_state, raw_json, int(now_ts), int(now_ts) + delay,
+                        preserved_charge_k, new_max_charge_k, new_max_deliv, hist_json, int(order_id),
+                    ),
                 )
                 return self.get_order(order_id)
 
@@ -2144,9 +2307,14 @@ class LikesStore:
                         '''UPDATE likes_orders
                            SET state='review', review_reason='Фактическая стоимость Boost превышает цену заказа',
                                last_provider_json=?, last_checked_at=?, next_check_at=?, check_attempts=check_attempts+1,
-                               charge_k=?, delivered=?, delivered_provenance=?
+                               charge_k=?, max_charge_k=?, max_delivered=?, charge_history_json=?,
+                               delivered=?, delivered_provenance=?
                            WHERE id=? AND state IN ('accepted', 'running', 'review')''',
-                        (raw_json, int(now_ts), int(now_ts) + 120, charge_k, final_deliv, final_prov, int(order_id)),
+                        (
+                            raw_json, int(now_ts), int(now_ts) + 120,
+                            preserved_charge_k, new_max_charge_k, new_max_deliv, hist_json,
+                            final_deliv, final_prov, int(order_id),
+                        ),
                     )
                     if res.rowcount == 1 and prev_state != 'review':
                         self._queue_owner_order_review_locked(order_id, 'Превышение себестоимости Boost', owner_id=owner_id, now_ts=now_ts)
@@ -2155,11 +2323,17 @@ class LikesStore:
                 res = self.conn.execute(
                     '''UPDATE likes_orders
                        SET state='completed', settled_at=?, retained_k=?, refunded_k=0,
-                           delivered=?, delivered_provenance=?, charge_k=COALESCE(?, charge_k),
+                           delivered=?, delivered_provenance=?,
+                           charge_k=?, max_charge_k=?, max_delivered=?, charge_history_json=?,
+                           disputed_cancel=0,
                            last_provider_json=?, last_checked_at=?, check_attempts=check_attempts+1,
                            review_reason='', last_error=''
                        WHERE id=? AND state IN ('accepted', 'running', 'review')''',
-                    (int(now_ts), total_k, final_deliv, final_prov, charge_k, raw_json, int(now_ts), int(order_id)),
+                    (
+                        int(now_ts), total_k, final_deliv, final_prov,
+                        preserved_charge_k, new_max_charge_k, new_max_deliv, hist_json,
+                        raw_json, int(now_ts), int(order_id),
+                    ),
                 )
                 if res.rowcount == 1:
                     self._queue_user_order_result_locked(order_id, 'completed', now_ts=now_ts)
@@ -2180,10 +2354,16 @@ class LikesStore:
                         '''UPDATE likes_orders
                            SET state='partial_settled', settled_at=?, retained_k=?, refunded_k=?,
                                delivered=?, delivered_provenance='reported',
-                               charge_k=COALESCE(?, charge_k), last_provider_json=?,
+                               charge_k=?, max_charge_k=?, max_delivered=?, charge_history_json=?,
+                               disputed_cancel=0,
+                               last_provider_json=?,
                                last_checked_at=?, check_attempts=check_attempts+1, review_reason='', last_error=''
                            WHERE id=? AND state IN ('accepted', 'running', 'review')''',
-                        (int(now_ts), retained_k, refunded_k, int(delivered), charge_k, raw_json, int(now_ts), int(order_id)),
+                        (
+                            int(now_ts), retained_k, refunded_k, int(delivered),
+                            preserved_charge_k, new_max_charge_k, new_max_deliv, hist_json,
+                            raw_json, int(now_ts), int(order_id),
+                        ),
                     )
                     if res.rowcount == 1:
                         if refunded_k > 0:
@@ -2206,33 +2386,49 @@ class LikesStore:
                     '''UPDATE likes_orders
                        SET state='review', review_reason='Частичный статус без подтверждённого остатка',
                            last_provider_json=?, last_checked_at=?, next_check_at=?, check_attempts=check_attempts+1,
-                           charge_k=COALESCE(?, charge_k)
+                           charge_k=?, max_charge_k=?, max_delivered=?, charge_history_json=?
                        WHERE id=? AND state IN ('accepted', 'running', 'review')''',
-                    (raw_json, int(now_ts), int(now_ts) + 120, charge_k, int(order_id)),
+                    (
+                        raw_json, int(now_ts), int(now_ts) + 120,
+                        preserved_charge_k, new_max_charge_k, new_max_deliv, hist_json, int(order_id),
+                    ),
                 )
                 if res.rowcount == 1 and prev_state != 'review':
                     self._queue_owner_order_review_locked(order_id, 'Частичное выполнение без количества', owner_id=owner_id, now_ts=now_ts)
                 return self.get_order(order_id)
 
             if provider_status in ('canceled', 'refunded'):
-                prior_charge_k = order['charge_k']
-                has_charge = (charge_k is not None and int(charge_k) > 0) or (prior_charge_k is not None and int(prior_charge_k) > 0)
-                has_delivery = delivered is not None and int(delivered) > 0
-                confirmed_zero_charge = (charge_k is not None and int(charge_k) == 0) and (prior_charge_k is None or int(prior_charge_k) == 0)
+                prior_max_charge_k = obs_meta['prior_max_charge_k']
+                prior_max_delivered = obs_meta['prior_max_delivered']
+                was_disputed = bool(order.get('disputed_cancel'))
+                has_charge = (charge_k is not None and int(charge_k) > 0) or prior_max_charge_k > 0
+                has_delivery = (delivered is not None and int(delivered) > 0) or prior_max_delivered > 0
+                confirmed_zero_charge = (
+                    (charge_k is not None and int(charge_k) == 0)
+                    and prior_max_charge_k == 0
+                    and prior_max_delivered == 0
+                    and not was_disputed
+                )
                 if has_charge or has_delivery or not confirmed_zero_charge:
-                    rev_reason = (
-                        'Отмена с ненулевым списанием или доставкой'
-                        if (has_charge or has_delivery)
-                        else 'Отмена без подтверждённого нулевого списания'
-                    )
+                    if charge_k is not None and int(charge_k) == 0 and prior_max_charge_k > 0:
+                        rev_reason = f'Спорная отмена: ранее списание {rub_display(prior_max_charge_k)}, в отмене 0,00 ₽'
+                    elif was_disputed:
+                        rev_reason = 'Спорная отмена требует подтверждения владельца'
+                    elif has_charge or has_delivery:
+                        rev_reason = 'Отмена с ненулевым списанием или доставкой'
+                    else:
+                        rev_reason = 'Отмена без подтверждённого нулевого списания'
                     prev_state = order['state']
                     res = self.conn.execute(
                         '''UPDATE likes_orders
-                           SET state='review', review_reason=?,
+                           SET state='review', review_reason=?, disputed_cancel=1,
                                last_provider_json=?, last_checked_at=?, next_check_at=?, check_attempts=check_attempts+1,
-                               charge_k=COALESCE(?, charge_k)
+                               charge_k=?, max_charge_k=?, max_delivered=?, charge_history_json=?
                            WHERE id=? AND state IN ('accepted', 'running', 'review')''',
-                        (rev_reason, raw_json, int(now_ts), int(now_ts) + 120, charge_k, int(order_id)),
+                        (
+                            rev_reason[:240], raw_json, int(now_ts), int(now_ts) + 120,
+                            preserved_charge_k, new_max_charge_k, new_max_deliv, hist_json, int(order_id),
+                        ),
                     )
                     if res.rowcount == 1 and prev_state != 'review':
                         self._queue_owner_order_review_locked(order_id, 'Спорная или неполная отмена у поставщика', owner_id=owner_id, now_ts=now_ts)
@@ -2245,10 +2441,15 @@ class LikesStore:
                     '''UPDATE likes_orders
                        SET state='canceled', settled_at=?, retained_k=0, refunded_k=total_k,
                            delivered=?, delivered_provenance=?,
-                           charge_k=COALESCE(?, charge_k), last_provider_json=?,
+                           charge_k=?, max_charge_k=?, max_delivered=?, charge_history_json=?,
+                           last_provider_json=?,
                            last_checked_at=?, check_attempts=check_attempts+1, review_reason='', last_error=''
                        WHERE id=? AND state IN ('accepted', 'running', 'review')''',
-                    (int(now_ts), final_deliv, final_prov, charge_k, raw_json, int(now_ts), int(order_id)),
+                    (
+                        int(now_ts), final_deliv, final_prov,
+                        preserved_charge_k, new_max_charge_k, new_max_deliv, hist_json,
+                        raw_json, int(now_ts), int(order_id),
+                    ),
                 )
                 if res.rowcount == 1:
                     append_wallet_event_locked(
@@ -2270,9 +2471,12 @@ class LikesStore:
                     '''UPDATE likes_orders
                        SET state='review', review_reason='Ошибка выполнения по статусу API',
                            last_provider_json=?, last_checked_at=?, next_check_at=?, check_attempts=check_attempts+1,
-                           charge_k=COALESCE(?, charge_k)
+                           charge_k=?, max_charge_k=?, max_delivered=?, charge_history_json=?
                        WHERE id=? AND state IN ('accepted', 'running', 'review')''',
-                    (raw_json, int(now_ts), int(now_ts) + 120, charge_k, int(order_id)),
+                    (
+                        raw_json, int(now_ts), int(now_ts) + 120,
+                        preserved_charge_k, new_max_charge_k, new_max_deliv, hist_json, int(order_id),
+                    ),
                 )
                 if res.rowcount == 1 and prev_state != 'review':
                     self._queue_owner_order_review_locked(order_id, 'Ошибка выполнения (Error/Failed)', owner_id=owner_id, now_ts=now_ts)
@@ -2282,9 +2486,13 @@ class LikesStore:
             prev_state = order['state']
             res = self.conn.execute(
                 '''UPDATE likes_orders
-                   SET state='review', review_reason=?, last_provider_json=?, last_checked_at=?, next_check_at=?, check_attempts=check_attempts+1
+                   SET state='review', review_reason=?, last_provider_json=?, last_checked_at=?, next_check_at=?, check_attempts=check_attempts+1,
+                       charge_k=?, max_charge_k=?, max_delivered=?, charge_history_json=?
                    WHERE id=? AND state IN ('accepted', 'running', 'review')''',
-                (f'Неизвестный статус API: {provider_status}'[:240], raw_json, int(now_ts), int(now_ts) + 120, int(order_id)),
+                (
+                    f'Неизвестный статус API: {provider_status}'[:240], raw_json, int(now_ts), int(now_ts) + 120,
+                    preserved_charge_k, new_max_charge_k, new_max_deliv, hist_json, int(order_id),
+                ),
             )
             if res.rowcount == 1 and prev_state != 'review':
                 self._queue_owner_order_review_locked(order_id, f'Статус {provider_status}', owner_id=owner_id, now_ts=now_ts)

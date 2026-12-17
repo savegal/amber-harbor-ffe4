@@ -775,3 +775,111 @@ def test_invalid_or_incomplete_reply_inputs_keep_the_draft_and_allow_retry():
         app.db.close()
 
     asyncio.run(run())
+
+
+def test_reply_topup_locks_confirmed_mode_and_volume_against_provider_drift():
+    async def run():
+        app = new_app()
+        api = OrderProvider()
+        app.api = api
+        try:
+            source = app.db.queue_task(MEMBER, 'Публикация', 'publish', {
+                'assets': {'accountIds': ['acc7'], 'replyTexts': ['Ответ']},
+                'settings': {'repliesPerComment': 2, 'repliesPerVideo': 2},
+            })
+            app.db.transition(source, 'completed', upstream_id='source')
+            seed_approved_template(app, MEMBER, 'Для доотправки', 'reply_links', {'draft': {'replies': ['Ответ']}})
+            failed_left = 1
+
+            async def info(method, path, **kwargs):
+                assert method == 'GET' and path == '/v1/tasks/source/reply-topup'
+                return {
+                    'available': True,
+                    'failed': failed_left,
+                    'all': 100,
+                    'repliesPerComment': 2,
+                    'plannedRepliesFailed': 2,
+                    'plannedRepliesAll': 200,
+                }
+
+            api.call = info
+            await app.callback(MEMBER, {'data': 'replyinfo:' + source})
+            confirm = button_callback(app, 'topup:')
+            assert 'доотправка неполных' in app.tg.out[-1][1]
+            assert '<code>1</code>' in app.tg.out[-1][1]
+
+            # Before user clicks confirm, Tokora updates failed=0 -> would silently switch to all=100 (200 replies)!
+            failed_left = 0
+            await app.callback(MEMBER, {'data': confirm})
+            assert len(app.db.recent_tasks(MEMBER)) == 1
+            assert 'изменился' in app.tg.out[-1][1]
+            assert 'все комментарии' in app.tg.out[-1][1]
+            assert '<code>100</code>' in app.tg.out[-1][1]
+
+            # Second confirmation matches current state and queues cleanly
+            await click(app, MEMBER, 'topup:')
+            assert len(app.db.recent_tasks(MEMBER)) == 2
+            created = app.db.recent_tasks(MEMBER)[0]
+            payload = json.loads(created['payload_json'])
+            assert payload['replySourceMode'] == 'all'
+            assert payload['settings']['repliesPerVideo'] == 200
+        finally:
+            app.db.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('mode', ['reply', 'like'])
+def test_followup_confirms_expanded_pool_and_blocks_mismatched_queue(mode):
+    async def run():
+        app = new_app()
+        api = OrderProvider()
+        app.api = api
+        try:
+            source = app.db.queue_task(MEMBER, 'Публикация', 'publish', {
+                'assets': {'accountIds': ['acc7'], 'replyTexts': ['Ответ']},
+                'settings': {'repliesPerComment': 1, 'repliesPerVideo': 2},
+            })
+            app.db.transition(source, 'completed', upstream_id='source')
+            if mode == 'reply':
+                seed_approved_template(app, MEMBER, 'Для доотправки', 'reply_links', {'draft': {'replies': ['Ответ']}})
+
+            async def info(method, path, **kwargs):
+                return {'available': True, 'failed': 1, 'all': 1, 'repliesPerComment': 1, 'likesPerItem': 0, 'likesPerReply': 2}
+
+            api.call = info
+            # Admin assigns a second account after source order completed
+            app.db.assign(MEMBER, 'acc8')
+
+            # Direct queue_task with stale subset must be rejected for followups
+            with pytest.raises(ValueError, match='Состав аккаунтов изменился'):
+                app.db.queue_task(
+                    MEMBER, 'Устаревший дозаказ', 'publish' if mode == 'reply' else 'commentlike',
+                    {'assets': {'accountIds': ['acc7'], 'replyTexts': ['Ответ']}},
+                    followup_source=source, followup_mode=mode,
+                )
+
+            await app.callback(MEMBER, {'data': ('replyinfo:' if mode == 'reply' else 'likeinfo:') + source})
+            assert 'Пул аккаунтов обновлён' in app.tg.out[-1][1]
+            confirm = button_callback(app, 'topup:')
+
+            # If admin assigns acc9 before user confirms, confirm triggers fresh confirmation instead of queuing stale pool
+            app.db.assign(MEMBER, 'acc9')
+            await app.callback(MEMBER, {'data': confirm})
+            assert len(app.db.recent_tasks(MEMBER)) == 1
+            assert 'Состав назначенных аккаунтов изменился' in app.tg.out[-1][1]
+
+            await click(app, MEMBER, 'topup:')
+            created = app.db.recent_tasks(MEMBER)[0]
+            assert json.loads(created['payload_json'])['assets']['accountIds'] == ['acc7', 'acc8', 'acc9']
+            assert json.loads(created['queued_pool_json']) == ['acc7', 'acc8', 'acc9']
+
+            worker = Worker(app.db, api, app.tg, Config('fake', 'fake', OWNER, dispatch_enabled=True))
+            await worker.tick()
+            assert len(api.started) == 1
+            assert api.started[0]['assets']['accountIds'] == ['acc7', 'acc8', 'acc9']
+            assert app.db.task(created['task_id'])['state'] == 'running'
+        finally:
+            app.db.close()
+
+    asyncio.run(run())

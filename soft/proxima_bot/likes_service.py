@@ -373,7 +373,7 @@ class LikesService:
         topup_id = int(row['id'])
         self._active_topup_creations.add(topup_id)
         try:
-            meta, secret = self.store.decrypt_credential(int(row['cred_rev']))
+            meta, secret = self.store.resolve_credential(int(row['cred_rev']))
             testnet = meta['network'] == 'testnet'
             inv = await self.crypto_pay.create_invoice(
                 secret,
@@ -412,10 +412,11 @@ class LikesService:
         now_ts = self._resolve_tz_timestamp()
         tid = int(row['id'])
         try:
-            meta, secret = self.store.decrypt_credential(int(row['cred_rev']))
+            meta, secret = self.store.resolve_credential(int(row['cred_rev']))
             testnet = meta['network'] == 'testnet'
             invoices = await self.crypto_pay.get_invoices(secret, testnet=testnet, offset=0, count=100)
-        except (LikesStoreError, CryptoPayUnavailable):
+        except (LikesStoreError, CryptoPayUnavailable, CryptoPayRejected) as exc:
+            log.warning('Crypto Pay reconcile_creation_unknown failed for topup=%s: %s', tid, exc)
             self.store.mark_topup_checked(tid, next_check_at=now_ts + 20, now_ts=now_ts)
             return self.store.get_topup(tid) or row
 
@@ -544,13 +545,14 @@ class LikesService:
 
         now_ts = self._resolve_tz_timestamp()
         try:
-            meta, secret = self.store.decrypt_credential(int(row['cred_rev']))
+            meta, secret = self.store.resolve_credential(int(row['cred_rev']))
             items = await self.crypto_pay.get_invoices(
                 secret,
                 testnet=(meta['network'] == 'testnet'),
                 invoice_ids=[int(row['external_invoice_id'])],
             )
-        except (LikesStoreError, CryptoPayUnavailable):
+        except (LikesStoreError, CryptoPayUnavailable, CryptoPayRejected) as exc:
+            log.warning('Crypto Pay check_topup failed for topup=%s: %s', topup_id, exc)
             self.store.mark_topup_checked(topup_id, next_check_at=now_ts + 20, now_ts=now_ts)
             return self.store.get_topup(topup_id) or row
 
@@ -574,11 +576,12 @@ class LikesService:
             if row['state'] == 'creation_unknown' or row['external_invoice_id'] is None:
                 await self.reconcile_creation_unknown_topup(row)
             else:
-                by_cred.setdefault(int(row['cred_rev']), []).append(row)
+                resolved_rev = self.store.resolve_credential_rev(int(row['cred_rev']))
+                by_cred.setdefault(resolved_rev, []).append(row)
 
         for cred_rev, group in by_cred.items():
             try:
-                meta, secret = self.store.decrypt_credential(cred_rev)
+                meta, secret = self.store.resolve_credential(cred_rev)
             except LikesStoreError:
                 continue
             ext_ids = [int(r['external_invoice_id']) for r in group if r['external_invoice_id'] is not None]
@@ -590,9 +593,11 @@ class LikesService:
                         testnet=(meta['network'] == 'testnet'),
                         invoice_ids=batch_ids,
                     )
-                except CryptoPayUnavailable:
+                except (CryptoPayUnavailable, CryptoPayRejected) as exc:
+                    log.warning('Crypto Pay poll_due_topups failed for cred_rev=%s: %s', cred_rev, exc)
+                    backoff = 120 if isinstance(exc, CryptoPayRejected) else 25
                     for r in group:
-                        self.store.mark_topup_checked(int(r['id']), next_check_at=now_ts + 25, now_ts=now_ts)
+                        self.store.mark_topup_checked(int(r['id']), next_check_at=now_ts + backoff, now_ts=now_ts)
                     break
                 by_ext = {it.get('invoice_id'): it for it in items}
                 for r in group:
@@ -658,7 +663,7 @@ class LikesService:
                     snapshot = None
                     self._active_submitting.add(oid)
                     try:
-                        _, secret = self.store.decrypt_credential(int(claimed['boost_cred_rev']))
+                        _, secret = self.store.resolve_credential(int(claimed['boost_cred_rev']))
                         reply = await self.boost.add_once(secret, claimed)
                     except Exception as exc:
                         self.store.mark_submission_unknown(
@@ -713,7 +718,7 @@ class LikesService:
             return order
         now_ts = self._resolve_tz_timestamp()
         try:
-            _, secret = self.store.decrypt_credential(int(order['boost_cred_rev']))
+            _, secret = self.store.resolve_credential(int(order['boost_cred_rev']))
             obs = await self.boost.status(
                 secret,
                 int(order['external_id']),
@@ -752,7 +757,7 @@ class LikesService:
             (order['supplier_account'], int(external_id), int(order_id)),
         ).fetchone()
         unused = dup is None
-        _, secret = self.store.decrypt_credential(int(order['boost_cred_rev']))
+        _, secret = self.store.resolve_credential(int(order['boost_cred_rev']))
         status_obs = await self.boost.status(
             secret,
             int(external_id),
@@ -760,7 +765,13 @@ class LikesService:
             expected_currency=order['supplier_currency'],
         )
         recent = await self.boost.recent_orders(secret, limit=100)
-        listed = next((r for r in recent if str(r.get('order', r.get('id'))) == str(external_id)), None)
+        listed = next(
+            (
+                r for r in recent
+                if str(next((r[k] for k in ('order_id', 'order', 'id') if r.get(k) is not None), '')) == str(external_id)
+            ),
+            None,
+        )
         target_verified = False
         qty_verified = False
         if listed:

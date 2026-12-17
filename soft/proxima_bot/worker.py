@@ -455,7 +455,7 @@ class Worker:
         if requested and previous=='queued' and not frozen and current['user_id']!=self.config.owner_id:
             assigned=self.store.account_ids(current['user_id'])
             confirmed=json.loads(current['queued_pool_json']) if current['queued_pool_json'] else requested
-            if assigned and set(confirmed)!=set(assigned):
+            if assigned and (set(requested)!=set(assigned) or set(confirmed)!=set(assigned)):
                 self.store.defer_launch(task_id,'queued',QUEUED_POOL_CHANGE,0,{})
                 return
         if not requested or requested != self.store.eligible_task_accounts(current['user_id'],requested,self.config.owner_id):

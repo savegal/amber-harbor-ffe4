@@ -780,3 +780,34 @@ def test_dispatch_pause_proxy_balance_alerts_and_folder_mismatch_alert(monkeypat
             db.close()
 
     asyncio.run(run())
+
+
+def test_worker_defers_queued_task_when_requested_accounts_differ_from_assigned():
+    from proxima_bot.db import QUEUED_POOL_CHANGE
+
+    async def run():
+        db = Store(':memory:')
+        api = FakeTokora()
+        tg = FakeTelegram()
+        try:
+            db.grant(7, 30)
+            db.assign(7, 'a')
+            db.assign(7, 'b')
+            # Simulate an already-queued task whose requested payload accounts only hold ['a'] while queued_pool_json has ['a', 'b'].
+            tid = db.queue_task(7, 'Дозаказ', 'commentlike', {'assets': {'accountIds': ['a']}})
+            assert json.loads(db.task(tid)['queued_pool_json']) == ['a', 'b']
+            worker = Worker(db, api, tg, Config('fake', 'fake', 99, dispatch_enabled=True))
+            await worker.tick()
+            task = db.task(tid)
+            assert task['state'] == 'queued'
+            assert task['error_code'] == QUEUED_POOL_CHANGE
+            assert not api.started
+
+            assert db.refresh_queued_pool(tid, 7, 99, ['a', 'b'])
+            await worker.tick()
+            assert db.task(tid)['state'] == 'running'
+            assert api.started[0]['assets']['accountIds'] == ['a', 'b']
+        finally:
+            db.close()
+
+    asyncio.run(run())

@@ -1885,3 +1885,341 @@ def test_ui_tables_callouts_and_html_balance():
 
     asyncio.run(run_mode(rich_enabled=True))
     asyncio.run(run_mode(rich_enabled=False))
+
+
+def test_boost_inprogress_status_order_id_lookup_and_error_classification():
+    class MockResp:
+        def __init__(self, status: int, body):
+            self.status = status
+            self._body = body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+        async def text(self):
+            return self._body if isinstance(self._body, str) else json.dumps(self._body)
+
+    class MockSession:
+        def __init__(self):
+            self.get_queue = []
+
+        def get(self, url, params=None, headers=None, timeout=None, allow_redirects=True):
+            return self.get_queue.pop(0)
+
+    async def run():
+        sess = MockSession()
+        boost = BoostClient(sess)
+
+        # (6a) Official Boost docs status 'InProgress' maps to 'running' (not unknown status error!)
+        sess.get_queue = [FakeHttpResponse(200, {'order_id': 777, 'status': 'InProgress', 'charge': '2.25', 'remains': '10'})]
+        st = await boost.status('boost_k', 777, ordered_quantity=50)
+        assert st['provider_status'] == 'running'
+        assert st['charge_k'] == 225 and st['delivered'] == 40 and st['delivered_provenance'] == 'reported'
+
+        # (7) Words containing 'min'/'max' substrings ('administrator', 'minutes') must NOT misclassify as definitely_rejected!
+        for ambiguous_err in (
+            'Request queued for manual processing',
+            'Request queued for administrator review',
+            'Processing. Check status in 5 minutes',
+            '5 min queued for retry',
+        ):
+            sess.get_queue = [FakeHttpResponse(200, {'error': ambiguous_err})]
+            r = await boost.add_once('k', {'service_id': 5, 'video_url': VIDEO, 'normalized_username': 'u', 'quantity': 50})
+            assert r.outcome == 'unknown', f'Expected unknown for {ambiguous_err!r}, got {r.outcome}'
+
+        for definite_err in (
+            {'error': 'invalid_username'},
+            {'error': 'min_quantity'},
+            {'error': 'Below minimum quantity (50)'},
+            {'error': 'Min quantity is 50'},
+            {'error': 'Above max limit 1000'},
+            {'error': 'insufficient_funds'},
+            {'error': 'Invalid link'},
+        ):
+            sess.get_queue = [FakeHttpResponse(200, definite_err)]
+            r = await boost.add_once('k', {'service_id': 5, 'video_url': VIDEO, 'normalized_username': 'u', 'quantity': 50})
+            assert r.outcome == 'definitely_rejected', f'Expected reject for {definite_err!r}, got {r.outcome}'
+
+        # (6b) inspect_candidate_external_order matches official action=orders 'order_id' field
+        app, fake_boost, _ = await setup_configured_app(boost_balance='500.00')
+        cred_rev = app.likes_store.settings()['boost_cred_rev']
+        app.likes_store.admin_adjust_wallet(
+            U1, 20000, action_id='ordid-seed', actor_id=OWNER, reason='seed',
+            snapshot={'cred_rev': cred_rev, 'balance_k': 50000, 'currency': 'RUB'}, now_ts=100,
+        )
+        o, _ = app.likes_store.create_order_reservation(
+            uid=U1, origin_workspace='main', confirm_nonce='ordid-bind',
+            video_url=VIDEO, canonical_video_id='7400000000000000001',
+            normalized_username='docauthor', display_username='@docauthor', quantity=50,
+            expected_quote_revision=app.likes_store.settings()['quote_revision'],
+            expected_rate_k=5000, expected_total_k=250, expected_service_id=5, now_ts=100,
+        )
+        fake_boost.add_mode = 'unknown'
+        await app.likes_service.dispatch_due_orders()
+        fake_boost.statuses[9009] = {'status': 'In progress', 'charge': '2.25'}
+        fake_boost.recent = [{
+            'order_id': 9009, 'status': 'InProgress', 'quantity': 50,
+            'charge': 2.25, 'link': VIDEO, 'username': '@docauthor',
+        }]
+        cand = await app.likes_service.inspect_candidate_external_order(o['id'], 9009)
+        assert cand['has_listing'] is True
+        assert cand['target_verified'] is True
+        assert cand['qty_verified'] is True
+
+    asyncio.run(run())
+
+
+class FakeHttpResponse:
+    def __init__(self, status: int, body):
+        self.status = status
+        self._body = body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        pass
+
+    async def text(self):
+        return self._body if isinstance(self._body, str) else json.dumps(self._body)
+
+
+def test_token_rotation_resolves_same_app_and_same_boost_account_without_cross_mixing():
+    async def run():
+        app, _, _ = await setup_configured_app(boost_balance='500.00')
+        active_cp = {'tok': '12345:AAFakeCryptoPaySecretTokenValue12345'}
+        active_boost = {'tok': 'boost_secret_abc123'}
+        cp_apps = {'12345:AAFakeCryptoPaySecretTokenValue12345': 1001, '12345:AA_CP_ROTATED_SAME_APP_222222222': 1001, '99999:AA_CP_OTHER_APP_3333333333333': 2002}
+        token_calls = {'cp': [], 'boost': []}
+
+        class StrictCryptoPay:
+            def __init__(self):
+                self.next_inv = 8100
+                self.invoices: dict[int, dict] = {}
+                self.create_mode = 'ok'
+
+            async def get_me(self, token: str, *, testnet: bool = False):
+                if token != active_cp['tok'] and token not in cp_apps:
+                    from proxima_bot.likes_api import CryptoPayRejected
+                    raise CryptoPayRejected('UNAUTHORIZED')
+                return {'app_id': cp_apps[token], 'name': 'LikesPay', 'payment_processing_bot_username': 'CryptoBot'}
+
+            async def create_invoice(self, token: str, *, testnet: bool, amount_k: int, opaque_payload: str, expires_in: int = 1800):
+                assert token == active_cp['tok']
+                inv_id = self.next_inv
+                self.next_inv += 1
+                inv = {
+                    'invoice_id': inv_id, 'status': 'active', 'currency_type': 'fiat', 'fiat': 'RUB',
+                    'amount': f'{amount_k // 100}.{amount_k % 100:02d}', 'payload': opaque_payload,
+                    'bot_invoice_url': f'https://t.me/CryptoBot?start=IV{inv_id}', 'expiration_date': '2030-01-01T00:00:00Z',
+                }
+                if self.create_mode == 'timeout_created':
+                    self.invoices[inv_id] = inv
+                    from proxima_bot.likes_api import CryptoPayUnavailable
+                    raise CryptoPayUnavailable('timeout')
+                self.invoices[inv_id] = inv
+                return inv
+
+            async def get_invoices(self, token: str, *, testnet: bool, invoice_ids=None, offset: int = 0, count: int = 50):
+                token_calls['cp'].append(token)
+                if token != active_cp['tok']:
+                    from proxima_bot.likes_api import CryptoPayRejected
+                    raise CryptoPayRejected('REVOKED_OLD_CP_TOKEN')
+                items = list(self.invoices.values())
+                if invoice_ids:
+                    wanted = set(invoice_ids)
+                    return [it for it in items if it['invoice_id'] in wanted]
+                return items[offset:offset + count]
+
+        class StrictBoost(FakeBoost):
+            async def balance(self, token: str):
+                if token != active_boost['tok'] and token not in ('boost_rotated_same_1', 'boost_other_acct_2'):
+                    from proxima_bot.likes_api import BoostApiError
+                    raise BoostApiError('HTTP 401')
+                return await super().balance(token)
+
+            async def status(self, token: str, external_id: int, *, ordered_quantity: int, expected_currency: str = 'RUB'):
+                token_calls['boost'].append(token)
+                if token != active_boost['tok']:
+                    from proxima_bot.likes_api import BoostStatusUncertain
+                    raise BoostStatusUncertain('REVOKED_OLD_BOOST_TOKEN')
+                return await super().status(token, external_id, ordered_quantity=ordered_quantity, expected_currency=expected_currency)
+
+            async def recent_orders(self, token: str, *, limit: int = 50):
+                token_calls['boost'].append(token)
+                if token != active_boost['tok']:
+                    from proxima_bot.likes_api import BoostApiError
+                    raise BoostApiError('REVOKED_OLD_BOOST_TOKEN')
+                return await super().recent_orders(token, limit=limit)
+
+        cp = StrictCryptoPay()
+        boost = StrictBoost('500.00')
+        app.likes_service.crypto_pay = cp
+        app.likes_service.boost = boost
+
+        # Create 1 normal open topup + 1 creation_unknown topup under CP token #1 (app_id=1001)
+        inv_open = await app.likes_service.create_topup_invoice(U1, 'main', 10000)
+        cp.create_mode = 'timeout_created'
+        with pytest.raises(LikesStoreError):
+            await app.likes_service.create_topup_invoice(U2, 'main', 10000)
+        cp.create_mode = 'ok'
+        inv_unknown = dict(app.likes_store.conn.execute(
+            'SELECT * FROM likes_topups WHERE user_id=? ORDER BY id DESC LIMIT 1', (U2,),
+        ).fetchone())
+        assert inv_unknown['state'] == 'creation_unknown'
+        ext_unk_id = max(cp.invoices)
+
+        # Pay both invoices, rotate CP token to token #2 for the SAME app_id=1001 and revoke token #1
+        cp.invoices[inv_open['external_invoice_id']].update({
+            'status': 'paid', 'paid_asset': 'USDT', 'paid_amount': '1.05', 'paid_at': '2026-12-17T12:00:00Z',
+        })
+        cp.invoices[ext_unk_id].update({
+            'status': 'paid', 'paid_asset': 'USDT', 'paid_amount': '1.05', 'paid_at': '2026-12-17T12:00:00Z',
+        })
+        new_cp = '12345:AA_CP_ROTATED_SAME_APP_222222222'
+        active_cp['tok'] = new_cp
+        await app.likes_service.verify_and_save_cp_key(new_cp, network='mainnet')
+
+        # Auto poll + creation_unknown reconciliation + manual check must all use new_cp!
+        app.likes_store.conn.execute('UPDATE likes_topups SET next_check_at=0')
+        await app.likes_service.poll_due_topups()
+        assert app.likes_store.get_topup(inv_open['id'])['state'] == 'credited'
+        assert app.likes_store.get_topup(inv_unknown['id'])['state'] == 'credited'
+        assert app.likes_store.wallet_balance_k(U1) == 10000
+        assert app.likes_store.wallet_balance_k(U2) == 10000
+
+        inv_manual = await app.likes_service.create_topup_invoice(U1, 'main', 10000)
+        active_cp['tok'] = new_cp
+        cp.invoices[inv_manual['external_invoice_id']].update({
+            'status': 'paid', 'paid_asset': 'USDT', 'paid_amount': '1.05', 'paid_at': '2026-12-17T12:00:00Z',
+        })
+        assert (await app.likes_service.check_topup(inv_manual['id'], by_user_id=U1, bypass_cooldown=True))['state'] == 'credited'
+
+        # Negative check: switching to a DIFFERENT Crypto Pay app (app_id=2002) must NOT query an old app's topup with the new app's token
+        inv_app1 = await app.likes_service.create_topup_invoice(U1, 'main', 5000)
+        other_app_tok = '99999:AA_CP_OTHER_APP_3333333333333'
+        active_cp['tok'] = other_app_tok
+        await app.likes_service.verify_and_save_cp_key(other_app_tok, network='mainnet')
+        cp.invoices[inv_app1['external_invoice_id']].update({'status': 'paid', 'paid_asset': 'USDT', 'paid_amount': '0.55'})
+        token_calls['cp'].clear()
+        assert app.likes_store.resolve_credential(int(inv_app1['cred_rev']))[1] == new_cp
+        res_app1 = await app.likes_service.check_topup(inv_app1['id'], by_user_id=U1, bypass_cooldown=True)
+        assert res_app1['state'] == 'open'
+        assert other_app_tok not in token_calls['cp']
+        assert new_cp in token_calls['cp']
+
+        # Boost orders: running order + submission_unknown order under Boost token #1
+        await app.likes_service.refresh_catalog_and_balance()
+        q_rev = app.likes_store.settings()['quote_revision']
+        ord_run, _ = app.likes_store.create_order_reservation(
+            uid=U1, origin_workspace='main', confirm_nonce='rot-b1',
+            video_url=VIDEO, canonical_video_id='7400000000000000001',
+            normalized_username='rot_run', display_username='@rot_run', quantity=50,
+            expected_quote_revision=q_rev, expected_rate_k=5000, expected_total_k=250, expected_service_id=5, now_ts=100,
+        )
+        await app.likes_service.dispatch_due_orders()
+        ext_run = app.likes_store.get_order(ord_run['id'])['external_id']
+
+        boost.add_mode = 'unknown'
+        ord_unk, _ = app.likes_store.create_order_reservation(
+            uid=U1, origin_workspace='main', confirm_nonce='rot-b2',
+            video_url=VIDEO, canonical_video_id='7400000000000000001',
+            normalized_username='rot_unk', display_username='@rot_unk', quantity=50,
+            expected_quote_revision=q_rev, expected_rate_k=5000, expected_total_k=250, expected_service_id=5, now_ts=100,
+        )
+        await app.likes_service.dispatch_due_orders()
+        boost.add_mode = 'accept'
+
+        # Rotate Boost token for the SAME account and revoke old token
+        rev1 = int(app.likes_store.get_order(ord_run['id'])['boost_cred_rev'])
+        active_boost['tok'] = 'boost_rotated_same_1'
+        await app.likes_service.verify_and_save_boost_key('boost_rotated_same_1', confirm_switch=True, same_account=True)
+        boost.statuses[ext_run] = {'status': 'Completed', 'charge': '2.25'}
+        boost.statuses[9500] = {'status': 'In progress', 'charge': '2.25'}
+        boost.recent = [{'order_id': 9500, 'status': 'InProgress', 'quantity': 50, 'charge': 2.25, 'link': VIDEO, 'username': '@rot_unk'}]
+
+        # Auto poll completes ord_run and inspect_candidate + sync_order work under rotated same-account Boost token!
+        token_calls['boost'].clear()
+        app.likes_store.conn.execute('UPDATE likes_orders SET next_check_at=0')
+        await app.likes_service.poll_due_orders()
+        assert app.likes_store.get_order(ord_run['id'])['state'] == 'completed'
+        cand = await app.likes_service.inspect_candidate_external_order(ord_unk['id'], 9500)
+        assert cand['has_listing'] is True and cand['target_verified'] is True
+        assert 'boost_rotated_same_1' in token_calls['boost']
+        assert 'boost_secret_abc123' not in token_calls['boost']
+
+        # Negative check: once closed and switched to a DIFFERENT Boost account (same_account=False), resolving rev1 stays on account 1!
+        app.likes_store.resolve_order_review(
+            ord_unk['id'], outcome='cancel', retained_k=0, delivered=0,
+            actual_charge_k=0, actor_id=OWNER, note='close before switch', now_ts=200,
+        )
+        active_boost['tok'] = 'boost_other_acct_2'
+        await app.likes_service.verify_and_save_boost_key('boost_other_acct_2', confirm_switch=True, same_account=False)
+        _, resolved_old = app.likes_store.resolve_credential(rev1)
+        assert resolved_old == 'boost_rotated_same_1' and resolved_old != 'boost_other_acct_2'
+
+    asyncio.run(run())
+
+
+def test_boost_disputed_cancellation_preserves_prior_charge_and_blocks_auto_refund():
+    async def run():
+        app, boost, _ = await setup_configured_app(boost_balance='500.00')
+        cred_rev = app.likes_store.settings()['boost_cred_rev']
+        app.likes_store.admin_adjust_wallet(
+            U1, 20000, action_id='disp-cxl', actor_id=OWNER, reason='seed',
+            snapshot={'cred_rev': cred_rev, 'balance_k': 50000, 'currency': 'RUB'}, now_ts=100,
+        )
+        q_rev = app.likes_store.settings()['quote_revision']
+        o, _ = app.likes_store.create_order_reservation(
+            uid=U1, origin_workspace='main', confirm_nonce='disp-cxl-1',
+            video_url=VIDEO, canonical_video_id='7400000000000000001',
+            normalized_username='disp_cxl', display_username='@disp_cxl', quantity=100,
+            expected_quote_revision=q_rev, expected_rate_k=5000, expected_total_k=500, expected_service_id=5, now_ts=100,
+        )
+        await app.likes_service.dispatch_due_orders()
+        ext_id = app.likes_store.get_order(o['id'])['external_id']
+        bal_after_hold = app.likes_store.wallet_balance_k(U1)
+
+        # 1) Boost reports InProgress with charge=4.50 RUB (450k)
+        boost.statuses[ext_id] = {'status': 'In progress', 'charge': '4.50'}
+        o1 = await app.likes_service.sync_order(o['id'])
+        assert o1['state'] == 'running' and o1['charge_k'] == 450 and o1['max_charge_k'] == 450
+
+        # 2) Boost sends Canceled with charge=0 -> enters 'review' and MUST preserve charge_k=450 & max_charge_k=450!
+        boost.statuses[ext_id] = {'status': 'Canceled', 'charge': '0'}
+        o2 = await app.likes_service.sync_order(o['id'])
+        assert o2['state'] == 'review'
+        assert o2['disputed_cancel'] == 1
+        assert o2['charge_k'] == 450 and o2['max_charge_k'] == 450
+        assert o2['refunded_k'] == 0
+        assert app.likes_store.wallet_balance_k(U1) == bal_after_hold
+
+        # 3) Repeated identical Canceled charge=0 poll MUST NOT overwrite charge_k or auto-refund!
+        for _ in range(3):
+            o3 = await app.likes_service.sync_order(o['id'])
+            assert o3['state'] == 'review'
+            assert o3['disputed_cancel'] == 1
+            assert o3['charge_k'] == 450 and o3['max_charge_k'] == 450
+            assert o3['refunded_k'] == 0
+            assert app.likes_store.wallet_balance_k(U1) == bal_after_hold
+
+        hist = json.loads(app.likes_store.get_order(o['id'])['charge_history_json'])
+        assert any(e['charge_k'] == 450 for e in hist)
+        assert any(e['status'] == 'canceled' and e['charge_k'] == 0 for e in hist)
+
+        # Owner audit UI clearly surfaces the dispute
+        await app.callback(OWNER, {'data': f'pl:adm:o:{o["id"]}:all:0'})
+        assert 'Спорная отмена' in app.tg.out[-1][1]
+
+        # Only explicit owner resolution can release funds
+        final = app.likes_store.resolve_order_review(
+            o['id'], outcome='cancel', retained_k=0, delivered=0,
+            actual_charge_k=450, actor_id=OWNER, note='Проверено вручную', now_ts=500,
+        )
+        assert final['state'] == 'canceled' and final['refunded_k'] == 500
+        assert app.likes_store.wallet_balance_k(U1) == bal_after_hold + 500
+
+    asyncio.run(run())

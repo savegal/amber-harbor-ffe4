@@ -717,7 +717,8 @@ class BotApp:
             source=self.db.task(draft['data']['source_task'],uid)
             if source:
                 return await self.submit_topup(uid,source,draft['data']['kind'],token,allow_queue=True,
-                    reply_photos_required=draft['data'].get('reply_photos_required',False))
+                    reply_photos_required=draft['data'].get('reply_photos_required',False),
+                    confirmed=draft['data'])
         await self.submit(uid,allow_queue=True)
 
     async def order_limit_action(self,uid:int,data:str)->None:
@@ -896,7 +897,20 @@ class BotApp:
             raise error
         return info
 
-    async def topup_info(self,uid:int,job:dict,kind:str)->None:
+    @staticmethod
+    def _topup_reply_settings(original:dict,limits:dict,*,per_comment_raw:Any,comments_count:int)->tuple[int,int,int|None]:
+        per_comment=max(1,min(int(per_comment_raw or 1),volume_maximum(limits,'repliesPerComment')))
+        orig_settings=original.get('settings') if isinstance(original.get('settings'),dict) else {}
+        orig_rpv=max(0,int(orig_settings.get('repliesPerVideo') or 0))
+        per_video=min(max(orig_rpv,comments_count*per_comment,per_comment),volume_maximum(limits,'repliesPerVideo'))
+        if 'likesPerReply' in limits:
+            original_likes=orig_settings.get('likesPerReply')
+            likes=min(original_likes,limits['likesPerReply']) if type(original_likes) is int and original_likes>0 else 0
+        else:
+            likes=None
+        return per_comment,per_video,likes
+
+    async def topup_info(self,uid:int,job:dict,kind:str,*,notice:str='')->None:
         if not self.db.is_active(uid,self.cfg.owner_id):return await self.access(uid)
         if kind not in TOPUP_ORDER_MODES:return
         if self.mode_restricted(uid, TOPUP_ORDER_MODES[kind]):
@@ -912,44 +926,69 @@ class BotApp:
                 return await self.say(uid,'Для этой задачи дополнительные действия сейчас недоступны.')
             original=json.loads(job['payload_json'])
             limits=self.db.order_volume_caps()
+            orig_ids=list(original.get('assets',{}).get('accountIds',[]))
+            if self.owner(uid):
+                ids=self.db.eligible_task_accounts(uid,orig_ids,self.cfg.owner_id)
+                pool_changed=False
+            else:
+                ids=self.db.account_ids(uid)
+                pool_changed=bool(ids) and set(orig_ids)!=set(ids)
+            if not ids:
+                return await self.say(uid,'Нет доступных назначенных аккаунтов.')
+            base_targets=task_target_links_count(job)
             personal=self.topup_personal_images(original)
             photos_required=kind=='reply' and (info.get('replyPhotosRequired') is True or bool(personal))
+            draft_data:dict[str,Any]={'source_task':job['task_id'],'kind':kind,'reply_photos_required':photos_required,
+                                      'confirmed_account_ids':ids}
             if kind=='reply':
                 title='Повторная отправка ответов'
-                mode,amount,_=self._reply_topup_source(info)
+                mode,amount,target_links=self._reply_topup_source(info,fallback_targets=base_targets)
                 if not mode:
                     return await self.say(uid,'Нет доступных комментариев для повторного запуска ответов.')
+                per_comment,per_video,likes=self._topup_reply_settings(
+                    original,limits,per_comment_raw=info.get('repliesPerComment',1),comments_count=amount)
+                planned=info.get('plannedRepliesFailed' if mode=='failed' else 'plannedRepliesAll')
+                confirmed_planned=planned if (type(planned) is int and planned>=0) else None
                 if mode=='failed':
-                    extra=f'Неполных основных комментариев: <code>{amount}</code>.'
+                    extra=f'Режим · <b>доотправка неполных</b>\nНеполных основных комментариев: <code>{amount}</code>.'
                 else:
-                    extra=f'Доступных основных комментариев для доотправки: <code>{amount}</code>.'
+                    extra=f'Режим · <b>все комментарии</b>\nДоступных основных комментариев для доотправки: <code>{amount}</code>.'
                 if 'repliesPerComment' in limits or 'repliesPerVideo' in limits:
-                    per_comment=max(1,min(info.get('repliesPerComment',1),volume_maximum(limits,'repliesPerComment')))
-                    extra+=f'\nДо {number(per_comment)} ответов на комментарий.'
-                    extra+=f'\nДо {number(volume_maximum(limits,"repliesPerVideo"))} ответов на видео.'
-                else:
-                    planned=info.get('plannedRepliesFailed' if mode=='failed' else 'plannedRepliesAll')
-                    if type(planned) is int and planned>=0:
-                        extra+=f'\nЗапланировано ответов · <code>{number(planned)}</code>.'
+                    extra+=f'\nОтветов на комментарий · <code>{number(per_comment)}</code>.'
+                    extra+=f'\nМакс. ответов на видео · <code>{number(per_video)}</code>.'
+                elif confirmed_planned is not None:
+                    extra+=f'\nЗапланировано ответов · <code>{number(confirmed_planned)}</code>.'
                 if photos_required:
                     if not personal and not self.allow_photos(uid):
                         return await self.say(uid,'Для доотправки требуются фото. Доступ к фото выдаёт владелец.')
                     extra+=('\nБудут использованы твои изображения из исходного заказа.' if personal
                             else '\nСервис требует фото из материалов для ответов.')
+                draft_data.update({'confirmed_reply_mode':mode,'confirmed_comments_count':amount,
+                                   'confirmed_target_links':target_links,'confirmed_per_comment':per_comment,
+                                   'confirmed_per_video':per_video,'confirmed_likes':likes,
+                                   'confirmed_planned_replies':confirmed_planned})
             else:
                 title='Дополнение лайков'
                 comments,replies=self.topup_like_counts(info,limits)
                 if not (comments or replies):
                     return await self.say(uid,'Цель для дополнительных лайков равна нулю.')
                 extra=f'Цель лайков на комментарий / ответ · <code>{comments} / {replies}</code>.'
+                draft_data.update({'confirmed_like_comments':comments,'confirmed_like_replies':replies,
+                                   'confirmed_target_links':base_targets})
+            if pool_changed:
+                extra+=f'\nПул аккаунтов обновлён · <code>{len(ids)}</code> (в исходном заказе · <code>{len(orig_ids)}</code>).'
             token=token_hex(6)
-            self.db.save_draft(uid,'task_topup','review',{'source_task':job['task_id'],'kind':kind,'wizard_token':token,
-                                                        'reply_photos_required':photos_required})
-            await self.say(uid,'<b>↻ '+h(title)+'</b>\n\n'+extra+'\n\nПовторный запуск формируется отдельной задачей с теми же назначенными аккаунтами.',
-                keyboard([('✓ Поставить в очередь','topup:'+token,'success')],[('↶ Назад','task:'+job['task_id'],None)]))
+            draft_data['wizard_token']=token
+            self.db.save_draft(uid,'task_topup','review',draft_data)
+            notice_block=('⚠ <b>'+h(notice)+'</b>\n\n') if notice else ''
+            confirm_label='✓ Подтвердить пул и поставить в очередь' if pool_changed else '✓ Поставить в очередь'
+            footer=('Повторный запуск будет отправлен с текущим пулом назначенных аккаунтов.' if pool_changed
+                    else 'Повторный запуск формируется отдельной задачей с теми же назначенными аккаунтами.')
+            await self.say(uid,'<b>↻ '+h(title)+'</b>\n\n'+notice_block+extra+'\n\n'+footer,
+                keyboard([(confirm_label,'topup:'+token,'success')],[('↶ Назад','task:'+job['task_id'],None)]))
         except ApiError as exc:await self.say(uid,safe_api_error(exc.code))
 
-    async def submit_topup(self,uid:int,source:dict,kind:str,token:str,*,reply_photos_required:bool=False,allow_queue:bool=False)->None:
+    async def submit_topup(self,uid:int,source:dict,kind:str,token:str,*,reply_photos_required:bool=False,allow_queue:bool=False,confirmed:dict|None=None)->None:
         if not self.db.is_active(uid,self.cfg.owner_id):return await self.access(uid)
         if kind not in TOPUP_ORDER_MODES:return
         mode_required = TOPUP_ORDER_MODES[kind]
@@ -957,6 +996,10 @@ class BotApp:
             return await self.say(uid,'Этот вид заказа доступен только владельцу.')
         if source['state'] not in ('completed','stopped') or not source['upstream_id'] or source['kind']!='publish':
             return await self.say(uid,'Исходная задача ещё не завершена.')
+        if confirmed is None:
+            cur_draft=self.db.draft(uid)
+            if cur_draft and cur_draft['mode']=='task_topup' and cur_draft['data'].get('wizard_token')==token:
+                confirmed=cur_draft['data']
         try:
             info=await self.read_topup_info(source['upstream_id'],kind)
             if self.mode_restricted(uid, mode_required):
@@ -966,12 +1009,28 @@ class BotApp:
             limits=self.db.order_volume_caps()
             personal=self.topup_personal_images(original)
             with_photos=info.get('replyPhotosRequired') is True or bool(personal)
-            if kind=='reply' and with_photos!=reply_photos_required:
+            expected_photos=bool(confirmed.get('reply_photos_required',reply_photos_required)) if confirmed else reply_photos_required
+            if kind=='reply' and with_photos!=expected_photos and not (confirmed and 'confirmed_reply_mode' in confirmed):
                 self.db.clear_draft(uid)
                 return await self.topup_info(uid,source,kind)
             base_targets=task_target_links_count(source)
-            ids=self.db.eligible_task_accounts(uid,original.get('assets',{}).get('accountIds',[]),self.cfg.owner_id)
-            if not ids:return await self.say(uid,'Нет доступных назначенных аккаунтов.')
+            orig_ids=list(original.get('assets',{}).get('accountIds',[]))
+            if self.owner(uid):
+                ids=self.db.eligible_task_accounts(uid,orig_ids,self.cfg.owner_id)
+                if not ids:return await self.say(uid,'Нет доступных назначенных аккаунтов.')
+            else:
+                current_pool=self.db.account_ids(uid)
+                if not current_pool:return await self.say(uid,'Нет доступных назначенных аккаунтов.')
+                if confirmed and 'confirmed_account_ids' in confirmed:
+                    if list(current_pool)!=list(confirmed['confirmed_account_ids']):
+                        self.db.clear_draft(uid)
+                        return await self.topup_info(uid,source,kind,notice='Состав назначенных аккаунтов изменился. Подтверди новый пул.')
+                else:
+                    eligible=self.db.eligible_task_accounts(uid,orig_ids,self.cfg.owner_id)
+                    if set(eligible)!=set(current_pool):
+                        self.db.clear_draft(uid)
+                        return await self.topup_info(uid,source,kind,notice='Состав назначенных аккаунтов изменился. Подтверди новый пул.')
+                ids=list(current_pool)
             payload={'assets':{'accountIds':ids},'disableCommentPhotos':True,'disableReplyPhotos':True,'usePhoto':False}
             if uid == self.cfg.owner_id:
                 launch_data = json.loads(source['launch_payload_json']) if source.get('launch_payload_json') else {}
@@ -986,9 +1045,29 @@ class BotApp:
                 mode,comments_count,target_links=self._reply_topup_source(info,fallback_targets=base_targets)
                 if not mode:
                     return await self.say(uid,'Нет доступных комментариев для дополнительного запуска ответов.')
+                per_comment,per_video,likes=self._topup_reply_settings(
+                    original,limits,per_comment_raw=info.get('repliesPerComment',1),comments_count=comments_count)
+                planned=info.get('plannedRepliesFailed' if mode=='failed' else 'plannedRepliesAll')
+                if confirmed and 'confirmed_reply_mode' in confirmed:
+                    planned_changed=(
+                        confirmed.get('confirmed_planned_replies') is not None
+                        and planned!=confirmed.get('confirmed_planned_replies')
+                    )
+                    if (
+                        mode!=confirmed.get('confirmed_reply_mode')
+                        or comments_count!=confirmed.get('confirmed_comments_count')
+                        or target_links!=confirmed.get('confirmed_target_links')
+                        or per_comment!=confirmed.get('confirmed_per_comment')
+                        or per_video!=confirmed.get('confirmed_per_video')
+                        or likes!=confirmed.get('confirmed_likes')
+                        or with_photos!=expected_photos
+                        or planned_changed
+                    ):
+                        self.db.clear_draft(uid)
+                        return await self.topup_info(uid,source,kind,notice='Объём или режим доотправки изменился. Проверь новые параметры и подтверди заново.')
                 texts=original.get('assets',{}).get('replyTexts',[])
                 if not texts and not personal:return await self.say(uid,'Исходная задача не содержит сохранённых материалов для ответов.')
-                if reply_photos_required:
+                if with_photos:
                     if not personal and not self.allow_photos(uid):
                         return await self.say(uid,'Для доотправки требуются фото. Доступ к фото выдаёт владелец.')
                     payload.update(usePhoto=True,disableReplyPhotos=False)
@@ -998,17 +1077,11 @@ class BotApp:
                     payload['orderTemplate']=original['orderTemplate']
                 if original.get('orderTemplateId'):
                     payload['orderTemplateId']=original['orderTemplateId']
-                per_comment=max(1,min(info.get('repliesPerComment',1),volume_maximum(limits,'repliesPerComment')))
-                orig_settings=original.get('settings') if isinstance(original.get('settings'),dict) else {}
-                orig_rpv=max(0,int(orig_settings.get('repliesPerVideo') or 0))
-                per_video=min(max(orig_rpv,comments_count*per_comment,per_comment),volume_maximum(limits,'repliesPerVideo'))
                 payload.update({'sourceJob':source['upstream_id'],'replySourceMode':mode,
                     'assets':{'accountIds':ids,'replyTexts':texts},
                     'settings':{'repliesPerComment':per_comment,'repliesPerVideo':per_video,
                                 'delaySeconds':DEFAULT_ACCOUNT_DELAY,'uniqueText':False}})
-                if 'likesPerReply' in limits:
-                    original_likes=orig_settings.get('likesPerReply')
-                    likes=min(original_likes,limits['likesPerReply']) if type(original_likes) is int and original_likes>0 else 0
+                if likes is not None:
                     payload['settings'].update(likesPerComment=0,likesPerReply=likes,
                                                likeEnabled=bool(likes),likeComments=False,likeReplies=bool(likes))
                 job_kind='publish'; label='Доответить'
@@ -1016,6 +1089,14 @@ class BotApp:
                 target_links=base_targets
                 like_comments,like_replies=self.topup_like_counts(info,limits)
                 if not (like_comments or like_replies):return await self.say(uid,'Цель для дополнительных лайков равна нулю.')
+                if confirmed and 'confirmed_like_comments' in confirmed:
+                    if (
+                        like_comments!=confirmed.get('confirmed_like_comments')
+                        or like_replies!=confirmed.get('confirmed_like_replies')
+                        or target_links!=confirmed.get('confirmed_target_links')
+                    ):
+                        self.db.clear_draft(uid)
+                        return await self.topup_info(uid,source,kind,notice='Параметры долайка обновились. Проверь и подтверди заново.')
                 payload.update({'likeSourceJob':source['upstream_id'],'settings':{
                     'likesPerItem':like_comments,'likesPerComment':like_comments,'likesPerReply':like_replies,
                     'delaySeconds':DEFAULT_ACCOUNT_DELAY,'likeEnabled':True,'likeComments':bool(like_comments),'likeReplies':bool(like_replies)}})
@@ -1154,7 +1235,8 @@ class BotApp:
             source=self.db.task(draft['data']['source_task'],uid)
             if source:
                 await self.submit_topup(uid,source,draft['data']['kind'],token,
-                                        reply_photos_required=draft['data'].get('reply_photos_required',False))
+                                        reply_photos_required=draft['data'].get('reply_photos_required',False),
+                                        confirmed=draft['data'])
         elif ':' in data:
             action,id_part=data.split(':',1)
             if not re.fullmatch('[0-9a-f]{8}',id_part):return

@@ -453,14 +453,35 @@ class BoostClient:
     DEFINITE_ADD_REJECT_TOKENS = (
         'bad_link', 'invalid_link', 'wrong_link', 'incorrect_link',
         'bad_username', 'invalid_username', 'wrong_username',
-        'min_quantity', 'max_quantity', 'incorrect_quantity', 'bad_quantity',
+        'min_quantity', 'max_quantity', 'min_amount', 'max_amount',
+        'incorrect_quantity', 'bad_quantity', 'invalid_quantity',
         'invalid_service', 'service_not_found', 'service_disabled',
         'not_enough_funds', 'insufficient_funds', 'insufficient_balance', 'low_balance',
-        'bad_key', 'invalid_key', 'unauthorized',
+        'bad_key', 'invalid_key', 'invalid_api_key', 'wrong_api_key', 'unauthorized',
     )
+    DEFINITE_ADD_REJECT_PHRASES = (
+        'invalid link', 'bad link', 'wrong link', 'incorrect link',
+        'invalid username', 'bad username', 'wrong username',
+        'invalid service', 'service not found', 'service disabled', 'service is disabled',
+        'min quantity', 'max quantity', 'minimum quantity', 'maximum quantity',
+        'min amount', 'max amount', 'minimum amount', 'maximum amount',
+        'min limit', 'max limit', 'min order', 'max order',
+        'below min', 'below minimum', 'less than min', 'less than minimum',
+        'above max', 'above maximum', 'more than max', 'more than maximum',
+        'incorrect quantity', 'bad quantity', 'invalid quantity',
+        'not enough funds', 'not enough balance', 'insufficient funds', 'insufficient balance', 'low balance',
+        'invalid api key', 'bad api key', 'bad key', 'invalid key',
+        'меньше мин', 'больше макс', 'минимальн', 'максимальн', 'недостаточн',
+    )
+    DEFINITE_ADD_REJECT_WORDS = frozenset({
+        'invalid', 'incorrect', 'insufficient', 'unauthorized', 'disabled',
+        'minimum', 'maximum',
+    })
     AMBIGUOUS_ERROR_HINTS = (
         'timeout', 'timed out', 'try again', 'retry', 'busy', 'temporar',
-        'already', 'duplicate', 'in progress', 'pending', 'server error', 'internal',
+        'already', 'duplicate', 'in progress', 'inprogress', 'pending', 'processing',
+        'server error', 'internal', 'manual', 'administrator', 'review', 'queued',
+        'check status', 'later', 'wait',
     )
 
     def __init__(self, session, *, api_url: str = BOOST_API_URL):
@@ -664,12 +685,34 @@ class BoostClient:
 
         if has_error:
             err_raw = redact_likes_text(str(data.get('error')), extra_secret=token)
-            err_low = err_raw.lower()
-            err_code = str(data.get('error_code') or '').lower()
+            err_low = ' '.join(err_raw.lower().split())
+            err_code = str(data.get('error_code') or '').strip().lower()
+            words = ''.join(ch if (ch.isalnum() or ch == '_') else ' ' for ch in err_low).split()
+            word_set = set(words)
+            if err_code in self.DEFINITE_ADD_REJECT_TOKENS or err_low in self.DEFINITE_ADD_REJECT_TOKENS:
+                return BoostAddResult(outcome='definitely_rejected', metadata_json=meta_json, safe_reason=err_raw[:200])
             if any(h in err_low for h in self.AMBIGUOUS_ERROR_HINTS):
                 return BoostAddResult(outcome='unknown', metadata_json=meta_json, safe_reason=err_raw[:200])
-            if err_code in self.DEFINITE_ADD_REJECT_TOKENS or err_low.strip() in self.DEFINITE_ADD_REJECT_TOKENS or any(
-                tok in err_low for tok in ('invalid', 'incorrect', 'bad_link', 'bad_username', 'not_enough', 'insufficient', 'min', 'max', 'disabled', 'bad_key')
+            has_limit_word = any(
+                tok in self.DEFINITE_ADD_REJECT_TOKENS
+                or tok in self.DEFINITE_ADD_REJECT_WORDS
+                for tok in word_set
+            )
+            has_limit_token = False
+            for idx, tok in enumerate(words):
+                if tok not in ('min', 'max'):
+                    continue
+                prev_tok = words[idx - 1] if idx > 0 else ''
+                next_tok = words[idx + 1] if idx + 1 < len(words) else ''
+                if prev_tok.isdigit():
+                    continue
+                if prev_tok in ('quantity', 'amount', 'limit', 'order') or next_tok.isdigit() or idx == 0:
+                    has_limit_token = True
+                    break
+            if (
+                has_limit_word
+                or has_limit_token
+                or any(phrase in err_low for phrase in self.DEFINITE_ADD_REJECT_PHRASES)
             ):
                 return BoostAddResult(outcome='definitely_rejected', metadata_json=meta_json, safe_reason=err_raw[:200])
             return BoostAddResult(outcome='unknown', metadata_json=meta_json, safe_reason=err_raw[:200])
@@ -680,7 +723,7 @@ class BoostClient:
         data = await self._read_get(token, {'action': 'status', 'order': int(external_id)})
         if not isinstance(data, dict):
             raise BoostStatusUncertain('Некорректный ответ статуса Boost')
-        returned_id = data.get('order', data.get('order_id'))
+        returned_id = next((data[k] for k in ('order', 'order_id', 'id') if data.get(k) is not None), None)
         if returned_id is not None:
             try:
                 if int(returned_id) != int(external_id):
@@ -688,13 +731,14 @@ class BoostClient:
             except (TypeError, ValueError):
                 raise BoostStatusUncertain('Некорректный ID в статусе Boost') from None
 
-        raw_status = str(data.get('status') or '').strip().lower()
+        raw_status = ' '.join(str(data.get('status') or '').split()).lower()
         status_map = {
             'pending': 'accepted',
             'awaiting': 'accepted',
             'accepted': 'accepted',
             'in progress': 'running',
             'in_progress': 'running',
+            'inprogress': 'running',
             'processing': 'running',
             'running': 'running',
             'completed': 'completed',
