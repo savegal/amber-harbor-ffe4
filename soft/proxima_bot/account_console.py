@@ -131,7 +131,7 @@ class AccountConsoleMixin:
             return
         import_row = [('↑ Загрузить аккаунты','acctimp:self','success')]
         ids = self.db.account_ids(uid)
-        last=self.db.account_import(uid,target_id=uid)
+        last=self.account_imports.get_job(uid,target_id=uid)
         history=[('▥ История импорта',f'acctimp:history:{uid}:0',None)] if last else []
         navigation=[('↶ Назад','hub:back',None),('⌂ Главная','hub:main',None)] if self.cfg.hub_mode else [HOME_BACK]
         if not ids:
@@ -177,7 +177,7 @@ class AccountConsoleMixin:
                 import_row,[('▤ Список аккаунтов','ac:list',None),('⌕ Поиск','ac:find',None)],
                 [('✓ Проверить все','check_pool',None),('◈ Прокси','proxies',None)],
                 [('▥ История импорта',f'acctimp:history:{uid}:0',None),('⇩ Экспорт','ac:export',None)],
-                [(f'Проблемные · {problems}','ac:mine:problems:0','primary')] if problems else [],
+                [(f'Проблемные · {problems}','ac:problems','primary')] if problems else [],
                 [('↻ Обновить','ac:refresh',None)],navigation))
         counts = dict.fromkeys(ACCOUNT_STATUS,0)
         matches = []
@@ -224,7 +224,8 @@ class AccountConsoleMixin:
         prefix = 'accounts_page:' if status=='all' else f'ac:mine:{status}:'
         nav = pagination(prefix,page,page+1<pages)
         body,text,rows = account_list_body(filters,cards,nav)
-        controls.append([('↻ Обновить',f'ac:refresh:{status}:{page}',None),('↶ Мои аккаунты','accounts',None)])
+        controls.append([('✓ Проверить все','check_pool',None),('↻ Обновить',f'ac:refresh:{status}:{page}',None)])
+        controls.append([('↶ Мои аккаунты','accounts',None)])
         await self.section_screen(uid,'accounts',rich+body,plain+text,keyboard(*controls),
                                   fallback_keyboard=keyboard(*rows,*controls))
 
@@ -609,7 +610,7 @@ class AccountConsoleMixin:
         back = 'accounts'
         if context.startswith('folder_'):
             back = f'ac:folder_accounts:{context[7:]}:{page}'
-        elif context!='all' or page:
+        elif not self.owner(uid) or context!='all' or page:
             back = f'ac:{"list" if self.owner(uid) else "mine"}:{context}:{page}'
         back_button = ('↶ К списку',back,None)
         if not self.can_view_account(uid,aid):
@@ -1100,10 +1101,10 @@ class AccountConsoleMixin:
                 await self.account_info(uid,aid,context=context,page=page)
             return True
         if not self.owner(uid):
-            if action in ('list','refresh') and not parts:
-                if action=='list':
+            if action in ('list','problems','refresh') and not parts:
+                if action in ('list','problems'):
                     self.clear_member_account_search(uid)
-                    await self.accounts(uid,0)
+                    await self.accounts(uid,0,'problems' if action=='problems' else 'all')
                 else:
                     await self.accounts(uid,refresh=True)
             elif action in ('mine','refresh') and len(parts)==2 and re.fullmatch(r'[0-9]{1,7}',parts[1]):

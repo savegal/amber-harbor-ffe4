@@ -8,7 +8,7 @@ from urllib.parse import unquote, urlsplit
 ENGINE_REFERENCE = re.compile(
     r"""(?:https?://)?(?:[\w-]+\.)*tokora\.(?:online|com|io|app|net)(?:[/?#][^\s<>"'\\]*)?"""
     r"""|(?:https?://)?(?:t\.me|telegram\.me)/tokora[\w-]*(?:[/?#][^\s<>"'\\]*)?"""
-    r'|(?:tg://resolve\?domain=|@|/)?tokora[\w-]*|токор[\w-]*',
+    r'|(?:tg://resolve\?domain=|@|/)?tokor[au][\w-]*|т[оа]кор[\w-]*',
     re.IGNORECASE,
 )
 INTEGRATION_TERM = re.compile(r'(?<![^\W_])(?:open[\s_-]?api|api|апи|rest)(?![^\W_])', re.IGNORECASE)
@@ -21,6 +21,23 @@ CREDENTIAL = re.compile(
     r'Bearer[ \t]+[a-z0-9_.=-]{8,})', re.IGNORECASE,
 )
 LINK_TEXT = re.compile(r"""(?:https?|socks5h?|tg)://[^\s<>"']+""",re.IGNORECASE)
+
+GROUP_WORDS = {
+    'папка': 'группа', 'папки': 'группы', 'папке': 'группе', 'папку': 'группу',
+    'папкой': 'группой', 'папкою': 'группою', 'папок': 'групп', 'папкам': 'группам',
+    'папками': 'группами', 'папках': 'группах',
+}
+GROUP_WORD = re.compile(r'\b(?:' + '|'.join(GROUP_WORDS) + r')\b', re.IGNORECASE)
+INTERNAL_BOT = re.compile(r'\b(?:tt|тт)[-‑– ]бот(?:а|у|е|ом)?\b', re.IGNORECASE)
+INTERNAL_ERROR = re.compile(r'\b(?:upstream_error|bot_proxies_check_unavailable)\b', re.IGNORECASE)
+
+
+def _group_word(match: re.Match) -> str:
+    word = match.group()
+    group = GROUP_WORDS[word.lower()]
+    if word.isupper():
+        return group.upper()
+    return group.capitalize() if word[0].isupper() else group
 
 
 def hidden_link(url: str) -> bool:
@@ -39,6 +56,9 @@ def neutral_text(text: str) -> str:
     def plain(part):
         part=CREDENTIAL.sub('[ключ скрыт]',part)
         part=ENGINE_REFERENCE.sub('сервис',part)
+        part=GROUP_WORD.sub(_group_word,part)
+        part=INTERNAL_BOT.sub('Proxima Soft',part)
+        part=INTERNAL_ERROR.sub('операция недоступна',part)
         part=SERVICE_ROUTE.sub('служебный адрес',part)
         part=SERVICE_COMMAND.sub('служебная команда',part)
         part=SERVICE_CODE.sub('настройки доступа',part)
@@ -127,6 +147,9 @@ def _neutral_keyboard(markup: dict) -> dict:
                     buttons.append(neutral_text(button) if isinstance(button,str) else button)
                     continue
                 if isinstance(button.get('url'),str) and hidden_link(button['url']):
+                    continue
+                if any(isinstance(target,dict) and isinstance(target.get('url'),str) and hidden_link(target['url'])
+                       for target in (button.get('login_url'),button.get('web_app'))):
                     continue
                 copy={**button}
                 if isinstance(button.get('text'),str):

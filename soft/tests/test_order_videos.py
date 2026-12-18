@@ -4,7 +4,7 @@ import json
 import pytest
 
 from proxima_bot.extended import order_video_links, public_video_link
-from test_extended import new_app
+from test_extended import approved_order_data, button_callback, new_app
 
 
 VIDEO='7420000000000000000'
@@ -85,7 +85,7 @@ def test_originals_paginate_all_targets_and_deduplicate():
             assert 'videos:'+tid+':1' in str(app.tg.out[-1][2])
             await app.callback(7,{'data':'videos:'+tid+':1'})
             text=app.tg.out[-1][1]
-            assert text.count('<a href=')==10 and 'Открыть видео 11' in text
+            assert text.count('<a href=')==10 and '11. <a href=' in text
             assert ids[0] not in text and ids[10] in text
             await app.callback(7,{'data':'videos:'+tid+':9999999'})
             assert app.tg.out[-1][1].count('<a href=')==5 and 'стр. 3' in app.tg.out[-1][1]
@@ -95,33 +95,33 @@ def test_originals_paginate_all_targets_and_deduplicate():
 
 
 @pytest.mark.parametrize('source_key',['sourceJob','likeSourceJob'])
-def test_source_orders_open_videos_of_the_original_job(source_key):
+def test_source_orders_do_not_show_found_videos_as_submitted_links(source_key):
     async def run():
         app=new_app()
         async def task(tid):
-            assert tid=='source'
-            return {'id':tid,'awemes':[{'awemeId':VIDEO}]}
+            pytest.fail(f'Unexpected remote lookup for input links: {tid}')
         app.api.task=task
         try:
             tid=queue(app,'publish',{source_key:'source'})
             await app.order_videos(7,tid)
-            assert LINK in app.tg.out[-1][1]
+            assert 'ссылки не добавляли' in app.tg.out[-1][1]
         finally:
             app.db.close()
     asyncio.run(run())
 
 
-def test_running_local_order_recovers_original_from_remote_snapshot():
+def test_running_local_order_without_input_keeps_results_action():
     async def run():
         app=new_app()
         async def task(tid):
-            return {'id':tid,'awemes':[{'awemeId':VIDEO}]}
+            pytest.fail(f'Unexpected remote lookup for input links: {tid}')
         app.api.task=task
         try:
             tid=queue(app,'publish',{})
-            app.db.transition(tid,'running',upstream_id='remote')
+            app.db.transition(tid,'running',upstream_id='remote',snapshot={'awemes':[{'awemeId':VIDEO}]})
             await app.order_videos(7,tid)
-            assert LINK in app.tg.out[-1][1]
+            assert LINK not in app.tg.out[-1][1]
+            assert 'entries:'+tid in str(app.tg.out[-1][2])
         finally:
             app.db.close()
     asyncio.run(run())
@@ -149,7 +149,7 @@ def test_collection_summary_contains_openable_videos_in_both_message_formats():
     asyncio.run(run())
 
 
-def test_short_link_order_is_not_duplicated_beside_resolved_snapshot_id():
+def test_short_link_order_keeps_the_submitted_link_after_launch():
     async def run():
         app=new_app()
         short='https://vt.tiktok.com/ZSGj5C2Py/'
@@ -160,13 +160,59 @@ def test_short_link_order_is_not_duplicated_beside_resolved_snapshot_id():
             await app.callback(7,{'data':'videos:'+tid})
             body=app.tg.out[-1][1]
             assert 'Всего · 1' in body
-            assert body.count('<a href=')==1 and LINK in body and short not in body
+            assert body.count('<a href=')==1 and LINK not in body and f'>{short}</a>' in body
             assert app.owner_order_video_links(app.db.task(tid))==[LINK]
-            # Even if a legacy task lacks launch_payload_json, resolved snapshot IDs suppress unresolved short links.
+            # Older orders can still show the original short link when the queued payload kept it.
             legacy=queue(app,'publish',{'awemeIds':[short]})
             app.db.transition(legacy,'running',upstream_id='remote-legacy',snapshot={'id':'remote-legacy','awemes':[{'awemeId':VIDEO,'url':short}]})
             await app.callback(7,{'data':'videos:'+legacy})
             assert 'Всего · 1' in app.tg.out[-1][1] and app.tg.out[-1][1].count('<a href=')==1
+            assert f'>{short}</a>' in app.tg.out[-1][1]
+        finally:
+            app.db.close()
+    asyncio.run(run())
+
+
+def test_queued_wizard_preserves_full_links_separately_from_execution_ids():
+    async def run():
+        app=new_app()
+        raw=f'https://www.tiktok.com/@creator/video/{VIDEO}'
+        try:
+            app.save_wizard_step(7,'publish','review',approved_order_data(app,7,'publish',{
+                'name':'Видео заказа','videos':[raw],'comments':['Комментарий'],'replies':[],
+            }))
+            await app.show_wizard(7)
+            await app.callback(7,{'data':button_callback(app,'wiz:submit:')})
+            task,=app.db.recent_tasks(7)
+            payload=json.loads(task['payload_json'])
+            assert payload['awemeIds']==[VIDEO] and payload['submittedTargets']['awemeIds']==[raw]
+            for uid in (7,99):
+                await app.order_videos(uid,task['task_id'])
+                assert f'<a href="{raw}">{raw}</a>' in app.tg.out[-1][1]
+        finally:
+            app.db.close()
+    asyncio.run(run())
+
+
+def test_like_order_keeps_the_video_url_given_with_a_comment_id():
+    async def run():
+        app=new_app()
+        raw=f'https://www.tiktok.com/@creator/video/{VIDEO}'
+        comment_id='7430000000000000001'
+        submitted=f'{raw} {comment_id}'
+        try:
+            app.save_wizard_step(7,'commentlike','like_links',{'name':'Лайки'})
+            await app.input_draft(7,submitted)
+            data=app.db.draft(7)['data']
+            app.save_wizard_step(7,'commentlike','review',{**data,'likes':5})
+            await app.show_wizard(7)
+            await app.callback(7,{'data':button_callback(app,'wiz:submit:')})
+            task,=app.db.recent_tasks(7)
+            payload=json.loads(task['payload_json'])
+            assert payload['likeLinks']==[f'{VIDEO}:{comment_id}']
+            assert payload['submittedTargets']['likeLinks']==[submitted]
+            await app.order_videos(7,task['task_id'])
+            assert f'<a href="{raw}">{raw} · ID комментария {comment_id}</a>' in app.tg.out[-1][1]
         finally:
             app.db.close()
     asyncio.run(run())

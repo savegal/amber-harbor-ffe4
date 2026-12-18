@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from urllib.parse import quote
 import aiohttp
 from .accounts import ACCOUNT_FOLDER_ID, valid_account_query_folder, valid_task_folder
-from .message_privacy import neutral_telegram_payload
+from .message_privacy import neutral_telegram_payload, neutral_text
 from .operations import VALID_ID
 
 log = logging.getLogger(__name__)
@@ -779,6 +779,9 @@ class Telegram:
     async def _upload_attachment(self,chat_id:int,content:bytes,filename:str,kind:str,mime:str,*,
                                  caption:str='',protect_content=False)->dict:
         if not content or len(content)>20*1024*1024:raise ValueError('File too large')
+        if self.member_privacy_owner is not None and chat_id!=self.member_privacy_owner:
+            filename=neutral_text(filename)
+            caption=neutral_text(caption)
         form=aiohttp.FormData()
         form.add_field('chat_id',str(chat_id))
         form.add_field(kind,content,filename=filename,content_type=mime)

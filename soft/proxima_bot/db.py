@@ -640,9 +640,11 @@ class Store(ProxyTrafficStore):
             ORDER BY created_at,rowid LIMIT 10''',(uid,*ACTIVE_STATES))]
 
     def task(self, task_id:str, uid:int|None=None) -> dict | None:
-        r=self.conn.execute('''SELECT t.*,p.bytes proxy_bytes,p.exact proxy_exact,b.bindings AS proxy_launch_bindings
+        r=self.conn.execute('''SELECT t.*,p.bytes proxy_bytes,p.exact proxy_exact,b.bindings AS proxy_launch_bindings,
+                            h.since AS proxy_pause_since,h.elapsed AS proxy_pause_elapsed
                             FROM tasks t LEFT JOIN proxy_task_usage p USING(task_id)
-                            LEFT JOIN flash_lite_task_bindings b USING(task_id) WHERE t.task_id=?'''+
+                            LEFT JOIN flash_lite_task_bindings b USING(task_id)
+                            LEFT JOIN flash_lite_task_holds h USING(task_id) WHERE t.task_id=?'''+
                             (' AND t.user_id=?' if uid is not None else ''),
                             (task_id,uid) if uid is not None else (task_id,)).fetchone()
         if not r:

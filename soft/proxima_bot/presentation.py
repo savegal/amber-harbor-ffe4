@@ -189,7 +189,7 @@ def table_html(title:str,items:list[tuple[str,Any]],caption:str='')->tuple[str,s
 
 
 ERROR_LABELS={
-    'proxy_budget_exhausted':'Заказ приостановлен. Когда появится доступный трафик, бот попробует продолжить его.',
+    'proxy_budget_exhausted':'Заказ приостановлен. Время на паузе не входит в лимит выполнения. После пополнения бот попробует продолжить заказ.',
     'personal_proxy_activating':'Трафик ждёт активации. Бот перепроверит остаток автоматически.',
     'personal_proxy_required':'Заказ ждёт рабочие личные прокси. Открой «Прокси», чтобы посмотреть статус проверки.',
     'personal_proxy_checking':'Заказ ждёт подтверждения подключения или остатка трафика по прокси.',
@@ -311,7 +311,11 @@ def task_execution_phase_banner(t:dict)->str:
         return ''
     started=t.get('execution_started_at')
     if started:
-        elapsed=(max(0,now()-started))//60
+        timestamp=now()
+        paused=t.get('proxy_pause_elapsed') or 0
+        if state=='paused' and (since:=t.get('proxy_pause_since')):
+            paused+=max(0,timestamp-since)
+        elapsed=max(0,timestamp-started-paused)//60
         timing=f'Прошло {minutes_label(elapsed)} из {minutes_label(limit_min)}.'
     else:
         timing=f'Лимит {minutes_label(limit_min)} с запуска.'
@@ -510,7 +514,8 @@ def task_metrics(t:dict,*,queue_paused:bool=False)->list[tuple[str,str]]:
                 rows.append(('Этап',stage_label))
             if stage_label!='Публикации начались' and t.get('kind') in PUBLICATION_KINDS and snapshot_publication_started(snapshot):
                 rows.append(('Статус публикаций','Публикации начались'))
-        rows.append(('Лимит времени',f'{minutes_label(limit_min)} с запуска'))
+        suffix=' выполнения' if t.get('proxy_pause_since') or t.get('proxy_pause_elapsed') else ' с запуска'
+        rows.append(('Лимит времени',minutes_label(limit_min)+suffix))
     unit={'fetch':'Видео обработано','usernames':'Видео обработано','feedwarm':'Обработано',
           'check':'Аккаунтов обработано','import':'Записей обработано'}.get(t.get('kind'),'Действий обработано')
     rows.append((unit,task_progress(snapshot)))

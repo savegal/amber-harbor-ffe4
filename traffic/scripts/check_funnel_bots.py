@@ -47,6 +47,7 @@ from funnel_service import change_status, check_route_status, default_config, re
 from hub_features import disabled_feature_for_callback
 from notifier_control import encrypt_token
 from offer_tool_links import assignment, provision
+from rich_ui import EditRichMessage
 from traffic_link_policy import (
     RESTRICTED, access, allows_input, clean_saved_settings, clean_snapshot, known_urls,
     snapshot_references, store_subscriptions,
@@ -80,11 +81,21 @@ async def click_hub_funnel():
             super().__init__()
             self.calls = []
             self.panels = {}
+            self.rich_enabled = False
 
         async def make_request(self, bot, method, timeout=None):
             self.calls.append(method)
             if isinstance(method, (AnswerCallbackQuery, DeleteMessage)):
                 return True
+            if isinstance(method, EditRichMessage):
+                if not self.rich_enabled:
+                    raise TelegramBadRequest(method=method, message="Rich view is unavailable")
+                reply = Message.model_validate({
+                    "message_id": method.message_id, "date": 1, "chat": {"id": method.chat_id, "type": "private"},
+                    "rich_message": {"blocks": []}, "reply_markup": method.reply_markup,
+                })
+                self.panels[method.chat_id] = reply
+                return reply
             if isinstance(method, (EditMessageText, SendMessage)):
                 reply = Message.model_validate({
                     "message_id": method.message_id if isinstance(method, EditMessageText) else 500 + len(self.calls),
@@ -154,8 +165,23 @@ async def click_hub_funnel():
             assert s.get(FunnelBot, candidate_id).ciphertext != token
         await press(worker_tg_id, "fb:pause:")
         assert "на паузе" in api.panels[worker_tg_id].text
-        await press(worker_tg_id, "fb:stats")
-        assert "Статистика воронки" in api.panels[worker_tg_id].text
+        metrics = {
+            "Запустили": [1286, 1526, 1526], "Продолжили": [546, 702, 702],
+            "Завершили этапы": [130, 168, 168], "Получили напоминание": [422, 462, 462],
+            "Заявки по показанной ссылке": [688, 885, 885], "Подписчики сейчас": [0, 0, 0],
+        }
+        with patch("funnel_hub_ui.report", return_value=metrics):
+            await press(worker_tg_id, "fb:stats")
+            fallback = api.panels[worker_tg_id].text
+            assert "Статистика воронки" in fallback and "688 / 885 / 885" in fallback
+            api.rich_enabled = True
+            await event(worker_tg_id, route="fb:stats")
+            panel = api.calls[-1].rich_message["html"]
+            assert panel.count("<table ") == 2
+            assert all(f"<th>{period}</th>" in panel for period in ("Сегодня", "7 дней", "Всё время"))
+            assert "1\u00a0286" in panel and "<td>Заявки</td>" in panel and "Подписчики сейчас" not in panel
+            await press(worker_tg_id, "fb:days:7")
+            assert "По дням" in api.panels[worker_tg_id].text
 
         await event(worker_tg_id, route="afb:home")
         assert api.calls[-1].show_alert and api.calls[-1].text == "Доступ владельца."

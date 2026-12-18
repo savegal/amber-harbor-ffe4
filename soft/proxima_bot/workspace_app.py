@@ -85,6 +85,7 @@ class CabinetTelegram(Telegram):
         self.registry = registry
         self.workspace = workspace
         self.owner_id = owner_id
+        self.member_privacy_owner = owner_id
         self.hub_mode = hub_mode
 
     async def call(self, method: str, data: dict, *, timeout: int = 25, photo:bytes|None=None):
@@ -108,12 +109,6 @@ class CabinetTelegram(Telegram):
                 if screen is not None and screen["chat_id"] == chat_id:
                     screen["message_id"] = message_id
         return result
-
-    async def attachment(self,chat_id:int,content:bytes,filename:str='export.txt',caption:str='',*,protect_content=False)->dict:
-        if chat_id!=self.owner_id:
-            filename=neutral_text(filename)
-            caption=neutral_text(caption)
-        return await super().attachment(chat_id,content,filename,caption,protect_content=protect_content)
 
     def scope_buttons(self, data: dict) -> dict:
         def scoped(callback: str, label: str) -> str:
@@ -237,6 +232,8 @@ class WorkspaceApp:
         app.flash_order_traffic = partial(self.flash_order_traffic, workspace_id)
         app.flash_personal_count = self.flash_personal_count
         app.flash_personal_target = partial(self.flash_personal_target, workspace_id)
+        app.flash_personal_targets = self.flash_personal_targets
+        app.flash_target_name = self.flash_target_name
         app.flash_verify_target = partial(self.flash_verify_target, workspace_id)
         app.bot_admission = None if self.cfg.hub_mode else self.admission
         app.cabinet_name = workspace['name']
@@ -724,8 +721,15 @@ class WorkspaceApp:
                    for wid,cabinet in self.cabinets.items())
 
     def flash_personal_target(self, source, uid):
-        options = [wid for wid in self.cabinets if self.can_open_proxy_workspace(uid, wid, 'personal')]
+        options = list(self.flash_personal_targets(uid))
         return source if source in options else options[0] if len(options)==1 else None
+
+    def flash_target_name(self,workspace):
+        record=self.registry.workspace(workspace) if workspace else None
+        return record['name'] if record else 'Личный кабинет'
+
+    def flash_personal_targets(self,uid):
+        return {wid:self.flash_target_name(wid) for wid in self.cabinets if self.can_open_proxy_workspace(uid,wid,'personal')}
 
     async def flash_verify_target(self, source, uid):
         target = self.flash_personal_target(source, uid)
@@ -734,6 +738,7 @@ class WorkspaceApp:
         await personal_proxy_inventory(self.cabinets[target].api)
         if not self.can_open_proxy_workspace(uid, target, 'personal'):
             raise ValueError('Personal proxy workspace unavailable.')
+        return target
 
     async def run_flash_lite(self, source):
         while True:
@@ -759,11 +764,12 @@ class WorkspaceApp:
                     db.execute("UPDATE flash_lite_delivery SET stage='review',reason='review',retry_at=? WHERE client_id=?",
                                (now()+300, client_id))
                     continue
-                uid, plan, target = order['user_id'], order['plan_id'], order['lite_target']
-                if not target:
-                    target = self.flash_personal_target(source, uid)
-                stage, reason, delay = 'setup', 'pool', 60
-                if target and self.can_open_proxy_workspace(uid, target, 'personal'):
+                uid, plan = order['user_id'], order['plan_id']
+                assigned=order['flash_target']
+                delivery=order['lite_target']
+                target=assigned or delivery
+                stage, reason, delay = 'setup', 'target_unavailable' if target else 'target_unassigned', 60
+                if target and (not delivery or delivery==target) and self.can_open_proxy_workspace(uid, target, 'personal'):
                     db.execute('UPDATE flash_lite_delivery SET target=? WHERE client_id=?', (target, client_id))
                     stage, reason = 'checking', 'supplier'
                     personal = self.cabinets[target].app.flash_lite

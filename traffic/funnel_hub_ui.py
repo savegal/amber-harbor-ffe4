@@ -21,8 +21,10 @@ from offer_tool_links import (
     FUNNEL, GLOBAL_KEY, REPLY, TRANSITION, active_links, active_slots, assignment,
     globally_enabled, link_permissions, live_bot, valid_link, worker_enabled,
 )
+from recruitment_presentation import compact_table
+from rich_ui import RichPanel
 from telegram_client import create_telegram_bot
-from utils import edit_panel
+from utils import edit_panel, fmt_count
 
 WARNING = (
     "⚠️ <b>СОЗДАВАЙТЕ БОТА В @BotFather С ОТДЕЛЬНОГО ТЕХНИЧЕСКОГО АККАУНТА.</b>\n"
@@ -66,6 +68,29 @@ def profile_status(s, worker_id: int | None):
     return _status(funnel, live_bot(s, funnel))
 
 
+def funnel_stats_panel(metrics):
+    title = "▤ Статистика воронки"
+    periods = ("Сегодня", "7 дней", "Всё время")
+    activity = [(label, *map(fmt_count, metrics[label])) for label in (
+        "Запустили", "Продолжили", "Завершили этапы", "Получили напоминание",
+    )]
+    results = [("Заявки", *map(fmt_count, metrics["Заявки по показанной ссылке"]))]
+    results.extend((label, *map(fmt_count, values)) for label, values in metrics.items()
+                   if label.startswith("Подписчики") and any(values))
+    period_note = "Периоды считаются по времени Киева."
+    note = "Учитываем заявки, поданные по той же ссылке после её показа в воронке."
+    fallback = [f"<b>{title}</b>", f"{' / '.join(periods)} · время Киева"]
+    rich = [f"<h2>{title}</h2>", f"<p>{period_note}</p>"]
+    for heading, rows in (("Действия в воронке", activity), ("Результаты по показанным ссылкам", results)):
+        fallback.extend(("", f"<b>{heading}</b>", *(
+            f"{label} · <b>{' / '.join(values)}</b>" for label, *values in rows
+        )))
+        rich.extend((f"<h3>{heading}</h3>", compact_table(("Показатель", *periods), rows)))
+    fallback.extend(("", note))
+    rich.append(f"<footer>{note}</footer>")
+    return RichPanel("\n".join(fallback), "".join(rich))
+
+
 def worker_card(tg_id, action):
     with session() as s:
         worker = s.scalar(select(Worker).where(Worker.tg_id == tg_id))
@@ -92,14 +117,9 @@ def worker_card(tg_id, action):
                 (("Отвязать", f"fb:detach:{funnel.generation}", "danger"),), card_back,
             )
         if action == "stats":
-            metrics = report(s, worker.id)
-            rows = ["<b>▤ Статистика воронки</b>", "", "Сегодня / 7 дней / Всего · время Киева", ""]
-            rows += [f"{label} · <b>{' / '.join(map(str, values))}</b>"
-                     for label, values in metrics.items() if not label.startswith("Подписчики") or any(values)]
-            rows += ["", "Заявки учитываются после показа той же ссылки. Выплаты и начисления доступны в разделе «Моя статистика»."]
-            return worker, "\n".join(rows), buttons(
+            return worker, funnel_stats_panel(report(s, worker.id)), buttons(
                 (("По дням", "fb:days:7"), ("По офферам", "fb:breakdown:0")),
-                (("▤ Моя статистика", "my_stats"),), card_back)
+                (("₽ Выплаты и начисления", "my_stats"),), card_back)
         if action.startswith("days:"):
             length = int(action.split(":")[1])
             rows = ["<b>▤ По дням · время Киева</b>", "", "Дата · запуски / заявки", ""]

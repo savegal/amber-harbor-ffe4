@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+from hashlib import sha256
 from ipaddress import IPv4Address
 import os
 from pathlib import Path
@@ -143,7 +144,10 @@ def _resolve_python(explicit_env_name: str, default_path: Path, component_name: 
 
     venv_dir = setup_dir / ".venv"
     setup_pending = venv_dir / ".proxima-setup-pending"
-    if default_path.is_file() and not setup_pending.exists():
+    requirements_stamp = venv_dir / ".proxima-requirements-sha256"
+    requirements_hash = sha256((setup_dir / "requirements.txt").read_bytes()).hexdigest()
+    valid_python = False
+    if default_path.is_file():
         try:
             probe = subprocess.run(
                 [str(default_path), "-c", "import sys; sys.exit(sys.version_info < (3, 12))"],
@@ -152,19 +156,23 @@ def _resolve_python(explicit_env_name: str, default_path: Path, component_name: 
         except (OSError, subprocess.TimeoutExpired):
             pass
         else:
-            if probe.returncode == 0:
+            valid_python = probe.returncode == 0
+            if valid_python and not setup_pending.exists() and requirements_stamp.is_file() and (
+                    requirements_stamp.read_bytes().strip() == requirements_hash.encode("ascii")):
                 return default_path.resolve()
 
-    if sys.version_info < (3, 12):
+    if not valid_python and sys.version_info < (3, 12):
         raise RuntimeError("Для создания локальных окружений установите Python 3.12 или новее.")
     venv_dir.mkdir(parents=True, exist_ok=True)
     setup_pending.touch()
     _log("local", f"Готовлю окружение {component_name} и устанавливаю зависимости из requirements.txt…")
     try:
-        subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], cwd=setup_dir, check=True)
+        if not valid_python:
+            subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], cwd=setup_dir, check=True)
         subprocess.run(
             [str(default_path), "-m", "pip", "install", "-r", "requirements.txt"], cwd=setup_dir, check=True,
         )
+        requirements_stamp.write_text(requirements_hash+"\n",encoding="ascii")
     except (OSError, subprocess.CalledProcessError) as exc:
         raise RuntimeError(f"Не удалось подготовить Python-окружение {component_name}: {exc}") from exc
     setup_pending.unlink()

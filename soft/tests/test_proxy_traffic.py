@@ -114,9 +114,14 @@ def test_proxy_quota_gates_claim_and_skips_member_until_top_up():
 
 
 @pytest.mark.parametrize('pause_response_lost',[False,True])
-def test_running_order_pauses_at_confirmed_traffic_limit_and_resumes_after_credit(pause_response_lost):
+def test_running_order_pauses_at_confirmed_traffic_limit_and_resumes_after_credit(pause_response_lost,monkeypatch):
     from test_worker import FakeTokora
     from proxima_bot.api import ApiError
+    from proxima_bot import worker as worker_module
+    from proxima_bot.db import task_execution_limit_seconds
+    clock=[now()]
+    monkeypatch.setattr(db_module,'now',lambda:clock[0])
+    monkeypatch.setattr(worker_module,'now',lambda:clock[0])
 
     class Provider(FakeTokora):
         actions=[]
@@ -143,10 +148,13 @@ def test_running_order_pauses_at_confirmed_traffic_limit_and_resumes_after_credi
             await worker.refresh_job(db.task(task_id))
             if pause_response_lost:
                 assert db.task(task_id)['state']=='running' and db.task(task_id)['error_code']==PROXY_BUDGET_HOLD
-                worker.status_retry_at.clear()
+                clock[0]+=task_execution_limit_seconds(db.task(task_id))+60
+                worker=Worker(db,api,app.tg,app.cfg)
                 await worker.refresh_job(db.task(task_id))
             assert (db.task(task_id)['state'],db.task(task_id)['error_code'])==('paused',PROXY_BUDGET_HOLD)
             assert db.proxy_overview(7)['excess']==300_000_000
+            clock[0]+=task_execution_limit_seconds(db.task(task_id))+60
+            worker=Worker(db,api,app.tg,app.cfg)
             await worker.refresh_job(db.task(task_id))
             assert api.actions==['pause']
             db.grant_proxy_bytes(7,GB)
@@ -156,6 +164,9 @@ def test_running_order_pauses_at_confirmed_traffic_limit_and_resumes_after_credi
             db.set_dispatch_paused(False)
             await worker.refresh_job(db.task(task_id))
             assert db.task(task_id)['state']=='running' and api.actions==['pause','resume']
+            assert db.proxy_budget_timing(task_id)['elapsed']>60 and db.proxy_budget_timing(task_id)['since']==0
+            await worker.refresh_job(db.task(task_id))
+            assert db.task(task_id)['state']=='running'
             assert db.proxy_overview(7)['credit']==GB
 
     asyncio.run(run())
@@ -382,8 +393,8 @@ def test_monthly_traffic_distinguishes_missing_reports_from_measured_zero():
             await app.callback(7,{'data':'traffic'})
             first_view=app.tg.out[-1][1]
             assert 'Подтверждённый расход · <b>Нет замеров' in first_view and 'без данных 1' in first_view
-            assert 'учтены замеры по заказам, запущенным через бота' in first_view
-            assert 'остаток у продавца прокси' in first_view
+            assert 'расход прокси по заказам Proxima' in first_view
+            assert 'Остаток пакетов смотри в разделе «Прокси»' in first_view
             assert app.db.transition(second,'completed',upstream_id='zero',snapshot={'proxyBytes':0})
             await app.callback(7,{'data':'traffic'})
             second_view=app.tg.out[-1][1]

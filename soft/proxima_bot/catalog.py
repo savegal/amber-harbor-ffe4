@@ -504,6 +504,7 @@ async def build_payload(api,mode:str,data:dict,account_ids:list[str],*,defer_res
     if not account_ids:raise ValueError('Нет назначенных аккаунтов')
     options=order_settings(mode,data)
     assets={'accountIds':account_ids}
+    submitted_targets={}
     payload={'kind':MODE_KIND[mode],'name':data['name'],'assets':assets,
              **task_photo_fields(mode,data)}
     if mode in ('publish','reply_links','keyword_reply'):
@@ -523,15 +524,17 @@ async def build_payload(api,mode:str,data:dict,account_ids:list[str],*,defer_res
         if mode=='keyword_reply' and not data.get('videos'):
             raise ValueError('Добавь видео, под которыми нужно искать комментарии по фразам.')
         ids=[]
-        targets = data.get('videos')
-        for t in (validate_username_targets(targets) if mode=='usernames' else validate_targets(targets)):
+        targets = (validate_username_targets if mode=='usernames' else validate_targets)(data.get('videos'))
+        for t in targets:
             match=VIDEO_ID.search(urlsplit(t).path)
             vid=t if VALID_LONG_ID.fullmatch(t) else (match.group(1) if match else t if defer_resolution else await api.resolve(t))
             if vid not in ids:ids.append(vid)
         payload['awemeIds']=ids
+        submitted_targets['awemeIds']=targets
     if mode=='reply_links':
         links=validate_reply_links(data['reply_links'])
         payload['replyLinks']=links if defer_resolution else await resolve_reply_targets(api,links)
+        submitted_targets['replyLinks']=links
     if mode=='commentlike':
         likes=data['likes']
         if type(likes) is not int or not 1<=likes<=100:raise ValueError('Укажи 1–100 лайков.')
@@ -539,6 +542,7 @@ async def build_payload(api,mode:str,data:dict,account_ids:list[str],*,defer_res
             payload['commentTargets']=validate_comment_targets(data['like_links'])
         else:
             payload['likeLinks']=validate_like_links(data['like_links'])
+            submitted_targets['likeLinks']=data.get('like_links_input') or data['like_links']
         payload['likesPerComment']=likes
     if mode=='keyword_reply':
         keywords=data.get('keywords')
@@ -552,5 +556,8 @@ async def build_payload(api,mode:str,data:dict,account_ids:list[str],*,defer_res
     if mode=='feedwarm':payload['feedWarm']=video_search_settings(data.get('warm_json'),account_count=len(account_ids))
     options.update(delaySeconds=DEFAULT_ACCOUNT_DELAY,uniqueText=False)
     payload['settings']=options
+    submitted_targets={key:values for key,values in submitted_targets.items() if values!=payload[key]}
+    if defer_resolution and submitted_targets:
+        payload['submittedTargets']=submitted_targets
     # Texts are sent verbatim; AI rewriting is disabled by the order policy.
     return payload

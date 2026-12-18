@@ -43,6 +43,9 @@ def test_member_filters_search_and_card_return_are_scoped_to_assigned_accounts()
             assert 'Сессия истекла</td><td>12' in app.tg.out[-1][1]
             await click('ac:list')
             assert 'Истёкшие · 12' in app.tg.out[-1][1] and 'Только веб · 1' in app.tg.out[-1][1]
+            await click('ac:member:')
+            await click('ac:mine:all:0')
+            assert 'Страница 1 из 2' in app.tg.out[-1][1]
             await click('ac:mine:expired:0')
             await click('ac:mine:expired:1')
             await click('ac:member:')
@@ -54,6 +57,11 @@ def test_member_filters_search_and_card_return_are_scoped_to_assigned_accounts()
             await click('ac:reset')
             await click('ac:mine:web_only:0')
             assert '@web_user' in app.tg.out[-1][1]
+            await click('ac:find')
+            await app.input_draft(7,'@web_user')
+            await click('accounts')
+            await click('ac:problems')
+            assert 'Проблемные · 12' in app.tg.out[-1][1] and '@example_0' in app.tg.out[-1][1]
             assert 'example_foreign' not in str(app.tg.out) and 'private-' not in str(app.tg.out)
         finally:
             app.db.close()

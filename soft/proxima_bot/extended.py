@@ -202,11 +202,12 @@ def public_comment_query(name:str,value:str)->bool:
     return bool(re.fullmatch(rb'[0-9]{10,30}',decoded))
 
 
-def public_result_link(value)->str:
-    if not isinstance(value,str) or len(value)>1000 or not is_tiktok_url(value):
+def public_result_link(value, *, submitted:bool=False)->str:
+    limit=MAX_REPLY_LINK_LENGTH if submitted else 1000
+    if not isinstance(value,str) or len(value)>limit or not is_tiktok_url(value):
         return ''
     url=urlsplit(value)
-    if url.scheme!='https':return ''
+    if url.scheme!='https' and not submitted:return ''
     query=[(name,item) for name,item in parse_qsl(url.query) if public_comment_query(name,item)]
     return urlunsplit((url.scheme,url.netloc,url.path,urlencode(query),''))
 
@@ -226,6 +227,29 @@ def public_video_link(value)->str:
     match=re.search(r'/video/([0-9]{1,30})(?:/|$)',urlsplit(link).path)
     if match:return 'https://www.tiktok.com/share/video/'+match.group(1)
     return link
+
+
+def submitted_order_links(payload:dict)->list[tuple[str,str]]:
+    saved=payload.get('submittedTargets')
+    saved=saved if isinstance(saved,dict) else {}
+    links=[]
+    for key in ('awemeIds','replyLinks','likeLinks'):
+        values=saved.get(key,payload.get(key))
+        if not isinstance(values,list):
+            continue
+        for value in values:
+            if not isinstance(value,str):
+                continue
+            link=public_result_link(value,submitted=True)
+            if link:
+                links.append((link,link))
+                continue
+            parts=value.rsplit(maxsplit=1)
+            if len(parts)==2 and public_result_id(parts[1]) and (link:=public_result_link(parts[0],submitted=True)):
+                links.append((f'{link} · ID комментария {parts[1]}',link))
+            elif link:=public_video_link(value):
+                links.append((value,link))
+    return list(dict.fromkeys(links))
 
 
 def order_video_links(*sources:dict)->list[str]:
@@ -458,6 +482,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             self.likes_ui.clear_ephemeral_inputs(uid)
         draft=self.db.draft(uid)
         if draft and draft['mode']!='suspended_order' and not self._is_suspendable_draft(draft):
+            if draft['mode']=='account_import':
+                self.account_imports.clear_preview(uid)
             self.db.clear_draft(uid)
             draft=self.db.draft(uid)
         if self._is_suspendable_draft(draft):
@@ -1522,7 +1548,9 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             elif step=='reply_links':
                 data[step]=validate_reply_links(text.splitlines())
             elif step=='like_links':
-                data[step]=validate_like_links(limited_lines(text,300,700))
+                links=limited_lines(text,300,700)
+                data[step]=validate_like_links(links)
+                data['like_links_input']=links
                 data.pop('collected_targets_truncated',None)
             elif step=='keywords':data[step]=limited_lines(text,100,100)
             elif step=='likes':
@@ -2420,9 +2448,10 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         name='Повтор · '+task['display_name'].removeprefix('Повтор · ')[:51]
         data=template_values({'mode':mode,'name':name,'payload':json.dumps({'job':job})})
         data.update(retry_order_id=tid,auto_name=True)
+        submitted=job.get('submittedTargets') or {}
         for key,field in (('awemeIds','videos'),('replyLinks','reply_links'),
                           ('likeLinks','like_links'),('commentTargets','like_links')):
-            if job.get(key):data[field]=job[key]
+            if job.get(key):data[field]=submitted.get(key,job[key])
         if mode=='fetch':
             count=(job.get('settings') or {}).get('fetchCount')
             if type(count) is int and 1<=count<=1000:
@@ -2455,8 +2484,9 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if mode in COMMENT_TEMPLATE_MODES:
             data={'name':name[:60],'auto_name':True}
             if not replace_targets:
+                submitted=job.get('submittedTargets') or {}
                 for field,key in (('videos','awemeIds'),('reply_links','replyLinks')):
-                    if job.get(key):data[field]=job[key]
+                    if job.get(key):data[field]=submitted.get(key,job[key])
             if mode=='keyword_reply' and (job.get('settings') or {}).get('fetchKeywords'):
                 data['keywords']=job['settings']['fetchKeywords']
             if reuse_images and valid_order_images(photos:=job.get('orderPhotos')):
@@ -2988,41 +3018,28 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             task=await self.result_order(uid,tid)
             if not task:return await self.say(uid,'Заказ не найден.')
             back=[('↶ К заказу',self.result_callback(uid,task,'task'),None)]
-            payload=json.loads(task.get('payload_json') or '{}')
-            launch_payload=json.loads(task.get('launch_payload_json') or '{}')
+            local=task
             if task.get('workspace'):
-                local=self.db.conn.execute('SELECT payload_json,launch_payload_json FROM tasks WHERE upstream_id=?',(tid,)).fetchone()
-                if local:
-                    payload=json.loads(local['payload_json'] or '{}')
-                    launch_payload=json.loads(local['launch_payload_json'] or '{}')
-            snapshot=json.loads(task.get('snapshot_json') or '{}')
-            effective_payload=_payload_for_video_links(snapshot,payload,launch_payload)
-            links=order_video_links(snapshot,effective_payload)
-            if not links and task.get('upstream_id') and not task.get('workspace'):
-                snapshot=await self.api.task(task['upstream_id'])
-                if snapshot.get('id')!=task['upstream_id']:raise ApiError('invalid_response')
-                effective_payload=_payload_for_video_links(snapshot,payload,launch_payload)
-                links=order_video_links(snapshot,effective_payload)
-            if not links:
-                source=payload.get('sourceJob') or payload.get('likeSourceJob') or snapshot.get('sourceJob') or snapshot.get('likeSourceJob')
-                if isinstance(source,str) and SAFE_ID.fullmatch(source):
-                    original=await self.api.task(source)
-                    if original.get('id')!=source:raise ApiError('invalid_response')
-                    links=order_video_links(original)
-            if not links and task['kind']=='fetch' and task.get('upstream_id'):
-                result=await self.api.call('GET','/v1/tasks/'+pth_id(task['upstream_id'])+'/collected/videos')
-                links=order_video_links({'awemes':result.get('items') or []})
+                local_order=task.get('local_order')
+                local=self.db.task(local_order['task_id']) if local_order else None
+            if local:
+                links=submitted_order_links(json.loads(local.get('payload_json') or '{}'))
+            else:
+                snapshot=json.loads(task.get('snapshot_json') or '{}')
+                links=[(link,link) for link in order_video_links(snapshot)]
             size=10
-            page=max(0,min(page,(len(links)-1)//size))
+            page=min(max(0,page),max(0,(len(links)-1)//size))
             text='<b>▷ Видео заказа</b>\n'+h(task['display_name'])+'\n\n'
             if links:
-                text+=f'Всего · {len(links)} · стр. {page+1}\n\n'
-                text+='\n'.join(f'<a href="{h(link)}">↗ Открыть видео {index}</a>'
-                                for index,link in enumerate(links[page*size:(page+1)*size],page*size+1))
+                label='Ссылки и ID из заказа' if local else 'Ссылки из кабинета'
+                text+=f'<b>{label}</b> · Всего · {len(links)} · стр. {page+1}\n\n'
+                text+='\n'.join(f'{index}. <a href="{h(link)}">{h(label[:170]+("…" if len(label)>170 else ""))}</a>'
+                                for index,(label,link) in enumerate(links[page*size:(page+1)*size],page*size+1))
             else:
-                text+='Ссылок на видео пока нет. Если заказ ищет видео во время выполнения, открой «Результаты» после их появления.'
+                text+='Для этого заказа ссылки не добавляли.' if local else 'Ссылок на видео пока нет.'
+            actions=[('▤ Результаты','entries:'+tid,None)] if not links and task.get('upstream_id') else []
             await self.say(uid,text,markup(pagination('videos:'+tid+':',page,len(links)>(page+1)*size),
-                [('↻ Обновить','videos:'+tid+':'+str(page),None)],back))
+                actions,back))
         except ApiError as exc:
             await self.say(uid,self.account_error_message(uid,exc),markup(
                 [('↻ Повторить','videos:'+tid+':'+str(page),None)]))

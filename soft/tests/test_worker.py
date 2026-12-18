@@ -52,11 +52,15 @@ def test_worker_dispatch_and_completion():
     async def run():
         cfg=Config('fake','fake',99,dispatch_enabled=True)
         db=Store(':memory:');db.assign(1,'acc1');db.grant(1,30)
-        tid=db.queue_task(1,'Run','publish',{'assets':{'accountIds':['acc1']},'awemeIds':['7420000000000000000']})
+        submitted={'awemeIds':['https://www.tiktok.com/@author/video/7420000000000000000']}
+        tid=db.queue_task(1,'Run','publish',{'assets':{'accountIds':['acc1']},'awemeIds':['7420000000000000000'],
+                                           'submittedTargets':submitted})
         api=FakeTokora();tg=FakeTelegram();worker=Worker(db,api,tg,cfg)
         await worker.tick()
         assert db.task(tid)['state']=='running'
         assert len(api.started)==1
+        assert 'submittedTargets' not in api.started[0]
+        assert json.loads(db.task(tid)['payload_json'])['submittedTargets']==submitted
         api.final['job1']={'id':'job1','state':'completed','published':3,'finishedAt':FINISHED_AT}
         await worker.tick()
         assert db.task(tid)['state']=='completed'

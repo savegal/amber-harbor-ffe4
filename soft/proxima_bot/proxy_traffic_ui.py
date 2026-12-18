@@ -16,8 +16,7 @@ REPORT_MONTHS = (
     'Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь',
     'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь',
 )
-METERING_NOTE = ('Здесь учтены замеры по заказам, запущенным через бота. '
-                 'Общий расход и остаток у продавца прокси смотри в его кабинете.')
+METERING_NOTE = 'Здесь показан расход прокси по заказам Proxima. Остаток пакетов смотри в разделе «Прокси».'
 SOURCE_NOTE = 'В замерах по заказам расход показан общей суммой без разбивки по поставщикам прокси.'
 QUOTA_NOTE = 'Лимит действует на новые запуски. Уже начатые заказы могут его превысить. Очередь продолжится после пополнения, увеличения лимита или начала нового месяца.'
 
@@ -108,7 +107,7 @@ class ProxyTrafficMixin:
                 ('Списано из пакетов',format_proxy_bytes(stats['paid'])),('Сверх лимита и пакетов',format_proxy_bytes(stats['excess'])),
                 ('Оплачено пакетов',orders_paid),('Оплачено за трафик',amount_text(gross)+' USDT')]
             if owner:values.append(('Поступило после комиссий',amount_text(net)+' USDT'))
-            rich,plain = screen(title,values,caption=METERING_NOTE+' '+SOURCE_NOTE)
+            rich,plain = screen(title,values,caption=METERING_NOTE+' '+SOURCE_NOTE if owner else METERING_NOTE)
             return await self.tg.rich(uid,rich,plain,keyboard(
                 [('Расход по заказам',f'traffic:orders:{target}:0:prev',None)],
                 [('Этот месяц',f'traffic:member:{target}' if owner else 'traffic',None),

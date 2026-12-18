@@ -73,10 +73,35 @@ def test_interrupted_import_reports_only_unsent_row_numbers():
             app.db.conn.execute("UPDATE account_imports SET state='interrupted'")
             job=app.account_imports.get_job(7,import_id=import_id)
             assert job['summary']['created']==job['summary']['uncertain']==1
+            await app.accounts(7)
+            assert 'Добавлено 1' in app.tg.out[-1][1]
             await app.callback(7,{'data':'acctimp:remaining:'+import_id})
             assert app.tg.documents[-1][1]==b'2\n4\n'
             await app.callback(7,{'data':'acctimp:details:'+import_id})
             assert '3. Запрос мог быть отправлен' in app.tg.documents[-1][1].decode('utf-8-sig')
+        finally:
+            app.db.close()
+    asyncio.run(run())
+
+
+def test_rejected_import_has_consistent_title_and_counts_on_all_screens():
+    async def run():
+        app=new_app()
+
+        async def provider(method,path,**kwargs):
+            if path=='/v1/accounts/import/check':
+                return {'exists':False,'accountId':None,'uid':'123','hidden':False}
+            raise ApiError('invalid_cookies',400)
+
+        app.api.call=provider
+        try:
+            await app.account_imports.launch(99,99,[{'cookies':[{'name':'sid_guard','value':'fixture'}]}])
+            await app.account_imports.task
+            assert 'Аккаунты не добавлены' in app.tg.out[-1][1] and 'Отклонено · 1' in app.tg.out[-1][1]
+            await app.account_imports.show_history(99,99,0)
+            assert 'Аккаунты не добавлены' in app.tg.out[-1][1]
+            await app.account_imports.show(99,target_id=99)
+            assert 'Аккаунты не добавлены' in app.tg.out[-1][1]
         finally:
             app.db.close()
     asyncio.run(run())

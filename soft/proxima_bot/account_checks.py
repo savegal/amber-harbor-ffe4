@@ -159,6 +159,15 @@ class PoolChecks:
         route = f'adm:uaccounts:{target}' if self.app.owner(uid) else 'accounts'
         return ('↶ Аккаунты',route,None)
 
+    async def show_cooldown(self,uid:int,target:int,last:dict)->bool:
+        remaining=last['created_at']+POOL_CHECK_COOLDOWN-now()
+        if self.app.owner(uid) or remaining<=0:
+            return False
+        minutes,seconds=divmod(remaining,60)
+        await self.app.say(uid,f'До повторной проверки · {minutes:02d}:{seconds:02d}.',keyboard(
+            [('▤ Последний результат','pc:view:'+last['check_id'],None)],[self.back(uid,target)]))
+        return True
+
     async def open(self, uid: int, target: int):
         if not self.allowed(uid, target):
             return await self.app.access(uid)
@@ -168,9 +177,11 @@ class PoolChecks:
         last = self.get(uid, target=target)
         if last and last['state'] == 'running':
             return await self.show(uid, last['check_id'])
+        if last and await self.show_cooldown(uid,target,last):
+            return
         token = token_hex(6)
         self.db.save_draft(uid, 'pool_check', 'confirm', {'token':token, 'target':target, 'ids':ids})
-        caption = 'Проверим текущие сессии. Занятые аккаунты пропустим.'
+        caption = 'Проверим текущие сессии. Занятые аккаунты пропустим. Выход в главное меню отменит подтверждение.'
         rich,plain = table_html('✓ Проверка сессий пула', [('Аккаунтов',number(len(ids)))], caption)
         history = [('▤ Последний результат','pc:view:'+last['check_id'],None)] if last else []
         await self.app.tg.rich(uid,rich,plain,keyboard(
@@ -252,9 +263,8 @@ class PoolChecks:
         if self.db.account_ids(target) != ids:
             return await self.open(uid, target)
         last = self.get(uid, target=target)
-        if last and not self.app.owner(uid) and now()-last['created_at'] < POOL_CHECK_COOLDOWN:
-            return await self.app.say(uid,'Повторная проверка пула доступна через 15 минут после предыдущего запуска.',
-                                      keyboard([('▤ Последний результат','pc:view:'+last['check_id'],None)]))
+        if last and await self.show_cooldown(uid,target,last):
+            return
         if self.running_id or self.db.account_check_marker() or self.app.account_imports.running_id:
             return await self.app.say(uid,'Сейчас уже идёт проверка аккаунтов. Попробуй позже.',
                                       keyboard([self.back(uid,target)]))

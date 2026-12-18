@@ -250,24 +250,31 @@ def test_member_transport_removes_integration_details_without_touching_owner_or_
         provider_link='https://t.me/%54okora_bot'
         video='https://www.tiktok.com/@creator/video/1234567890123456789'
         token='tk_example_private_key_value'
-        body=(f'<p>OpenAPI · T&#111;kora · tasks:read · /v1/tasks · {token}</p>'
+        body=(f'<p>Папка · OpenAPI · T&#111;kora · tasks:read · /v1/tasks · {token}</p>'
+              '<p>TT-бот · upstream_error</p>'
               f'<a href="{provider_link}">Служебная справка</a> <a href="{video}">Видео</a>')
         kb={'inline_keyboard':[[{'text':'API Tokora','url':provider_link},
-                               {'text':'Открыть','callback_data':'home'}, {'text':'Видео','url':video}]]}
+                               {'text':'Настройки','web_app':{'url':'https://api.tokora.online/settings'}},
+                               {'text':'Папки','callback_data':'home'}, {'text':'Видео','url':video}]]}
         try:
             for uid in (MEMBER,OWNER):
                 await tg.send(uid,body,kb)
                 await tg.rich(uid,'<h2>АПИ</h2>'+body+button_row(('API меню','home',None)),body,kb)
-                await tg.call('sendDocument',{'chat_id':uid,'document':'saved-file','caption':'API Tokora'})
+                await tg.call('sendDocument',{'chat_id':uid,'document':'saved-file','caption':'Папка · API Токора'})
             member=[data for _,data in app.tg.calls if data.get('chat_id')==MEMBER]
             owner=[data for _,data in app.tg.calls if data.get('chat_id')==OWNER]
-            for marker in ('openapi','tokora','%54okora','tasks:read','/v1/tasks',token,'апи'):
+            for marker in ('openapi','tokora','токора','%54okora','tasks:read','/v1/tasks',token,'апи',
+                           'папка','папки','tt-бот','upstream_error'):
                 assert marker not in str(member).casefold()
-            assert all(value in str(owner) for value in ('OpenAPI','tasks:read','/v1/tasks',token,provider_link))
+            assert all(value in str(owner) for value in (
+                'Папка','OpenAPI','tasks:read','/v1/tasks',token,provider_link,'TT-бот','upstream_error',
+            ))
+            assert '<p>Группа ·' in member[0]['text']
+            assert 'Группа ·' in member[-1]['caption']
             assert f'<a href="{video}">Видео</a>' in member[0]['text']
             assert '<b>Служебная справка</b>' in member[0]['text']
             buttons=member[0]['reply_markup']['inline_keyboard'][0]
-            assert len(buttons)==2 and buttons[1]['url']==video
+            assert len(buttons)==2 and buttons[0]['text']=='Группы' and buttons[1]['url']==video
             assert app.registry.callback_route(buttons[0]['callback_data'])==('main','home')
         finally:
             await app.close()
@@ -301,6 +308,48 @@ def test_root_transport_cleans_direct_member_messages_and_keeps_owner_diagnostic
             await app.close()
             db.close()
 
+    asyncio.run(run())
+
+
+def test_uploaded_document_cleans_member_metadata_without_changing_file(monkeypatch):
+    class Form:
+        def __init__(self):
+            self.fields = {}
+
+        def add_field(self, name, value, **kwargs):
+            self.fields[name] = (value, kwargs)
+
+    class TelegramSession:
+        def __init__(self):
+            self.forms = []
+
+        def post(self, _url, *, data, **_kwargs):
+            self.forms.append(data.fields)
+            return Response(200, {'ok': True, 'result': {'message_id': len(self.forms)}})
+
+    async def run():
+        session = TelegramSession()
+        tg = Telegram(session, 'test-token')
+        db = ExtendedStore(':memory:')
+        app = WorkspaceApp(Config('test-token', '', OWNER, database_path=':memory:'), db, tg, session)
+        content = b'file content stays intact'
+        filename = 'Tokora.txt'
+        caption = 'Папка · API Токора'
+        try:
+            await tg.attachment(MEMBER, content, filename, caption)
+            await app.cabinets['main'].app.tg.attachment(MEMBER, content, filename, caption)
+            await tg.attachment(OWNER, content, filename, caption)
+            for fields in session.forms[:2]:
+                assert fields['document'][0] == content
+                assert fields['document'][1]['filename'] == 'сервис.txt'
+                assert fields['caption'][0] == 'Группа · подключение сервис'
+            assert session.forms[-1]['document'][1]['filename'] == filename
+            assert session.forms[-1]['caption'][0] == caption
+        finally:
+            await app.close()
+            db.close()
+
+    monkeypatch.setattr('proxima_bot.api.aiohttp.FormData', Form)
     asyncio.run(run())
 
 

@@ -50,7 +50,7 @@ async def pay_for_budget_proxies(app):
     await app.input_draft(99, '8,50')
     await app.callback(99, {'data':'flash:toggle:1'})
     await app.callback(7, {'data':'pay:budget'})
-    assert 'Личные прокси · Flash' in app.tg.out[-1][1]
+    assert 'Недорогие прокси · Flash' in app.tg.out[-1][1]
     await app.callback(7, {'data':button_callback(app, 'pay:budget:offer:')})
     assert not app.pending_invoice(7,FLASH_STORE_PRODUCT)
     await app.callback(7, {'data':button_callback(app, 'pay:budget:buy:')})
@@ -247,6 +247,11 @@ def test_flash_purchase_failure_needs_owner_reconciliation(monkeypatch):
             await app.callback(99, {'data':'flash:quote:'+cid})
             await app.callback(99, {'data':button_callback(app,'flash:confirm:')})
             assert app.flash_order(cid)['purchase_review']
+            await app.flash_order_screen(7, cid)
+            member_view = app.tg.out[-1][1]
+            assert 'Уточняем статус пакета' in member_view and 'выкуп' not in member_view.lower()
+            await app.flash_order_screen(99, cid)
+            assert 'Уточняем выкуп' in app.tg.out[-1][1]
             await app.callback(99, {'data':'flash:retry:'+cid})
             client.buy_plan.assert_awaited_once()
             await app.callback(99, {'data':'flash:review:'+cid})

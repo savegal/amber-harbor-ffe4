@@ -50,6 +50,24 @@ def import_stop_reason(summary:dict,owner:bool)->str:
     return diagnostic_value(reason,400) if owner else neutral_text(reason)
 
 
+def import_progress(summary:dict)->tuple[int,int]:
+    processed=sum(summary.get(key,0) for key in ('assigned','duplicates','conflicts','rejected','unverified','uncertain'))
+    return processed,max(0,summary['total']-processed)
+
+
+def import_result(state:str,summary:dict)->tuple[str,str]:
+    if state=='running':return '↻ Импорт аккаунтов','Выполняется'
+    if state=='interrupted':return '⚠ Импорт прерван','Прерван'
+    _,remaining=import_progress(summary)
+    if not summary['assigned'] and not summary.get('uncertain'):
+        if summary['duplicates']==summary['total'] and summary['total']:
+            return 'Аккаунты уже в пуле','Без изменений'
+        return '❌ Аккаунты не добавлены','Аккаунты не добавлены'
+    if remaining or any(summary.get(key) for key in ('rejected','conflicts','unverified','uncertain','stopped')):
+        return '⚠ Импорт выполнен частично','Частично'
+    return '✓ Импорт завершён','Завершён'
+
+
 def import_diagnostics(values:dict)->list[tuple[str,str]]:
     fields=('code','status','request_id','scope','message')
     labels=('Код API','HTTP','ID запроса','Нужно право','Описание')
@@ -252,7 +270,8 @@ class AccountImportUI:
         if self.app.owner(uid):
             rows.append(('Импорт в',import_folder_label(data)))
         rich,plain=table_html('▤ Проверка импорта',rows,
-                              notice or 'Можно добавить ещё файл. Подтверждение доступно 5 минут.')
+                              (notice or 'Можно добавить ещё файл. Подтверждение доступно 5 минут.')+
+                              ' Выход в главное меню до запуска отменит подготовку.')
         await self.app.tg.rich(uid,rich,plain,keyboard(
             [(f'✓ Импортировать {number(len(preview.accounts))} записей','acctimp:apply:'+preview.token,'success')],
             [('▤ Выбрать папку','acctimp:folders:'+preview.token,None)] if self.app.owner(uid) else [],
@@ -260,9 +279,9 @@ class AccountImportUI:
 
     async def show_busy_preview(self,uid:int,preview:FilePreview,reason:str)->None:
         rich,plain=table_html('⏳ Импорт пока недоступен',[('Подготовлено записей',number(len(preview.accounts)))],
-                              reason+' Список сохранён до конца срока подтверждения.')
+                              reason+' Список сохранён до конца срока подтверждения. Выход в главное меню отменит подготовку.')
         await self.app.tg.rich(uid,rich,plain,keyboard(
-            [('Проверить доступность','acctimp:apply:'+preview.token,'primary')],
+            [('Повторить запуск импорта','acctimp:apply:'+preview.token,'primary')],
             [('× Отменить импорт','acctimp:discard:'+preview.token,'danger')]))
 
     async def show_folders(self,uid:int,token:str,page:int=0)->None:
@@ -415,9 +434,7 @@ class AccountImportUI:
         for job in jobs[:size]:
             summary=self.with_journal(job)['summary']
             stamp=self.app.format_date(summary['created_at']) if summary.get('created_at') else 'Дата неизвестна'
-            state=job['state']
-            outcome=('Выполняется' if state=='running' else 'Прерван' if state=='interrupted' else
-                     'Частично' if summary.get('stopped') else 'Завершён')
+            _,outcome=import_result(job['state'],summary)
             rows.append((stamp,f'{number(summary["total"])} · {outcome}'))
             buttons.append([(f'{number(summary["total"])} записей · {outcome}','acctimp:status:'+job['import_id'],None)])
         rich,plain=table_html('▥ История импорта',rows,'Пока нет записей на этой странице.' if not rows else '')
@@ -428,11 +445,8 @@ class AccountImportUI:
         status=job['state']
         summary=job['summary']
         total=summary['total']
-        finished=sum(summary.get(key,0) for key in ('assigned','duplicates','conflicts','rejected','unverified','uncertain'))
-        remaining=max(0,total-finished)
-        title={'running':'↻ Импорт аккаунтов','finished':'✓ Импорт завершён','interrupted':'⚠ Импорт прерван'}[status]
-        if status=='finished' and (summary.get('stopped') or summary.get('uncertain') or remaining):
-            title='⚠ Импорт выполнен частично'
+        finished,remaining=import_progress(summary)
+        title,_=import_result(status,summary)
         conflict_label='Закреплены за другим' if self.app.owner(uid) else 'Вне твоего пула'
         owner=self.app.owner(uid)
         rows=[('Получатель',self.target_label(job['target_id'])[:100]),('Telegram ID',job['target_id'])] if owner else []
@@ -455,6 +469,8 @@ class AccountImportUI:
             reason='Остановка после завершения уже отправленных запросов.'
         if summary.get('uncertain'):
             reason=(reason+' Не отправляй записи, требующие сверки, до уточнения их результата.').strip()
+        if not reason and status=='finished' and summary['rejected']:
+            reason='Открой отчёт, чтобы посмотреть причины отклонения.'
         if status=='running' and not reason:
             reason='Можно открыть другой раздел. Когда импорт закончится, придёт сообщение.'
         if status!='running':
@@ -707,9 +723,12 @@ class AccountImportUI:
         if card and card.kind=='import' and card.task_id==import_id:
             await self.app.live_cards.refresh(uid,card)
         if self.can_import(uid,target):
-            title='Импорт завершён' if state=='finished' and not summary.stopped else 'Импорт требует внимания'
-            text=(f'<b>{title}</b>\n\nДобавлено новых · {summary.created}\nОбновлено · {summary.updated}\n'
-                  f'Требуют сверки · {summary.uncertain}')
+            saved=self.get_job(uid,import_id=import_id)
+            final_summary=saved['summary'] if saved else asdict(summary)
+            title,_=import_result(state,final_summary)
+            _,remaining=import_progress(final_summary)
+            text=(f'<b>{title}</b>\n\nДобавлено новых · {final_summary["created"]}\nОбновлено · {final_summary["updated"]}\n'
+                  f'Отклонено · {final_summary["rejected"]}\nТребуют сверки · {final_summary["uncertain"]}\nНе обработано · {remaining}')
             outbox=getattr(self.app,'notification_outbox',None)
             workspace=getattr(self.app,'notification_workspace','')
             if outbox and workspace:

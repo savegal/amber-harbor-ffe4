@@ -9,6 +9,33 @@ from proxima_bot.db import now
 from proxima_bot.workspace_app import WorkspaceApp
 
 
+def test_saved_notifications_show_member_wording_and_keep_owner_details():
+    async def check():
+        store = ExtendedStore(':memory:')
+        transport = AsyncMock()
+        transport.call.return_value = {'message_id': 22}
+        cfg = Config('fake', '', 99, database_path=':memory:')
+        app = WorkspaceApp(cfg, store, transport, None)
+        raw = 'Папка · Tokora · /v1/accounts'
+        public = 'Группа · сервис · служебный адрес'
+        try:
+            outbox = app.notification_outbox
+            for uid, expected in ((7, public), (99, raw)):
+                outbox.enqueue(f'old:{uid}', uid, 'orders', raw, text=f'<b>{raw}</b>')
+                # Older versions wrote technical headings to storage directly.
+                store.conn.execute('UPDATE hub_notifications SET headline=? WHERE chat_id=?', (raw, uid))
+                row = store.conn.execute('SELECT * FROM hub_notifications WHERE chat_id=?', (uid,)).fetchone()
+                assert outbox.list_for(uid)[0]['headline'] == expected
+                assert outbox.detail_for(uid, row['id'])['text'] == f'<b>{expected}</b>'
+                await outbox.deliver(row)
+                assert transport.call.await_args.args[1]['text'] == f'<b>{expected}</b>'
+        finally:
+            await app.close()
+            store.close()
+
+    asyncio.run(check())
+
+
 def test_telegram_reply_is_retried_without_replaying_the_update(tmp_path):
     async def check():
         app = None

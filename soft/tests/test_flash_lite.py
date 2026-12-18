@@ -159,9 +159,9 @@ def test_purchase_delivers_only_in_buyers_isolated_workspace_after_health_check(
             assert seller.flash_order(cid)['lite_stage'] == 'preparing'
             await ws.provision_flash_lite('main')
             assert seller.flash_order(cid)['lite_stage'] == 'setup'
-            assert seller.flash_order(cid)['lite_reason'] == 'pool'
+            assert seller.flash_order(cid)['lite_reason'] == 'target_unassigned'
             await seller.flash_order_screen(7,cid)
-            assert 'Владелец должен подключить личный пул' in seller.tg.out[-1][1]
+            assert 'Владелец должен подтвердить кабинет' in seller.tg.out[-1][1]
             supplier.proxy_lines.assert_not_awaited()
 
             wid = ws.registry.create_workspace('Личный тест')
@@ -181,6 +181,12 @@ def test_purchase_delivers_only_in_buyers_isolated_workspace_after_health_check(
                 seller.db.conn.execute('UPDATE flash_lite_delivery SET retry_at=0')
                 await ws.provision_flash_lite('main')
 
+            await deliver()
+            supplier.proxy_lines.assert_not_awaited()
+            await seller.callback(99,{'data':f'flash:dest:{cid}:{wid}'})
+            assert seller.flash_order(cid)['flash_target']==''
+            await seller.callback(99,{'data':button_callback(seller,'flash:destset:')})
+            assert seller.flash_order(cid)['flash_target']==wid
             await deliver()
             assert seller.flash_order(cid)['lite_stage'] == 'checking'
             assert seller.flash_order(cid)['lite_reason'] == 'check'
@@ -273,6 +279,8 @@ def test_lite_checkout_waits_for_verified_private_pool_and_remembers_offer(monke
             target = ws.open_cabinet(ws.registry.workspace(wid))
             target.api.clients = {'test':object()}
             target.api = LiteProvider()
+            target.api.clients = {'test':object()}
+            ws.registry.confirm_distinct('main',wid)
             ws.registry.allow_member(wid,7)
             target.app.db.grant(7,30)
             target.app.db.conn.execute('UPDATE personal_proxy_config SET member_id=7')
@@ -282,16 +290,38 @@ def test_lite_checkout_waits_for_verified_private_pool_and_remembers_offer(monke
             assert not seller.pending_invoice(7,'budget_proxy')
             assert 'не удалось проверить готовность' in seller.tg.out[-1][1]
             target.api.only = True
+            stale=seller.flash_offer_fingerprint(5,'3','00aabbccddee')
+            await seller.callback(7,{'data':'pay:budget:buy:5:'+stale})
+            assert seller.pending_invoice(7,'budget_proxy') is None
+            assert 'Условия изменились' in seller.tg.out[-1][1]
             await seller.callback(7, {'data':'pay:budget:new:5'})
             assert not seller.pending_invoice(7,'budget_proxy')
             await seller.callback(7, {'data':button_callback(seller,'pay:budget:buy:')})
             invoice = seller.pending_invoice(7,'budget_proxy')
             assert invoice and invoice['flash_offer_product'] == FLASH_LITE_PRODUCT
+            assert invoice['flash_target']==wid
             seller.db.conn.execute("UPDATE flash_config SET supplier_product='residential'")
             supplier.paid = True
             await seller.callback(7, {'data':'pay:budget:check:'+invoice['client_id']})
             assert seller.flash_order(invoice['client_id'])['flash_offer_product'] == FLASH_LITE_PRODUCT
             assert 'Оплачено · готовится' in seller.tg.out[-1][1]
+            cid=invoice['client_id']
+            seller.db.conn.execute('UPDATE flash_orders SET purchase_product=?,plan_id=? WHERE client_id=?',
+                                   (FLASH_LITE_PRODUCT,'plan-paid',cid))
+            wid2=ws.registry.create_workspace('Другой кабинет')
+            other=ws.open_cabinet(ws.registry.workspace(wid2))
+            other.api.clients={'test':object()}
+            ws.registry.allow_member(wid2,7)
+            other.app.db.grant(7,30)
+            other.app.db.conn.execute('UPDATE personal_proxy_config SET member_id=7')
+            ws.registry.confirm_distinct(wid,wid2)
+            ws.registry.conn.execute('DELETE FROM tokora_workspace_members WHERE workspace=? AND user_id=7',(wid,))
+            other.app.flash_lite.remaining=AsyncMock()
+            assert ws.flash_personal_target('main',7)==wid2
+            await ws.provision_flash_lite('main')
+            assert seller.flash_order(cid)['lite_reason']=='target_unavailable'
+            assert seller.flash_order(cid)['flash_target']==wid
+            other.app.flash_lite.remaining.assert_not_awaited()
         finally:
             await ws.close()
             ws.db.close()

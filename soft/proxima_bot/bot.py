@@ -763,7 +763,9 @@ class BotApp:
             return False
         from urllib.parse import quote
         result=await self.api.call('POST','/v1/tasks/'+quote(job['upstream_id'],safe='')+'/'+action,retries=0)
-        self.save_verified_snapshot(job,result,summary_only=True)
+        changed=self.save_verified_snapshot(job,result,summary_only=True)
+        if changed and action=='resume' and snapshot_state(result,job['state'])=='running' and job['error_code']=='proxy_budget_exhausted':
+            self.db.end_proxy_budget_pause(job['task_id'],now())
         self.db.log(uid,'task_'+action,job['task_id'])
         return True
 

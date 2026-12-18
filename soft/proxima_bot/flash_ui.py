@@ -32,7 +32,9 @@ LITE_STAGE = {'preparing':'Подключаем', 'setup':'Ждёт подклю
               'checking':'Проверяем и подключаем', 'connected':'Готов к подключению', 'review':'Требуется внимание'}
 LITE_DELIVERY_HINT = {
     'pool':'Владелец должен подключить личный пул. Оплата уже учтена.',
-    'supplier':'Бот ждёт доступ к тарифу у поставщика.',
+    'target_unassigned':'Оплата учтена. Владелец должен подтвердить кабинет для этой покупки.',
+    'target_unavailable':'Оплата учтена. Подключение ждёт восстановления доступа к кабинету из счёта.',
+    'supplier':'Проверяем доступность пакета.',
     'quota':'У тарифа пока нет доступного трафика.',
     'busy':'Проверка и привязка продолжатся, когда кабинет освободится.',
     'check':'Бот проверяет прокси и привязывает рабочие к свободным аккаунтам.',
@@ -150,7 +152,8 @@ class FlashMixin:
         if not self.flash_client() or 'proxies' not in self.flash_config()['permissions'].split(','):
             raise ValueError('Package delivery is unavailable.')
         if verify := getattr(self, 'flash_verify_target', None):
-            await verify(uid)
+            return await verify(uid)
+        raise ValueError('Personal proxy workspace unavailable.')
 
     def flash_shop_visible(self, uid):
         if self.owner(uid) or not self.member_payable(uid):
@@ -175,7 +178,7 @@ class FlashMixin:
             if seller.flash_checkout_problem(uid):
                 actions.append(('Условия покупки',checkout,None))
             else:
-                actions.append(('Купить пакет прокси',checkout,'success'))
+                actions.append((FLASH_STORE_TITLE,checkout,'success'))
         return actions+[('Мои покупки',purchases,None)]
 
     async def flash_dashboard(self, uid, *, note=''):
@@ -417,7 +420,7 @@ class FlashMixin:
         await self.flash_dashboard(uid)
 
     def flash_order(self, client_id):
-        return self.db.conn.execute('''SELECT f.*,p.user_id,p.proxy_bytes,p.amount,p.received,p.paid_at,p.flash_offer_product,
+        return self.db.conn.execute('''SELECT f.*,p.user_id,p.proxy_bytes,p.amount,p.received,p.paid_at,p.flash_offer_product,p.flash_target,
             d.stage AS lite_stage,d.target AS lite_target,d.reason AS lite_reason,d.retry_at AS lite_retry_at
             FROM flash_orders f JOIN payment_invoices p USING(client_id)
             LEFT JOIN flash_lite_delivery d USING(client_id)
@@ -428,13 +431,15 @@ class FlashMixin:
         return bool(order and (self.owner(uid) or (order['user_id']==uid and self.member_payable(uid))))
 
     @staticmethod
-    def flash_order_status(*, stage, fulfilled, purchase, review):
+    def flash_order_status(*, stage, fulfilled, purchase, review, owner):
         if stage:
             return LITE_STAGE.get(stage,'Уточняем статус')
         if fulfilled:
             return 'Список готов'
-        if purchase:
+        if purchase and owner:
             return 'Уточняем выкуп' if review else 'Выкуп в обработке'
+        if purchase and review:
+            return 'Уточняем статус пакета'
         return 'Оплачено · готовится'
 
     @staticmethod
@@ -472,7 +477,7 @@ class FlashMixin:
         for row in rows:
             subject = self._member_label(row['user_id']) if owner else self.format_date(row['paid_at'])
             status = self.flash_order_status(stage=row['stage'],fulfilled=row['fulfilled_at'],
-                                             purchase=row['purchase_product'],review=row['purchase_review'])
+                                             purchase=row['purchase_product'],review=row['purchase_review'],owner=owner)
             if service and row['plan_id'] in connected:
                 status=self.flash_balance_status(await service.usage(source,row['plan_id'])) or status
             volume = format_proxy_bytes(row['proxy_bytes'])
@@ -488,7 +493,7 @@ class FlashMixin:
         await self.tg.rich(uid, rich, plain, keyboard(*buttons, pagination(prefix, page, (page+1)*PAGE_SIZE<total),
             [('↶ Flash', 'flash:admin', None)] if owner else
             [('↶ Прокси', 'ws:proxy-home' if hasattr(self,'flash_shop_workspace') else 'proxies', None),
-             ('Купить прокси', 'pay:budget', None)]))
+             (FLASH_STORE_TITLE, 'pay:budget', None)]))
 
     async def flash_order_screen(self, uid, client_id, *, note=''):
         order = self.flash_order(client_id)
@@ -498,9 +503,12 @@ class FlashMixin:
         ready = bool(order['fulfilled_at'])
         managed = bool(order['lite_stage'])
         status = self.flash_order_status(stage=order['lite_stage'],fulfilled=ready,
-                                         purchase=order['purchase_product'],review=order['purchase_review'])
+                                         purchase=order['purchase_product'],review=order['purchase_review'],owner=owner)
         values = [('Статус', status), ('Объём', format_proxy_bytes(order['proxy_bytes'])),
                   ('Оплачено', order['amount']+' USDT'), ('Дата оплаты', self.format_date(order['paid_at']))]
+        target=order['flash_target'] or order['lite_target']
+        if target:
+            values.append(('Кабинет из покупки',getattr(self,'flash_target_name',lambda _target:'Личный кабинет')(target)))
         if managed or order['flash_offer_product']:
             delivery='В личный пул' if managed or order['flash_offer_product']==FLASH_LITE_PRODUCT else 'Файл TXT'
             values.append(('Получение',delivery))
@@ -547,6 +555,8 @@ class FlashMixin:
             elif order['purchase_product']:
                 values.append(('Выкуп через Flash', 'Проверить списание' if order['purchase_review'] else 'Результат ещё уточняется'))
             if managed:
+                if not target and order['lite_stage']!='connected' and hasattr(self,'flash_personal_targets'):
+                    buttons.append([('Назначить кабинет','flash:dest:'+client_id,'primary')])
                 if order['lite_stage']!='connected' and (order['lite_retry_at'] or 0)>now():
                     values.append(('Повторная проверка после',self.format_date(order['lite_retry_at'])))
                 if order['lite_stage'] == 'review':
@@ -581,7 +591,7 @@ class FlashMixin:
                 buttons.append([('Скачать TXT с прокси', 'flash:file:'+client_id, 'primary')])
             buttons.append([('↶ Мои покупки', 'flash:mine:0', None)])
         caption = '' if owner else (
-            'Расход пакета берётся у поставщика, а замеры заказов учитывают только запуски с этим пакетом.'
+            'Остаток учитывает весь расход пакета. В отчётах показан только расход заказов Proxima.'
             if managed and order['lite_stage']=='connected' else
             'Рабочие прокси подключаются к аккаунтам без прокси. Для замены уже привязанного прокси нужно твоё подтверждение.'
             if managed else 'TXT можно загрузить в разделе «Личные прокси», если у тебя включён импорт.' if ready
@@ -840,8 +850,38 @@ class FlashMixin:
             if ready:
                 self.db.conn.execute('UPDATE flash_orders SET buyer_notified=1 WHERE client_id=?', (client_id,))
 
+    async def flash_destination(self,uid,client_id,workspace=None,*,apply=False):
+        if not self.owner(uid):
+            return
+        order=self.flash_order(client_id)
+        if (not order or not order['lite_stage'] or order['lite_stage']=='connected'
+                or order['flash_target'] or order['lite_target']):
+            return await self.flash_order_screen(uid,client_id)
+        options=getattr(self,'flash_personal_targets',lambda _uid:{})(order['user_id'])
+        back=[('↶ К пакету','flash:order:'+client_id,None)]
+        if workspace not in options:
+            rows=[[(name,f'flash:dest:{client_id}:{wid}',None)] for wid,name in options.items()]
+            return await self.say(uid,'Выбери кабинет для оплаченной покупки.' if options else 'У покупателя пока нет доступных личных кабинетов.',
+                                  keyboard(*rows,back))
+        if not apply:
+            return await self.say(uid,f'Подключить оплаченный пакет в кабинет <b>{h(options[workspace])}</b>?',
+                keyboard([('Подтвердить кабинет',f'flash:destset:{client_id}:{workspace}','primary')],back))
+        with self.db._write_transaction():
+            changed=self.db.conn.execute('''UPDATE payment_invoices SET flash_target=? WHERE client_id=? AND state='paid'
+                 AND flash_target='' AND EXISTS (SELECT 1 FROM flash_lite_delivery WHERE client_id=?
+                 AND target IS NULL AND stage!='connected')''',(workspace,client_id,client_id)).rowcount
+            if changed:
+                self.db.conn.execute('UPDATE flash_lite_delivery SET retry_at=0 WHERE client_id=?',(client_id,))
+        if changed:
+            self.db.log(uid,'flash_lite_destination',client_id)
+        await self.flash_order_screen(uid,client_id,note='Кабинет закреплён за покупкой.' if changed else '')
+
     async def flash_callback(self, uid, action):
         owner = self.owner(uid)
+        if match:=re.fullmatch(r'flash:(dest|destset):('+INVOICE_ID.pattern+r')(?::(main|[a-f0-9]{12}))?',action):
+            if owner and (match[1]=='dest' or match[3]):
+                return await self.flash_destination(uid,match[2],match[3],apply=match[1]=='destset')
+            return
         if match:=re.fullmatch(r'flash:extendcheck:('+INVOICE_ID.pattern+r')', action):
             client_id=match[1]
             order=self.flash_order(client_id)

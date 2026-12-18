@@ -11,6 +11,7 @@ from .accounts import check_status, has_proxy_binding, session_state
 from .api import ACCOUNT_PAGE_SIZE, ApiError
 from .bot import safe_api_error
 from .db import now
+from .flash import FLASH_STORE_TITLE
 from .message_privacy import neutral_text
 from .operations import VALID_ID
 from .presentation import error_breakdown, h, keyboard, number, pagination, public_system_text, table_html
@@ -316,9 +317,8 @@ class ProxyConsoleMixin(CabinetProxyUploadMixin):
             controls.append([('Статус импорта','ws:proxy-help',None)])
         elif not workspace_aware and not allowed:
             hints.append('Загрузка личных прокси выключена. Доступ может открыть владелец.')
-        shop = [(('Личные прокси · Flash' if route=='pay:budget' or route.startswith('ws:budget:') else label),route,None)
-                for label,route,_ in self.proxy_store_controls(uid)]
-        if can_buy and any(label=='Купить пакет прокси' for label,_,_ in shop):
+        shop = [(label,route,None) for label,route,_ in self.proxy_store_controls(uid)]
+        if can_buy and any(label==FLASH_STORE_TITLE for label,_,_ in shop):
             hints.append('Пакет прокси добавляет свои подключения. Пополнение трафика действует в этом кабинете.')
         controls.append(shop)
         controls.append([('▥ Расход','traffic:report',None),('Мои аккаунты','accounts',None)])

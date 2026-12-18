@@ -199,6 +199,12 @@ class Worker:
         deadline = started + limit_seconds if started else 0
         managed = self.managed_proxies if job['proxy_mode'] == 'personal' else None
         hold = managed.task_hold(task_id) if managed else None
+        budget=job['proxy_mode'] in ('shared','purchased')
+        if budget:
+            hold=self.store.proxy_budget_timing(task_id)
+            if job['state']=='paused' and job['error_code']==PROXY_BUDGET_HOLD and (not hold or not hold['since']):
+                self.store.begin_proxy_budget_pause(task_id,min(now(),job['updated_at'] or now()))
+                hold=self.store.proxy_budget_timing(task_id)
         if deadline and hold:
             deadline += hold['elapsed']
             if hold['since'] and job['state']=='paused':
@@ -209,13 +215,16 @@ class Worker:
             try:
                 result=await self.tokora.task(job['upstream_id'],background=True)
             except ApiError as exc:
-                if not deadline or now() < deadline or exc.status == 404 or job['state']=='stopping':
+                if (not deadline or now() < deadline or exc.status == 404 or job['state']=='stopping'
+                        or (budget and hold and hold['since'] and job['error_code']==PROXY_BUDGET_HOLD)):
                     raise
                 result={'id':job['upstream_id'],'state':job['state']}
             if result.get('id')!=job['upstream_id']:raise ApiError('invalid_response')
             state=snapshot_state(result,job['state'])
             if deadline and hold and hold['since'] and state=='paused' and job['state']!='paused':
                 deadline += max(0,now()-hold['since'])
+            if budget and job['error_code']==PROXY_BUDGET_HOLD and state=='paused' and (not hold or not hold['since']):
+                self.store.begin_proxy_budget_pause(task_id,now())
             if managed and hold and hold['reason'] and not hold['since'] and state=='paused':
                 managed.confirm_task_pause(task_id)
                 await managed.notify_hold(job['user_id'],hold['reason'],task_id)
@@ -235,14 +244,18 @@ class Worker:
             prev_snap=json.loads(job.get('snapshot_json') or '{}')
             if prev_snap.get('executionTimeLimit'):
                 result={**result,'executionTimeLimit':True,'executionLimitSeconds':prev_snap.get('executionLimitSeconds') or limit_seconds}
-            if state in ('running','paused') and job['error_code']==PROXY_BUDGET_HOLD:
+            budget_resumed=budget and state=='running' and job['state']=='paused' and hold and hold['since']
+            if state in ('running','paused') and job['error_code']==PROXY_BUDGET_HOLD and not budget_resumed:
                 proxy_error=PROXY_BUDGET_HOLD
             changed=self.store.transition(job['task_id'],state,snapshot=result,
                 error_code='execution_failed' if state=='failed' else proxy_error,expected_state=job['state'],
                 expected_snapshot=job['snapshot_json'],summary_only=summary_only)
             if changed:self.report_finished_task(job,state,result)
-            if changed and state in ('running','paused') and job['proxy_mode'] in ('shared','purchased'):
-                await self.apply_proxy_budget(job,state,result,proxy_error)
+            if changed and budget:
+                if state in ('running',*TERMINAL_STATES) and hold and hold['since']:
+                    self.store.end_proxy_budget_pause(task_id,now(),accrue=job['state']=='paused')
+                if state in ('running','paused'):
+                    await self.apply_proxy_budget(job,state,result,proxy_error)
             self.status_retry_at.pop(task_id, None)
         except ApiError as exc:
             if exc.status==404 or exc.code in ('job_not_found','not_found'):
@@ -282,21 +295,27 @@ class Worker:
         if not current or current['state']!=state:
             return
         task_path=quote(job['upstream_id'],safe='')
+        requested_at=now()
         try:
             result=await self.tokora.call('POST',f'/v1/tasks/{task_path}/{action}',retries=0)
         except ApiError as exc:
             if action=='pause' and (exc.status>=500 or exc.code in UNCERTAIN):
-                self.store.transition(job['task_id'],state,error_code=PROXY_BUDGET_HOLD,
-                    expected_state=state,expected_snapshot=current['snapshot_json'])
+                if self.store.transition(job['task_id'],state,error_code=PROXY_BUDGET_HOLD,
+                        expected_state=state,expected_snapshot=current['snapshot_json']):
+                    self.store.begin_proxy_budget_pause(job['task_id'],requested_at)
             raise
         if result.get('id')!=job['upstream_id']:
             raise ApiError('invalid_response')
         confirmed=snapshot_state(result,state)
         if confirmed not in ('running','paused'):
             return
-        self.store.transition(job['task_id'],confirmed,snapshot={**snapshot,**result},
+        changed=self.store.transition(job['task_id'],confirmed,snapshot={**snapshot,**result},
             error_code=PROXY_BUDGET_HOLD if action=='pause' or confirmed=='paused' else '',expected_state=state,
             expected_snapshot=current['snapshot_json'])
+        if changed and action=='pause':
+            self.store.begin_proxy_budget_pause(job['task_id'],requested_at)
+        if changed and action=='resume' and confirmed=='running':
+            self.store.end_proxy_budget_pause(job['task_id'],now())
 
     async def refresh_settlement(self,job:dict)->None:
         observed=now()
@@ -596,6 +615,7 @@ class Worker:
             return
         payload.pop('orderTemplate',None)
         payload.pop('orderTemplateId',None)
+        payload.pop('submittedTargets',None)
         if 'orderPhotos' in payload:
             try:
                 payload = await upload_order_images(self.tokora,self.tg,payload,db=self.store,task_id=task_id)

@@ -305,7 +305,8 @@ class PersonalProxiesMixin:
             plain += '\n\n'+h(hint)
         rows = []
         if not listing:
-            buy = next((('Купить прокси',route,None) for _,route,_ in shop if route=='pay:budget' or route.startswith('ws:budget:')),None)
+            buy = next(((label,route,None) for label,route,_ in shop
+                        if route=='pay:budget' or route.startswith('ws:budget:')),None)
             purchases = next((('▣ Мои покупки',route,None) for _,route,_ in shop if 'purchases' in route or route.startswith('flash:mine:')),None)
             package_limit=8 if packages else 3
             package_rows,package_count,package_page = await self.personal_package_rows(
@@ -522,7 +523,7 @@ class PersonalProxiesMixin:
                 rows.append([btn for btn in controls if btn[0]=='Мои покупки'])
         else:
             values = [('Источник','Импорт')]
-            caption = 'Остаток трафика и срок действия уточни у продавца.'
+            caption = 'Для своих прокси доступны результаты проверки подключения.'
             rows.append([('× Удалить из списка','pp:remove:'+_proxy_ref(pid)+suffix,'danger')])
         if not self.owner(uid) and state not in (LITE_EXHAUSTED,LITE_FAILED):
             rows.insert(0,[('✓ Проверить этот прокси','pp:test:'+_proxy_ref(pid)+suffix,'primary')])

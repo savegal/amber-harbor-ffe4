@@ -12,6 +12,7 @@ from html import unescape
 from .api import TelegramError
 from .brand import soft_notice
 from .db import now
+from .message_privacy import neutral_telegram_payload, neutral_text
 from .presentation import h, keyboard
 from .updates import HubUnavailable
 
@@ -67,6 +68,8 @@ class NotificationOutbox:
             if markup:
                 payload["reply_markup"] = markup
         timestamp = now()
+        if chat_id != self.app.cfg.owner_id:
+            headline = neutral_text(headline)
         ciphertext = self.app.registry.cipher().encrypt(json.dumps([method, payload]).encode()).decode()
         self.conn.execute(
             """INSERT OR IGNORE INTO hub_notifications
@@ -116,7 +119,11 @@ class NotificationOutbox:
                AND status != 'superseded'""" + ceiling + " ORDER BY id DESC LIMIT 9 OFFSET ?",
             params,
         )
-        return [dict(row) for row in rows]
+        result = [dict(row) for row in rows]
+        if chat_id != self.app.cfg.owner_id:
+            for item in result:
+                item["headline"] = neutral_text(item["headline"])
+        return result
 
     def detail_for(self, chat_id, notice_id):
         row = self.conn.execute(
@@ -130,6 +137,9 @@ class NotificationOutbox:
         _, payload = json.loads(self.app.registry.cipher().decrypt(row["ciphertext"].encode()))
         result = dict(row)
         del result["ciphertext"]
+        if chat_id != self.app.cfg.owner_id:
+            result["headline"] = neutral_text(result["headline"])
+            payload = neutral_telegram_payload(payload)
         result["text"] = payload.get("text", "")
         result["markup"] = payload.get("reply_markup")
         return result
@@ -191,6 +201,8 @@ class NotificationOutbox:
                     self.finish(row, "superseded")
                     return
             method, payload = json.loads(self.app.registry.cipher().decrypt(row["ciphertext"].encode()))
+            if uid != self.app.cfg.owner_id:
+                payload = neutral_telegram_payload(payload)
             response = await self.app.tg.call(method, payload, timeout=8)
         except HubUnavailable:
             self.defer(row, 15)

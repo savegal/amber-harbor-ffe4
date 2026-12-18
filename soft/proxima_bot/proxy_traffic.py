@@ -453,6 +453,19 @@ class ProxyTrafficStore:
         allowance=free_proxy_allowance(stats,mode)
         return allowance is not None and stats['used']-stats['personal']>=allowance and stats['credit']==0
 
+    def proxy_budget_timing(self,task_id):
+        return self.conn.execute('SELECT since,elapsed FROM flash_lite_task_holds WHERE task_id=?',(task_id,)).fetchone()
+
+    def begin_proxy_budget_pause(self,task_id,timestamp):
+        self.conn.execute('''INSERT INTO flash_lite_task_holds(task_id,reason,since) VALUES (?,?,?)
+            ON CONFLICT(task_id) DO UPDATE SET reason=excluded.reason,
+                since=CASE WHEN since=0 THEN excluded.since ELSE since END''',
+            (task_id,PROXY_BUDGET_HOLD,timestamp))
+
+    def end_proxy_budget_pause(self,task_id,timestamp,*,accrue=True):
+        self.conn.execute('''UPDATE flash_lite_task_holds SET elapsed=elapsed+CASE WHEN ? THEN MAX(0,?-since) ELSE 0 END,
+            since=0,reason='' WHERE task_id=? AND reason=? AND since>0''',(accrue,timestamp,task_id,PROXY_BUDGET_HOLD))
+
     def grant_proxy_bytes(self, user_id, amount):
         self.conn.execute('''INSERT INTO proxy_traffic_wallets(user_id,balance) VALUES (?,?)
             ON CONFLICT(user_id) DO UPDATE SET balance=balance+excluded.balance''', (user_id, amount))

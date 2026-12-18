@@ -99,7 +99,7 @@ TOPUP_STATE_LABELS = {
     'credited': 'Зачислен',
     'expired': 'Истёк',
     'review': 'Нужна сверка',
-    'refunded_external': 'Возвращён внешне',
+    'refunded_external': 'Возврат подтверждён',
 }
 
 

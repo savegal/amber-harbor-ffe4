@@ -11,6 +11,7 @@ from aiohttp import web
 
 from .api import ApiError, TelegramError, hub_screen
 from .db import ACTIVE_STATES, MAX_USER_ID, now
+from .message_privacy import neutral_text
 from .updates import HubUnavailable, UpdateInbox
 
 log = logging.getLogger(__name__)
@@ -70,7 +71,7 @@ class HubHttpServer:
         return {
             'tg_id': int(tg_id),
             'workspace_id': selected_ws,
-            'workspace_label': cab.cabinet_name,
+            'workspace_label': cab.cabinet_name if is_owner else neutral_text(cab.cabinet_name),
             'member_exists': bool(member),
             'subscription_label': sub_label,
             'is_active': bool(is_active),
