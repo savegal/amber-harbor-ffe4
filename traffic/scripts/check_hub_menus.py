@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import os
 import sys
 import tempfile
@@ -12,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.types import Chat, Update, User
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -25,6 +26,57 @@ def _flat_cbs(markup) -> list[tuple[str, str]]:
         for row in markup.inline_keyboard
         for btn in row
     ]
+
+
+def _check_home_snapshot_during_offer_close(app, db) -> None:
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = datetime(2026, 12, 18, 10, tzinfo=timezone.utc)
+            return value.astimezone(tz) if tz is not None else value.replace(tzinfo=None)
+
+    lead_time = FixedDateTime.now(timezone.utc) - timedelta(minutes=5)
+    with db.session() as seed:
+        worker = db.Worker(tg_id=10007, is_approved=True)
+        offer = db.Offer(title="Закрытие во время сводки", channel_id=-10010007,
+                         price_uah=100, description="", is_open=True)
+        seed.add_all([worker, offer])
+        seed.flush()
+        lead = db.Lead(worker_id=worker.id, offer_id=offer.id, user_tg_id=10008,
+                       created_at=lead_time, worker_price_uah=100, invited_by_link="")
+        seed.add(lead)
+        seed.flush()
+        worker_id, offer_id, lead_id = worker.id, offer.id, lead.id
+        seed.commit()
+
+    closed = False
+    with db.session() as reader:
+        @event.listens_for(reader, "do_orm_execute", retval=True)
+        def close_after_live_count(context):
+            nonlocal closed
+            statement = str(context.statement)
+            if closed or "AS today_count" not in statement or "FROM leads JOIN offers" not in statement:
+                return
+            live_result = context.invoke_statement().freeze()
+            with db.session() as writer:
+                writer.get(db.Offer, offer_id).is_open = False
+                writer.add(db.OfferWorkerFinal(offer_id=offer_id, worker_id=worker_id,
+                                                raw_leads=1, final_earned_cents=100, snapshot_complete=True))
+                writer.add(db.OfferWorkerFinalLead(offer_id=offer_id, worker_id=worker_id,
+                                                    source_lead_id=lead_id, user_tg_id=10008,
+                                                    worker_price_uah=100, created_at=lead_time))
+                writer.commit()
+            closed = True
+            return live_result()
+
+        with patch.object(app, "session", return_value=reader), patch.object(app, "datetime", FixedDateTime):
+            balance, _, today = app._hub_home_snapshot(worker_id)
+
+    assert closed
+    assert (today["lead_count"], today["lead_earned_cents"], balance) == (1, 100, 0)
+    with patch.object(app, "datetime", FixedDateTime):
+        balance, _, refreshed = app._hub_home_snapshot(worker_id)
+    assert (refreshed["lead_count"], refreshed["lead_earned_cents"], balance) == (1, 100, 100)
 
 
 def main() -> int:
@@ -269,6 +321,7 @@ def main() -> int:
                     assert start_menu.await_args.kwargs.get("new_message") is True
 
             asyncio.run(run())
+            _check_home_snapshot_during_offer_close(app, db)
         finally:
             db.engine.dispose()
             asyncio.run(db.async_engine.dispose())

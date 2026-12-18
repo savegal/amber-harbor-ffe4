@@ -9466,6 +9466,7 @@ def _schedule_worker_notification_delivery(
 
 def _hub_home_snapshot(worker_id: int) -> tuple[int, int, dict]:
     with session() as db_session:
+        _channel_admins.begin_report_snapshot(db_session)
         pending, pending_cents = db_session.execute(
             select(func.count(Payment.id), func.coalesce(func.sum(Payment.amount_uah), 0)).where(
                 Payment.worker_id == worker_id, Payment.status == "pending",
