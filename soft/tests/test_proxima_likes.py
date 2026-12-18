@@ -248,7 +248,8 @@ def test_navigation_pool_vs_no_pool_and_soft_draft_preservation():
         assert '↶ Способ заказа' in {lbl for lbl, _ in buttons_of(app)}
         back_cb = cb_matching(app, 'wiz:back:')
         await app.callback(U1, {'data': back_cb})
-        assert 'Выбери способ запуска' in app.tg.out[-1][1]
+        assert 'Лайки комментариев' in app.tg.out[-1][1]
+        assert {'pl:intro', 'pl:soft', 'create'} <= {cb for _, cb in buttons_of(app)}
 
     asyncio.run(run())
 
@@ -899,10 +900,14 @@ def test_full_worker_clickthrough_no_leaks_and_leave_for_home():
         await app.callback(U1, {'data': 'pl:ledger:0'})
         assert 'Пополнение' in app.tg.out[-1][1] and 'Возврат' in app.tg.out[-1][1]
 
-        # Verify Home shows Wallet shortcut even after access expires; blocked user is denied everything
+        # Wallet stays reachable through Subscription even after access expires.
         app.db.modify_access(U1, OWNER, 'revoke')
         await app.show_home(U1)
+        assert 'pl:wallet' not in {cb for _, cb in buttons_of(app)}
+        await app.callback(U1, {'data': cb_matching(app, 'access')})
         assert 'pl:wallet' in {cb for _, cb in buttons_of(app)}
+        await app.callback(U1, {'data': cb_matching(app, 'pl:wallet')})
+        assert '100,00 ₽' in app.tg.out[-1][1]
         app.db.block(U1)
         await app.callback(U1, {'data': 'pl:wallet'})
         assert 'Обратись' in app.tg.out[-1][1] or 'ограничен' in app.tg.out[-1][1].lower()

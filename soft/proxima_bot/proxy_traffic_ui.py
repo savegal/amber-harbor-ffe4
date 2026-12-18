@@ -12,6 +12,10 @@ from .rich_ui import screen
 
 
 PAGE_SIZE = 8
+REPORT_MONTHS = (
+    'Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь',
+    'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь',
+)
 METERING_NOTE = ('Здесь учтены замеры по заказам, запущенным через бота. '
                  'Общий расход и остаток у продавца прокси смотри в его кабинете.')
 SOURCE_NOTE = 'В замерах по заказам расход показан общей суммой без разбивки по поставщикам прокси.'
@@ -51,6 +55,38 @@ class ProxyTrafficMixin:
         if self.owner(uid):
             return uid == target or bool(self.db.user(target))
         return uid == target and self.member_payable(uid) and bool(self.db.user(uid))
+
+    async def proxy_traffic_report(self, uid, *, previous=False):
+        if self.owner(uid):
+            return
+        if not self.can_view_proxy_traffic(uid,uid):
+            return await self.access(uid)
+        month = self.proxy_report_month(previous)
+        year, month_index = map(int, month.split('-'))
+        stats = self.db.proxy_overview(uid,month)
+        exact, minimum, missing = coverage = self.db.proxy_metering_counts(
+            *self.proxy_month_dates(month),user_id=uid,
+        )
+        values = [('Учтённый расход', metered_amount(stats['used'],coverage))]
+        if exact:
+            values.append(('Точные замеры', exact))
+        if minimum:
+            values.append(('Замеры «не менее»', minimum))
+        if missing:
+            values.append(('Заказы без замера', missing))
+        note = 'Только трафик заказов, запущенных через бота.'
+        if not exact and not minimum and not stats['used']:
+            note += ' Замеров за этот месяц нет: фактический расход неизвестен.'
+        elif minimum or missing:
+            note += ' Итог может быть ниже фактического расхода: не все заказы измерены полностью.'
+        rich,plain = screen('◈ Расход прокси', values,
+                            subtitle=f'{REPORT_MONTHS[month_index-1]} {year}', caption=note)
+        period = 'prev' if previous else 'month'
+        await self.tg.rich(uid,rich,plain,keyboard(
+            [('Этот месяц','traffic:report',None if previous else 'primary'),
+             ('Прошлый месяц','traffic:report:prev','primary' if previous else None)],
+            [('Расход по заказам',f'traffic:report:orders:0:{period}:date',None)] if any(coverage) else [],
+            [('↶ Отчёты','tools',None)]))
 
     async def proxy_traffic_member(self, uid, target, *, credited=None, previous=False):
         if not self.can_view_proxy_traffic(uid,target):
@@ -114,15 +150,18 @@ class ProxyTrafficMixin:
         rows.append([('↶ Трафик команды','traffic:admin:0',None) if owner else ('↶ Прокси','proxies',None)])
         await self.tg.rich(uid,rich,plain,keyboard(*rows))
 
-    async def proxy_traffic_orders(self, uid, target, page, *, largest=False, period='all'):
+    async def proxy_traffic_orders(self, uid, target, page, *, largest=False, period='all', from_reports=False):
         if not self.can_view_proxy_traffic(uid,target):
             return
         month=self.proxy_report_month(period=='prev') if period!='all' else ''
         dates=self.proxy_month_dates(month) if month else None
         orders = self.db.proxy_orders(target,PAGE_SIZE+1,page*PAGE_SIZE,largest=largest,period=dates)
         if not orders and page:
-            return await self.proxy_traffic_orders(uid,target,0,largest=largest,period=period)
+            return await self.proxy_traffic_orders(uid,target,0,largest=largest,period=period,
+                                                   from_reports=from_reports)
         def route(index,by_usage=largest,scope=period):
+            if from_reports:
+                return f'traffic:report:orders:{index}:{scope}:{"usage" if by_usage else "date"}'
             return f'traffic:{"orderstop" if by_usage else "orders"}:{target}:{index}:{scope}'
         values=[]
         rows=[[(label,route(0,scope=key),'primary' if period==key else None)
@@ -134,18 +173,26 @@ class ProxyTrafficMixin:
             volume=proxy_amount(order['bytes'],order['exact'])
             values.append((f'{index}. '+order['display_name'][:48],volume+
                            (' · личные' if order['proxy_mode']=='personal' else '')))
-            rows.append([(f'Открыть {index} · {state_label(order["state"])} · {volume}',
-                          ('adm:job:' if self.owner(uid) else 'task:')+order['task_id'],None)])
+            action=('adm:job:' if self.owner(uid) else 'task:')+order['task_id']
+            if from_reports:
+                action=route(page).replace('traffic:report:orders:',f'traffic:report:task:{order["task_id"]}:',1)
+            rows.append([(f'Открыть {index} · {state_label(order["state"])} · {volume}',action,None)])
         subtitle=month or 'Всё время'
+        if from_reports and month:
+            year,month_index=map(int,month.split('-'))
+            subtitle=f'{REPORT_MONTHS[month_index-1]} {year}'
         if uid!=target:subtitle+=' · '+self._member_label(target)
         if not orders:subtitle+=' · Заказов за период нет.'
         note='Показан прирост расхода за месяц. В карточке заказа указан расход за всё время.' if month else SOURCE_NOTE
-        rich,plain=screen('Трафик по заказам',values,subtitle=subtitle,caption=note if orders else '')
+        title='Расход по заказам' if from_reports else 'Трафик по заказам'
+        rich,plain=screen(title,values,subtitle=subtitle,caption=note if orders else '')
         rows.append(([('← Ранее',route(page-1),None)] if page else [])+
                     ([('→ Далее',route(page+1),'primary')] if len(orders)>PAGE_SIZE else []))
         back=f'traffic:member:{target}' if self.owner(uid) else 'traffic'
         if period=='prev':back=f'traffic:prev_member:{target}' if self.owner(uid) else 'traffic:mine:previous'
-        rows.append([('↶ Трафик',back,None)])
+        if from_reports:
+            back = 'traffic:report:prev' if period=='prev' else 'traffic:report'
+        rows.append([('↶ Расход прокси' if from_reports else '↶ Трафик',back,None)])
         await self.tg.rich(uid,rich,plain,keyboard(*rows))
 
     async def proxy_traffic_admin(self, uid, page=0, previous=False):
@@ -237,6 +284,28 @@ class ProxyTrafficMixin:
         await self.tg.rich(uid,rich,plain,keyboard(*rows,[('↶ Назад',back,None)]))
 
     async def proxy_traffic_callback(self, uid, action):
+        if action in ('traffic:report','traffic:report:prev'):
+            return await self.proxy_traffic_report(uid,previous=action.endswith(':prev'))
+        if match := re.fullmatch(r'traffic:report:(task|refresh):([0-9a-f]{8}):([0-9]{1,6}):(all|month|prev):(date|usage)',action):
+            if self.owner(uid):
+                return
+            if not self.can_view_proxy_traffic(uid,uid):
+                return await self.access(uid)
+            route=f'traffic:report:orders:{match[3]}:{match[4]}:{match[5]}'
+            job=self.db.task(match[2],uid)
+            if not job:
+                return await self.proxy_traffic_orders(uid,uid,int(match[3]),period=match[4],
+                                                       largest=match[5]=='usage',from_reports=True)
+            if match[1]=='refresh':
+                return await self.refresh_task(uid,job,report_route=route)
+            return await self.task(uid,job['task_id'],report_route=route)
+        if match := re.fullmatch(r'traffic:report:orders:([0-9]{1,6}):(all|month|prev):(date|usage)',action):
+            if not self.owner(uid):
+                if not self.can_view_proxy_traffic(uid,uid):
+                    return await self.access(uid)
+                return await self.proxy_traffic_orders(uid,uid,int(match[1]),period=match[2],
+                                                       largest=match[3]=='usage',from_reports=True)
+            return
         if action == 'traffic':
             return await (self.proxy_traffic_admin(uid) if self.owner(uid) else self.proxy_traffic_member(uid,uid))
         if action=='traffic:mine:previous' and not self.owner(uid):

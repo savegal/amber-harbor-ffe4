@@ -520,17 +520,20 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             orders=(sum(counts.get(state,0) for state in ACTIVE_STATES),counts.get('queued',0))
         accounts=('◇ '+('Аккаунты' if is_owner else 'Мои аккаунты'),'accounts',None)
         subscription=('◇ Подписка','access',None)
-        resume = None
+        secondary = None
+        has_pool=active and self.has_order_pool(uid)
         if not active:
             primary=('◇ Подписка','access','primary')
-        elif not self.has_order_pool(uid):
+        elif is_owner and not has_pool:
             primary=('↑ Загрузить аккаунты','acctimp:self','primary')
         else:
             primary=('＋ Новый заказ','create','success')
-            if self.resumable_order(uid):
-                resume = ('Продолжить черновик', 'wiz_continue', None)
+            if has_pool and self.resumable_order(uid):
+                secondary=('Продолжить черновик','wiz_continue',None)
+            elif not has_pool:
+                secondary=('↑ Загрузить аккаунты','acctimp:self',None)
         rich,plain=home_card(metrics,access=access,pool=pool,orders=orders,primary=primary,
-                             secondary=resume,
+                             secondary=secondary,
                              order_label='Заказы бота' if is_owner else 'Мои заказы',
                              title=HUB_TIKTOK_LABEL if self.cfg.hub_mode else HOME_TITLE,
                              description='Заказы и аккаунты TikTok.'
@@ -540,39 +543,50 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             attention=sum(self.attention_counts(now()).values())
             if attention:shortcuts.append((f'Требуют внимания · {number(attention)}','adm:attention',None))
             if sum(orders):shortcuts.append(('Живая очередь','adm:liveq:0',None))
+        if is_owner:
+            sections=[
+                [('▣ Все заказы','tasks',None),accounts],
+                [('Шаблоны','templates',None),('Изображения','images',None)],
+                [('◈ Прокси','proxies',None),('⚙ Настройки','settings',None)],
+                [('▥ Отчёты и расписание','tools',None),subscription],
+            ]
         elif active:
-            if orders[0] or counts.get('reconcile'):shortcuts.append(('Активные заказы','local_orders:open:0',None))
-            if orders[1]:shortcuts.append((f'В очереди · {number(orders[1])}','local_orders:queued:0',None))
-        likes_row=[]
-        if not is_owner and not member.get('blocked'):
-            if self.likes_store.user_has_wallet_activity(uid):
-                likes_row.append(('💳 Баланс Proxima Likes','pl:wallet',None))
+            sections=[
+                [('◈ Прокси','proxies',None),('◇ Аккаунты','accounts',None)],
+                [('Изображения','images',None),('⚙ Настройки','settings',None)],
+                [subscription,('▥ Отчёты','tools',None)],
+                [('▣ Мои заказы','tasks',None)],
+            ]
+        else:
+            sections=[
+                [accounts],
+                [('▣ Мои заказы','tasks',None),('▥ Отчёты','tools',None)],
+            ]
         rows=(
             shortcuts,
-            likes_row,
             [('↻ Обновить сводку','home',None)]
                 if metrics.get('stats_unavailable') else [],
-            [('▣ '+('Все заказы' if is_owner else 'Мои заказы'),'tasks',None)]
-                +([accounts] if primary[1]!='accounts' else []),
-            [('Шаблоны','templates',None),('Изображения','images',None)] if active else [],
-            ([('◈ Прокси','proxies',None)] if is_owner or self.db.proxy_mode_for(uid)=='personal'
-              or not self.cfg.hub_mode else [])+[('⚙ Настройки','settings',None)] if active else [],
-            [('▥ Отчёты и расписание','tools',None)]+([subscription] if active else []),
+            *sections,
             [('▦ Рабочие пулы','ws:menu',None)] if can_switch else [],
             [(HUB_OFFERS_LABEL,'hub:traffic',None)] if self.cfg.hub_mode else [],
             [('↶ Назад','hub:back',None),('⌂ Главная','hub:main',None)] if self.cfg.hub_mode else [],
             [('▣ Панель владельца','admin','primary')] if is_owner else [],
         )
-        top = [primary, resume] if resume else [primary]
+        top = [primary, secondary] if secondary else [primary]
         full=keyboard(top,*rows)
         await self.section_screen(uid,'home',rich,plain,keyboard(*rows),fallback_keyboard=full)
 
     async def tools_menu(self,uid:int)->None:
+        if not self.owner(uid):
+            rich,plain=screen('▥ Отчёты',subtitle='Расход трафика и результаты твоих заказов')
+            return await self.tg.rich(uid,rich,plain,keyboard(
+                [('◈ Расход прокси','traffic:report','primary')],
+                [('▥ Статистика заказов','stats',None)],
+                [HOME_BACK]))
         rich,plain=screen('Отчёты и расписание')
-        traffic=[('Расход прокси команды','traffic:admin:0',None)] if self.owner(uid) else [('Расход прокси','traffic',None)]
         await self.tg.rich(uid,rich,plain,keyboard(
             [('Статистика заказов','stats','primary'),('Расписание','schedules',None)],
-            traffic+[('Лимиты и очередь','order_help',None)],
+            [('Расход прокси команды','traffic:admin:0',None),('Лимиты и очередь','order_help',None)],
             [('◈ Прокси','proxies',None)],
             [HOME_BACK]))
 
@@ -584,8 +598,9 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         rich,plain=screen('Лимиты и очередь',values,
             caption='Заказ может завершиться раньше. Отсчёт начинается при запуске и включает подготовку аккаунтов. '
                     'Заказ без ссылок получает до 10 минут.')
+        back='↶ Отчёты и расписание' if self.owner(uid) else '↶ Отчёты'
         await self.tg.rich(uid,rich,plain,keyboard([('Мои заказы','tasks',None),('Шаблоны','templates',None)],
-            [('↶ Отчёты и расписание','tools',None)]))
+            [(back,'tools',None)]))
 
     async def create(self,uid:int)->None:
         if not self.db.is_active(uid,self.cfg.owner_id):return await self.access(uid)
@@ -2120,10 +2135,10 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         nav=pagination(prefix,page,(page+1)*size<data['total'])
         await self.tg.rich(uid,rich,plain,self.owner_keyboard(nav,[('↻ Обновить',prefix+str(page),None)],back))
 
-    async def task(self,uid:int,task_id:str)->None:
+    async def task(self,uid:int,task_id:str,*,report_route:str='')->None:
         t=self.db.task(task_id,uid)
         if not t:return await self.say(uid,'Задача не найдена.')
-        await self.live_cards.open(uid,t,self.render_task(t))
+        await self.live_cards.open(uid,t,self.render_task(t,report_route=report_route),report_route=report_route)
 
     async def confirm_queued_pool(self,uid:int,tid:str,confirmation:str|None)->None:
         if not self.db.is_active(uid,self.cfg.owner_id):return await self.access(uid)
@@ -2146,7 +2161,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         await self.tg.rich(uid,rich,plain,keyboard(
             [('✓ Подтвердить пул','orderpool:'+tid+':'+signature,'success')],back))
 
-    def render_task(self,t:dict)->tuple[str,str,dict]:
+    def render_task(self,t:dict,*,report_route:str='')->tuple[str,str,dict]:
         if (t['state']=='queued' and self.dispatch_active() and t.get('fire_at',0)<=now()
                 and not t.get('error_code') and not t.get('proxy_held') and not t.get('active_limit_held')
                 and self.db.dispatch_capacity_full(self.cfg.max_active_external,self.cfg.poll_seconds)):
@@ -2220,7 +2235,11 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             rows.append([('Скрыть из списка','hide_task:'+task_id,None)])
         default_back='bot_tasks:0' if self.owner(t['user_id']) else 'tasks'
         orders_back=('↶ Мои заказы',self.order_list_routes.get(t['user_id'],default_back),None)
-        rows.append([orders_back,('↻ Обновить','refresh:'+task_id,None)])
+        refresh='refresh:'+task_id
+        if report_route:
+            orders_back=('↶ Расход по заказам',report_route,None)
+            refresh=report_route.replace('traffic:report:orders:',f'traffic:report:refresh:{task_id}:',1)
+        rows.append([orders_back,('↻ Обновить',refresh,None)])
         card_options={'timezone_name':self.cfg.timezone_name,'queue_paused':state=='queued' and not self.dispatch_active(),
                       'compact':True,'video_count':self.order_card_video_count(t)}
         txt=task_view(t,**card_options)
@@ -2545,9 +2564,10 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if not tasks:
             rich+='<p>Запланированных задач нет.</p>'
             plain+='\n\nЗапланированных задач нет.'
+        back='↶ Отчёты и расписание' if self.owner(uid) else '↶ Отчёты'
         controls=[[*pagination('schedules:',page,len(tasks)>size),('Обновить',f'schedules:{page}',None)],
                   [('＋ Новый заказ','create',None)] if self.db.is_active(uid,self.cfg.owner_id) else [],
-                  [('↶ Отчёты и расписание','tools',None)]]
+                  [(back,'tools',None)]]
         full=keyboard(*rows,*controls)
         if isinstance(self.tg,Telegram):
             await self.tg.rich(uid,rich,plain,keyboard(*controls),fallback_keyboard=full)

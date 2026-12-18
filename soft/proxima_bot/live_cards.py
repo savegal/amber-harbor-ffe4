@@ -24,6 +24,7 @@ class LiveCard:
     rich: bool
     retry_at: float = 0
     kind: str = 'task'
+    report_route: str = ''
     edit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -50,12 +51,12 @@ class LiveCards:
             async with card.edit_lock:
                 pass
 
-    async def open(self, uid: int, task: dict, view: tuple[str, str, dict], *, admin: bool = False):
+    async def open(self, uid: int, task: dict, view: tuple[str, str, dict], *, admin: bool = False, report_route: str = ''):
         self.cards.pop(uid, None)
         message = await self.app.tg.rich(uid, *view)
         if isinstance(message, dict) and message.get('message_id') and task_updates_live(task):
             self.cards[uid] = LiveCard(task['task_id'], message['message_id'], admin, view,
-                                       bool(message.get('rich_message')))
+                                       bool(message.get('rich_message')),report_route=report_route)
 
     async def open_account_check(self,uid:int,status:dict,*,origin:str|None=None):
         view=self.app.render_account_check(status,origin=origin)
@@ -161,8 +162,12 @@ class LiveCards:
                 if not task:
                     self.cards.pop(uid, None)
                     return
-                render = self.app.render_admin_job if is_admin else self.app.render_task
-                view = render(task)
+                if is_admin:
+                    view = self.app.render_admin_job(task)
+                elif card.report_route:
+                    view = self.app.render_task(task,report_route=card.report_route)
+                else:
+                    view = self.app.render_task(task)
                 keep=task_updates_live(task)
             async with card.edit_lock:
                 if self.cards.get(uid) is not card:

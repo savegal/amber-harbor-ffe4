@@ -431,6 +431,9 @@ class BotApp:
                 if not active:hint=''
         if hasattr(self.db,'redeem_promo') and not user.get('blocked') and not owner:
             rows.append([('◇ Промокод','promo',None)])
+        likes_store=getattr(self,'likes_store',None)
+        if not owner and not user.get('blocked') and likes_store and likes_store.user_has_wallet_activity(uid):
+            rows.append([('💳 Баланс Proxima Likes','pl:wallet',None)])
         if hint:
             rich+='<p>'+h(hint)+'</p>'
             plain+='\n\n'+h(hint)
@@ -529,21 +532,41 @@ class BotApp:
     async def stats(self,uid:int)->None:
         local=self.db.recent_tasks(uid,200,include_hidden=True)
         counters={'published':0,'attempts':0,'moderation':0,'pending':0}
+        samples=dict.fromkeys(counters,0)
+        measured=0
         for item in local:
             try:
                 snapshot=json.loads(item['snapshot_json'] or '{}')
-            except ValueError:
+            except (ValueError,TypeError):
                 continue
-            if isinstance(snapshot,dict):
-                for key in counters:
-                    counters[key]+=count(snapshot.get(key))
-        values=[(label,number(counters[key])) for key,label in (
-            ('published','Подтверждено'),('attempts','Попыток'),('moderation','На модерации'),('pending','Не подтверждено'))]
-        detail=f'Заказов в отчёте · {number(len(local))}' if local else 'Заказов пока нет.'
-        rich,plain=screen('Статистика заказов',values if local else (),subtitle=detail)
-        orders='bot_tasks:0' if self.owner(uid) else 'tasks'
-        await self.tg.rich(uid,rich,plain,keyboard([('Мои заказы',orders,'primary')],
-                                                  [('↶ Отчёты и расписание','tools',None)]))
+            if not isinstance(snapshot,dict):
+                continue
+            seen=False
+            for key in counters:
+                value=snapshot.get(key)
+                if ((type(value) is int and value>=0)
+                        or (isinstance(value,str) and re.fullmatch(r'[0-9]{1,20}',value))):
+                    counters[key]+=count(value)
+                    samples[key]+=1
+                    seen=True
+            measured+=seen
+        values=[(label,number(counters[key]) if samples[key] else 'Нет данных') for key,label in (
+            ('attempts','Попытки'),('published','Подтверждено'),('moderation','На модерации'),('pending','Не подтверждено'))]
+        detail=f'Последние заказы Proxima Soft · {number(len(local))}' if local else 'Заказов Proxima Soft пока нет.'
+        caption=''
+        if local and not measured:
+            caption='По этим заказам пока нет данных о результатах.'
+        elif measured < len(local):
+            caption=f'Есть данные по {number(measured)} из {number(len(local))} заказов.'
+        elif any(sample < measured for sample in samples.values()):
+            caption='Некоторые показатели доступны не для всех заказов.'
+        rich,plain=screen('▥ Статистика заказов',values if measured else (),subtitle=detail,caption=caption)
+        owner=self.owner(uid)
+        orders='bot_tasks:0' if owner else 'tasks'
+        back='↶ Отчёты и расписание' if owner else '↶ Отчёты'
+        await self.tg.rich(uid,rich,plain,keyboard(
+            [('Мои заказы',orders,'primary')],
+            [(back,'tools',None)]))
 
     async def tasks(self,uid:int,page:int=0,*,view:str='all')->None:
         owner = self.owner(uid)
@@ -747,10 +770,12 @@ class BotApp:
             note=safe_api_error(exc.code)
         await self.order_limit_prompt(uid,limit,token,note=note)
 
-    async def refresh_task(self,uid:int,job:dict)->None:
+    async def refresh_task(self,uid:int,job:dict,*,report_route:str='')->None:
         if job['upstream_id'] and job['state']!='reconcile':
             result=await self.api.task(job['upstream_id'])
             self.save_verified_snapshot(job,result)
+        if report_route:
+            return await self.task(uid,job['task_id'],report_route=report_route)
         await self.task(uid,job['task_id'])
 
     async def create(self,uid:int)->None:

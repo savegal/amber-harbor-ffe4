@@ -330,21 +330,30 @@ class LikesUI:
             rows.append([('♡ Proxima Soft · ссылки на комментарии', 'pl:soft', None)])
         rows.append([('↶ Новый заказ', 'create', None)])
 
+        min_likes = number(int(self.store.settings()['catalog_min_qty']))
         compare_rows = [
-            ('Цель', 'Видео + @username', 'Ссылка на комм.'),
-            ('Минимум', f'От {self.store.settings()["catalog_min_qty"]} лайков', 'Любой от 1'),
-            ('Баланс / прокси', 'Отдельный, без прокси', 'Аккаунты и прокси'),
+            ('Что указать', 'Видео + @username', 'Прямая ссылка'),
+            ('Лайков', f'От {min_likes}', 'От 1'),
+            ('Что нужно', 'Баланс Likes', 'Аккаунты и прокси'),
         ]
         blocks = [
-            _grid_section(None, ('Критерий', 'Proxima Likes · NEW', 'Proxima Soft'), compare_rows, widths=(15, 19, 19)),
+            _grid_section(None, ('Сравнение', 'Proxima Likes', 'Proxima Soft'), compare_rows, widths=(11, 17, 17)),
         ]
         callouts = [
-            _callout('Proxima Likes · NEW\nДля одного главного комментария, найденного вручную. Оплата с отдельного баланса без прокси и аккаунтов.'),
-            _callout('Proxima Soft\nДля главных комментариев и ответов по точным ссылкам. Используется настроенный пул аккаунтов и прокси.'),
+            _callout(
+                'Один комментарий верхнего уровня за заказ. Укажи видео и @username автора комментария. '
+                'Оплата с отдельного баланса; аккаунты и прокси не нужны.',
+                label='Proxima Likes · NEW',
+            ),
+            _callout(
+                'Лайки на комментарии и ответы по прямым ссылкам. '
+                'Используются аккаунты и прокси из твоего пула.',
+                label='Proxima Soft',
+            ),
         ]
         rich, plain = compose_screen(
             '♡ Лайки комментариев',
-            subtitle='Выбери способ запуска лайков на комментарии.',
+            subtitle='Выбери, как запустить лайки на комментарии.',
             blocks=blocks,
             callouts=callouts,
         )

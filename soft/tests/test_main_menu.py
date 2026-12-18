@@ -36,6 +36,60 @@ class MockAPI:
         return self.accounts_payload or {'accounts': [], 'total': 0}
 
 
+def test_hub_member_menu_and_proxy_report_keep_context():
+    async def run():
+        db = ExtendedStore(':memory:')
+        try:
+            uid = 7
+            db.grant(uid, 30)
+            app = ProximaApp(Config('bot', 'tok', 99, hub_mode=True), db, MockTG(), MockAPI())
+
+            async def read_task(upstream_id):
+                return {'id': upstream_id, 'state': 'running', 'proxyBytes': 0}
+
+            app.api.task = read_task
+
+            def actions():
+                return [b['callback_data'] for row in app.tg.out[-1][2]['inline_keyboard'] for b in row]
+
+            async def click(action):
+                assert action in actions()
+                await app.callback(uid, {'data': action})
+
+            await app.show_home(uid, quick=True)
+            assert actions()[0] == 'create'
+            assert {'proxies', 'accounts', 'images', 'settings', 'access', 'tools', 'tasks'} <= set(actions())
+            assert {'templates', 'schedules', 'order_help'}.isdisjoint(actions())
+            await click('tools')
+            assert actions() == ['traffic:report', 'stats', 'home']
+            await click('traffic:report')
+            assert 'Нет замеров' in app.tg.out[-1][1]
+
+            db.assign(uid, 'acc7')
+            task_id = db.queue_task(uid, 'Замер', 'fetch', {'assets': {'accountIds': ['acc7']}})
+            db.transition(task_id, 'running', upstream_id='provider1', snapshot={'proxyBytes': 0})
+            await click('traffic:report')
+            assert '0 Б' in app.tg.out[-1][1]
+            assert 'Точные замеры' in app.tg.out[-1][1]
+            await click('traffic:report:orders:0:month:date')
+            await click('traffic:report:orders:0:month:usage')
+            await click(f'traffic:report:task:{task_id}:0:month:usage')
+            await click(f'traffic:report:refresh:{task_id}:0:month:usage')
+            await click('traffic:report:orders:0:month:usage')
+            await click('traffic:report')
+            await click('traffic:report:prev')
+            await click('tools')
+            await click('stats')
+            assert 'Статистика заказов' in app.tg.out[-1][1]
+            await click('tools')
+            await click('home')
+            assert 'proxies' in actions()
+        finally:
+            db.close()
+
+    asyncio.run(run())
+
+
 def test_main_menu_formatting_with_exact_user_numbers():
     db = ExtendedStore(':memory:')
     app = BotApp(Config('token', 'key', 99), db, MockTG(), MockAPI())

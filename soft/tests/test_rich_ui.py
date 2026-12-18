@@ -194,8 +194,7 @@ def test_home_prioritises_next_action_and_preserves_scoped_navigation(rich):
             method,payload=app.tg.calls[-1]
             assert method==('sendRichMessage' if rich else 'sendMessage')
             actions=validate_rich(payload) if rich else keyboard_callbacks(payload)
-            assert actions=={'create','tasks','accounts','templates','images','proxies','tools','settings','access','ws:menu',
-                             'local_orders:open:0','local_orders:queued:0'}
+            assert actions=={'create','tasks','accounts','images','proxies','tools','settings','access','ws:menu'}
             body=payload['rich_message']['html'] if rich else payload['text']
             if rich:
                 assert body.index('data="create" style="success"')<body.index('<table')
@@ -218,13 +217,12 @@ def test_home_prioritises_next_action_and_preserves_scoped_navigation(rich):
             await app.show_home(10)
             _,payload=app.tg.calls[-1]
             if rich:
-                assert 'data="acctimp:self" style="primary"' in payload['rich_message']['html']
-                assert 'accounts' in validate_rich(payload)
-                assert 'create' not in validate_rich(payload)
+                assert 'data="create" style="success"' in payload['rich_message']['html']
+                assert {'create','acctimp:self','accounts','proxies'} <= validate_rich(payload)
             else:
-                assert payload['reply_markup']['inline_keyboard'][0][0]['callback_data']=='acctimp:self'
-                assert 'accounts' in keyboard_callbacks(payload)
-                assert 'create' not in keyboard_callbacks(payload)
+                top=payload['reply_markup']['inline_keyboard'][0]
+                assert [button['callback_data'] for button in top]==['create','acctimp:self']
+                assert {'accounts','proxies'} <= keyboard_callbacks(payload)
 
             await app.show_home(11)
             _,payload=app.tg.calls[-1]
@@ -672,7 +670,7 @@ def test_restricted_modes_hide_and_block_member_access_but_keep_owner_access():
             await app.tools_menu(7)
             tool_actions=validate_rich(app.tg.calls[-1][1])
             assert {'new:fetch','new:feedwarm'}.isdisjoint(tool_actions)
-            assert tool_actions=={'stats','schedules','traffic','order_help','proxies','home'}
+            assert tool_actions=={'stats','traffic:report','home'}
 
             await app.create(7)
             create_actions=validate_rich(app.tg.calls[-1][1])
