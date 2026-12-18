@@ -69,8 +69,8 @@ def test_opening_the_bot_requires_approval_and_keeps_order_subscription_separate
             home=messages_to(app,NEWCOMER)[-1]
             rich_callbacks=re.findall(r'data="([^"]+)"',home.get('rich_message',{}).get('html',''))
             routes=[app.registry.callback_route(button) for button in (*rich_callbacks,*callbacks(home))]
-            assert routes[0]==('main','access')
-            assert ('main','create') not in routes
+            assert routes[0]==('main','create')
+            assert ('main','access') in routes
             assert app.db.user(NEWCOMER)['expires_at']==0
             assert not app.db.is_active(NEWCOMER,OWNER) and not app.db.account_ids(NEWCOMER)
             await app.handle_chat_update(query(NEWCOMER,9,packed))

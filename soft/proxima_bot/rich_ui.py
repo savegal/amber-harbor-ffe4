@@ -201,7 +201,7 @@ def order_entry(title:str,action:str,status:str,kind:str,progress:str='',context
     return rich+button_row((open_label,action,'link')),plain
 
 
-def home_card(metrics:dict,*,access:str='',pool:str='',orders:tuple[int,int]|None=None,
+def home_card(metrics:dict,*,access:str='',pool:str='',orders:tuple[int,int]|None=None,paused:int|None=None,
               order_label:str='Мои заказы',primary:tuple[str,str,str|None]|None=None,
               secondary:tuple[str,str,str|None]|None=None,
               title:str=HOME_TITLE,description:str='')->tuple[str,str]:
@@ -231,7 +231,10 @@ def home_card(metrics:dict,*,access:str='',pool:str='',orders:tuple[int,int]|Non
     overview=[('Аккаунты',accounts)]
     if orders is not None:
         running,queued=orders
-        overview.append((order_label,f'В работе {number(running)} · ждут {number(queued)}'))
+        if paused is None:
+            overview.append((order_label,f'В работе {number(running)} · ждут {number(queued)}'))
+        else:
+            overview.extend([('Выполняются',number(running)),('В очереди',number(queued)),('На паузе',number(paused))])
     rich+=rich_table(('Сводка','Сейчас'),overview)
     plain+='\n\n'+'\n'.join(f'{h(label)} · <b>{h(value)}</b>' for label,value in overview)
     if metrics.get('web_only'):

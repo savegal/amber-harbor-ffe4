@@ -12,7 +12,7 @@ from hashlib import blake2s, sha256
 from urllib.parse import quote, urlsplit
 
 from .account_checks import read_workspace_account_check
-from .accounts import ACCOUNT_STATUS, account_health_summary, check_status, has_proxy_binding, session_state
+from .accounts import ACCOUNT_STATUS, account_counts, account_health_summary, check_status, has_proxy_binding, session_state
 from .admin_panel import csv_safe
 from .api import ACCOUNT_FOLDER_ID, ACCOUNT_PAGE_SIZE, ApiError
 from .bot import safe_api_error
@@ -33,8 +33,8 @@ SESSION_FILTERS = {
     'all': 'Все', 'active': 'Активные', 'expired': 'Истёкшие',
     'error': 'С ошибками', 'unknown': 'Не проверены',
 }
-MEMBER_FILTERS = {**SESSION_FILTERS, 'web_only':'Только веб', 'missing':'Не найдены'}
-SESSION_MARKS = {'all':'▤', **{key:label[0] for key,label in ACCOUNT_STATUS.items()}}
+MEMBER_FILTERS = {**SESSION_FILTERS, 'web_only':'Только веб', 'missing':'Не найдены', 'problems':'Проблемные'}
+SESSION_MARKS = {'all':'▤','problems':'!', **{key:label[0] for key,label in ACCOUNT_STATUS.items()}}
 
 
 def session_filters(prefix, selected, counts, *, member=False):
@@ -121,42 +121,64 @@ class AccountConsoleMixin:
         return bool(VALID_ID.fullmatch(aid) and (self.owner(uid) or (
             self.db.is_active(uid,self.cfg.owner_id) and aid in self.db.account_ids(uid))))
 
-    async def accounts(self,uid:int,page:int=0,status_filter:str='')->None:
+    async def accounts(self,uid:int,page:int|None=None,status_filter:str='',*,refresh=False)->None:
         status = status_filter or 'all'
         if self.owner(uid):
-            return await self.account_inventory(uid,page,status)
+            return await self.account_inventory(uid,page or 0,status)
         if not self.db.is_active(uid,self.cfg.owner_id):
             return await self.access(uid)
         if status not in MEMBER_FILTERS:
             return
         import_row = [('↑ Загрузить аккаунты','acctimp:self','success')]
-        if self.db.account_import(uid,target_id=uid):
-            import_row.append(('▤ Последний импорт',f'acctimp:last:{uid}',None))
         ids = self.db.account_ids(uid)
+        last=self.db.account_import(uid,target_id=uid)
+        history=[('▥ История импорта',f'acctimp:history:{uid}:0',None)] if last else []
+        navigation=[('↶ Назад','hub:back',None),('⌂ Главная','hub:main',None)] if self.cfg.hub_mode else [HOME_BACK]
         if not ids:
             rich,plain = screen('Мои аккаунты',subtitle='В списке пока нет аккаунтов.',
                 caption='Нажми «Загрузить аккаунты» и пришли файл TXT, JSON или архив. Перед импортом можно проверить список.')
-            return await self.section_screen(uid,'accounts',rich,plain,keyboard(import_row,[HOME_BACK]))
+            return await self.section_screen(uid,'accounts',rich,plain,keyboard(import_row,history,navigation))
 
         query = self.db.preferences(uid).get('member_account_search','')
         controls = [
-            [('✓ Проверить все','check_pool','primary'),('Сводка сессий','accounts_summary',None)],
             [('⌕ Найти по нику','ac:find',None),('× Сбросить поиск','ac:reset',None)] if query else
             [('⌕ Найти по нику','ac:find',None)],
-            import_row,
-            [('◈ Мои прокси','proxies',None),('⇩ Все в CSV','ac:export',None)],
         ]
+        if refresh:
+            self.invalidate_account_views(uid)
         try:
-            accounts = await self.assigned_accounts(ids)
+            accounts,stamp = await self.account_display_snapshot(uid,ids,refresh=refresh)
         except ApiError as exc:
             rich,plain = screen('Мои аккаунты',subtitle=self.account_error_message(uid,exc))
             return await self.section_screen(uid,'accounts',rich,plain,keyboard(
-                [('↻ Повторить',f'ac:mine:{status}:{page}','primary')],*controls,[HOME_BACK]))
+                [('↻ Повторить','ac:refresh' if page is None else f'ac:refresh:{status}:{page}','primary')],
+                import_row,*controls,navigation))
         if not self.db.is_active(uid,self.cfg.owner_id):
             return await self.access(uid)
         if set(ids)!=set(self.db.account_ids(uid)):
             return await self.say(uid,'Пул изменился. Открой список заново.',
                                   keyboard([('↻ Мои аккаунты','accounts','primary')]))
+        if page is None:
+            counts=account_counts(ids,accounts)
+            rows=[('Всего аккаунтов',len(ids)),('✓ Активные',counts['active']),('↗ Только веб',counts['web_only']),
+                  ('× Сессия истекла',counts['expired']),('! Ошибка проверки',counts['error']),
+                  ('○ Не проверены',counts['unknown'])]
+            if counts['missing']:
+                rows.append(('Не найдены',counts['missing']))
+            rows.append(('Обновлено',self.format_date(stamp)))
+            if last:
+                result=last['summary']
+                when=self.format_date(result['created_at']) if result.get('created_at') else 'Последний запуск'
+                outcome=f'Добавлено {number(result["created"])}' if 'created' in result else f'Записей {number(result["total"])}'
+                rows.append(('Последний импорт',f'{when} · {outcome}'))
+            rich,plain=table_html('◇ Мои аккаунты',rows)
+            problems=counts['expired']+counts['error']+counts['missing']
+            return await self.section_screen(uid,'accounts',rich,plain,keyboard(
+                import_row,[('▤ Список аккаунтов','ac:list',None),('⌕ Поиск','ac:find',None)],
+                [('✓ Проверить все','check_pool',None),('◈ Прокси','proxies',None)],
+                [('▥ История импорта',f'acctimp:history:{uid}:0',None),('⇩ Экспорт','ac:export',None)],
+                [(f'Проблемные · {problems}','ac:mine:problems:0','primary')] if problems else [],
+                [('↻ Обновить','ac:refresh',None)],navigation))
         counts = dict.fromkeys(ACCOUNT_STATUS,0)
         matches = []
         for index,aid in enumerate(ids,1):
@@ -166,9 +188,10 @@ class AccountConsoleMixin:
                 continue
             state = session_state(account)
             counts[state] += 1
-            if status in ('all',state):
+            if status in ('all',state) or (status=='problems' and state in ('expired','error','missing')):
                 matches.append((aid,username or f'Аккаунт {index}',state))
         counts['total'] = sum(counts.values())
+        counts['problems'] = counts['expired']+counts['error']+counts['missing']
         total = len(matches)
         pages = max(1,(total+LIST_SIZE-1)//LIST_SIZE)
         page = min(max(0,page),pages-1)
@@ -201,7 +224,7 @@ class AccountConsoleMixin:
         prefix = 'accounts_page:' if status=='all' else f'ac:mine:{status}:'
         nav = pagination(prefix,page,page+1<pages)
         body,text,rows = account_list_body(filters,cards,nav)
-        controls.append([('↻ Обновить',f'ac:mine:{status}:{page}',None),HOME_BACK])
+        controls.append([('↻ Обновить',f'ac:refresh:{status}:{page}',None),('↶ Мои аккаунты','accounts',None)])
         await self.section_screen(uid,'accounts',rich+body,plain+text,keyboard(*controls),
                                   fallback_keyboard=keyboard(*rows,*controls))
 
@@ -218,7 +241,7 @@ class AccountConsoleMixin:
             [('Сводка сессий','ac:health','primary'),('Проверить все','owner_show:accounts_check',None)],
             [('▤ Папки кабинета','ac:folders:0',None)],
             [('↑ Импорт себе','upload:cookies','success')] + (
-                [('▤ Последний импорт',f'acctimp:last:{uid}',None)] if self.db.account_import(uid,target_id=uid) else []),
+                [('▥ История импорта',f'acctimp:history:{uid}:0',None)] if self.db.account_import(uid,target_id=uid) else []),
             [('◈ Прокси','proxies',None),('↶ Панель','admin',None)],
         ]
         if query:
@@ -679,6 +702,7 @@ class AccountConsoleMixin:
             return await self.say(uid,self.account_error_message(uid,exc),
                                   self.owner_keyboard([('↶ Аккаунт','account:'+aid,None)]))
         self.db.log(uid,'account_'+action,aid)
+        self.invalidate_account_views(self.db.account_assignee(aid) or uid)
         await self.account_info(uid,aid,view,context=context,page=page)
 
     async def workspace_accounts(self, *, status:str='')->AsyncIterator[tuple[str,dict]]:
@@ -1076,8 +1100,14 @@ class AccountConsoleMixin:
                 await self.account_info(uid,aid,context=context,page=page)
             return True
         if not self.owner(uid):
-            if action=='mine' and len(parts)==2 and re.fullmatch(r'[0-9]{1,7}',parts[1]):
-                await self.accounts(uid,int(parts[1]),parts[0])
+            if action in ('list','refresh') and not parts:
+                if action=='list':
+                    self.clear_member_account_search(uid)
+                    await self.accounts(uid,0)
+                else:
+                    await self.accounts(uid,refresh=True)
+            elif action in ('mine','refresh') and len(parts)==2 and re.fullmatch(r'[0-9]{1,7}',parts[1]):
+                await self.accounts(uid,int(parts[1]),parts[0],refresh=action=='refresh')
             elif action in ('find','reset','cancel_find') and not parts:
                 if not self.db.is_active(uid,self.cfg.owner_id):
                     await self.access(uid)
@@ -1091,10 +1121,8 @@ class AccountConsoleMixin:
                     if draft and draft['mode']==DRAFT_MODE and draft['step']=='member_search':
                         self.db.clear_draft(uid)
                     if action=='reset':
-                        prefs = self.db.preferences(uid)
-                        prefs.pop('member_account_search',None)
-                        self.db.set_preferences(uid,prefs)
-                    await self.accounts(uid)
+                        self.clear_member_account_search(uid)
+                    await self.accounts(uid,0 if action=='reset' or self.db.preferences(uid).get('member_account_search') else None)
             return True
         if (action in ('card','check','profile') and len(parts)==3 and VALID_ID.fullmatch(parts[0])
                 and (parts[1] in SESSION_FILTERS or re.fullmatch(r'folder_(?:none|[0-9a-f]{8})',parts[1]))
@@ -1185,6 +1213,12 @@ class AccountConsoleMixin:
             await self.account_like_apply(uid,parts[0],cancel=action=='cancel_like')
         return True
 
+    def clear_member_account_search(self,uid:int)->None:
+        prefs=self.db.preferences(uid)
+        if 'member_account_search' in prefs:
+            prefs.pop('member_account_search')
+            self.db.set_preferences(uid,prefs)
+
     async def account_console_input(self,uid:int,text:str)->bool:
         draft = self.db.draft(uid)
         if not draft or draft['mode']!=DRAFT_MODE:
@@ -1201,7 +1235,7 @@ class AccountConsoleMixin:
                 return True
             self.db.clear_draft(uid)
             self.db.set_preferences(uid,{**self.db.preferences(uid),'member_account_search':value})
-            await self.accounts(uid)
+            await self.accounts(uid,0)
             return True
         if not self.owner(uid):
             return True

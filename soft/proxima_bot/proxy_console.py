@@ -17,7 +17,7 @@ from .presentation import error_breakdown, h, keyboard, number, pagination, publ
 from .proxy_traffic import (PROXY_CHECK, PROXY_LIST, PROXY_SOURCE_LABELS, ensure_proxy_workspace_idle, format_proxy_bytes,
                             free_proxy_allowance, proxy_endpoint as _endpoint, proxy_row_status as _proxy_status,
                             require_check_idle)
-from .proxy_upload import CabinetProxyUploadMixin, UPLOAD
+from .proxy_upload import CabinetProxyUploadMixin, PROBE_BUTTON, UPLOAD
 from .proxy_ui import FILTERS, MARKERS, PAGE_SIZE, ProxyPage, short_name
 from .rich_ui import HOME_BACK, screen
 
@@ -251,7 +251,7 @@ class ProxyConsoleMixin(CabinetProxyUploadMixin):
             except ApiError:
                 rich,plain = screen('◈ Прокси кабинета',subtitle='Список прокси сейчас недоступен.')
                 return await self.section_screen(uid,'proxies',rich,plain,self.owner_keyboard(
-                    OWNER_REPORTS, OWNER_TRAFFIC, OWNER_TOOLS,
+                    OWNER_REPORTS, [PROBE_BUTTON], OWNER_TRAFFIC, OWNER_TOOLS,
                     [('↻ Обновить список','proxies','primary'),('Ход проверки','px:status',None)], [HOME_BACK]))
         if not self.db.is_active(uid,self.cfg.owner_id):
             return await self.access(uid)
@@ -301,30 +301,32 @@ class ProxyConsoleMixin(CabinetProxyUploadMixin):
         if workspace_aware:
             controls.append([('Выбрать источник','ws:proxy-source','primary')])
         if can_buy:
-            controls.append([('Открыть счёт за трафик' if pending else 'Пополнить трафик кабинета','pay:proxy','success')])
+            controls.append([('Открыть счёт за трафик' if pending else 'Трафик кабинета','pay:proxy',None)])
         personal = getattr(self,'proxy_workspace_for',lambda _uid,_mode:None)(uid,'personal')
         allowed = (self.proxy_upload_enabled_for(uid,personal) if personal and hasattr(self,'proxy_upload_enabled_for')
                    else getattr(self,'proxy_import_policy',lambda _uid:True)(uid))
         if personal:
             controls.append([('Личные прокси',f'ws:proxy:{personal}','primary')] +
-                            ([('↑ Импортировать',f'ws:proxy-import:{personal}',None)] if allowed else []))
+                            ([('↑ Добавить свои',f'ws:proxy-import:{personal}',None)] if allowed else []))
         elif hasattr(self,'open_personal_import'):
-            controls.append([('↑ Импортировать прокси','ws:proxy-import','primary')])
+            controls.append([('↑ Добавить свои','ws:proxy-import',None)])
         elif allowed:
-            controls.append([('Импортировать прокси','pp:import_info',None)])
+            controls.append([('↑ Добавить свои','pp:import_info',None)])
         if workspace_aware and personal and not allowed:
             controls.append([('Статус импорта','ws:proxy-help',None)])
         elif not workspace_aware and not allowed:
             hints.append('Загрузка личных прокси выключена. Доступ может открыть владелец.')
-        shop = self.proxy_store_controls(uid)
+        shop = [(('Личные прокси · Flash' if route=='pay:budget' or route.startswith('ws:budget:') else label),route,None)
+                for label,route,_ in self.proxy_store_controls(uid)]
         if can_buy and any(label=='Купить пакет прокси' for label,_,_ in shop):
             hints.append('Пакет прокси добавляет свои подключения. Пополнение трафика действует в этом кабинете.')
         controls.append(shop)
-        controls.append([('Мой трафик','traffic',None),('Мои аккаунты','accounts',None)])
+        controls.append([('▥ Расход','traffic:report',None),('Мои аккаунты','accounts',None)])
         options = [('Источник прокси','ws:proxy-source',None)] if hasattr(self,'proxy_import_policy') and not workspace_aware else []
         controls.append(options + [('↻ Обновить','proxies',None)])
         rich,plain = table_html('◈ Мои прокси',rows,'\n'.join(hints))
-        await self.section_screen(uid,'proxies',rich,plain,keyboard(*controls,[HOME_BACK]))
+        navigation=[('↶ Назад','hub:back',None),('⌂ Главная','hub:main',None)] if self.cfg.hub_mode else [HOME_BACK]
+        await self.section_screen(uid,'proxies',rich,plain,keyboard(*controls,navigation))
 
     async def _proxy_list(self, uid:int, status:str, page:int, selection:dict|None = None, *, mark='')->None:
         inventory = await proxy_inventory(self.api)
@@ -400,7 +402,7 @@ class ProxyConsoleMixin(CabinetProxyUploadMixin):
                 rich,plain = table_html('◈ Прокси кабинета',summary,notice)
             else:
                 rich,plain = screen('◈ Прокси кабинета',subtitle=notice)
-            before = [OWNER_REPORTS,checks]
+            before = [OWNER_REPORTS,checks,[PROBE_BUTTON]]
             refresh = f'px:list:{status}:{view.page}' if view.suffix else 'proxies'
             tools = [('⌕ Найти по ID','px:find',None)] if len(states)>PAGE_SIZE else []
             if view.visible:
@@ -565,8 +567,16 @@ class ProxyConsoleMixin(CabinetProxyUploadMixin):
     async def start_proxy_check(self, uid:int, ids:list[str]|None = None)->None:
         if not self.owner(uid):
             return
-        with self.db.account_action(None):
-            result,started = await request_proxy_check(self.api,ids)
+        try:
+            with self.db.account_action(None):
+                result,started = await request_proxy_check(self.api,ids)
+        except ApiError as exc:
+            if (exc.status, exc.code) != (409, 'bot_proxies_check_unavailable'):
+                raise
+            return await self.say(uid, '<b>Tokora не запустил проверку</b>\n\n'
+                'Данные для подключения к этим прокси хранятся в TT-боте. '
+                'Если у тебя есть адреса и данные для входа, загрузи их в «Проверить по списку».',
+                keyboard([PROBE_BUTTON], [('↶ Прокси',PROXY_MENU,None)]))
         if started:
             self.db.log(uid,'proxies_check',str(len(ids)) if ids is not None else 'all')
         await self.live_cards.open_proxy_check(uid,result)
@@ -717,7 +727,8 @@ class ProxyConsoleMixin(CabinetProxyUploadMixin):
     async def _proxy_action(self, uid:int, action:str, args:list[str])->None:
         if not args:
             handlers = {'status':self.show_proxy_check,'check':self.start_proxy_check,'find':self.proxy_find,
-                        'stop':self.prompt_stop_proxy_check,'cli':self.prompt_proxy_upload,'import':self.prompt_proxy_upload,'balance':self.show_proxy_balance}
+                        'stop':self.prompt_stop_proxy_check,'cli':self.prompt_proxy_upload,'import':self.prompt_proxy_upload,
+                        'balance':self.show_proxy_balance,'probe':self.prompt_proxy_probe}
             if action in handlers:
                 return await handlers[action](uid)
         if action=='save_import' and len(args)==1:

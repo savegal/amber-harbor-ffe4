@@ -175,6 +175,9 @@ class ImportSummary:
     conflicts:int=0
     rejected:int=0
     unverified:int=0
+    created:int=0
+    updated:int=0
+    uncertain:int=0
     stopped:str=''
     diagnostic:dict=field(default_factory=dict)
 
@@ -310,11 +313,16 @@ def _commit_account_result(db: Store, uid: int, summary: ImportSummary, seen: se
     status = session_state(account)
     detail = {
         'id': aid,
+        'created': result['created'],
         'status': status if status != 'unknown' else '',
         'username': (username if isinstance(username, str) and username.isascii()
                      and 1 <= len(username) <= 32 and username.replace('_', 'a').replace('.', 'a').isalnum() else ''),
     }
     summary.assigned += 1
+    if result['created']:
+        summary.created += 1
+    else:
+        summary.updated += 1
     if not ready:
         summary.pending += 1
     if on_assignment:
@@ -324,7 +332,7 @@ def _commit_account_result(db: Store, uid: int, summary: ImportSummary, seen: se
 
 def _record_api_failure(summary: ImportSummary, exc: ApiError) -> tuple[str, dict, bool]:
     if isinstance(exc, ImportWriteUnconfirmed):
-        summary.rejected += 1
+        summary.uncertain += 1
         summary.stopped = 'Сервис не подтвердил зачисление аккаунта. Для сверки обратись к владельцу.'
         actual = exc.__cause__ if isinstance(exc.__cause__, ApiError) else exc
         summary.diagnostic = request_diagnostic(actual)
@@ -347,6 +355,7 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                             on_progress:Callable[[ImportSummary],None]|None=None,
                             on_assignment:Callable[[str,bool],None]|None=None,
                             on_entry:Callable[[int,str,dict],None]|None=None,
+                            on_write:Callable[[list[int]],None]|None=None,
                             should_stop:Callable[[],bool]|None=None,
                             self_service:bool=False,allowed:Callable[[],bool]|None=None,
                             concurrency:int=1)->ImportSummary:
@@ -425,6 +434,8 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                         break
                     if allowed and not allowed():
                         raise ValueError('Доступ или пул аккаунтов изменился. Открой импорт заново.')
+                    if on_write:
+                        on_write([batch[idx][0] for idx in write_indices])
                     writes=await asyncio.gather(*[
                         _write_entry(pacer,api,batch[idx][1],exists=check_meta[idx][0],aid=check_meta[idx][1],self_service=self_service)
                         for idx in write_indices
@@ -434,7 +445,7 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                             if isinstance(res,ApiError):
                                 outcomes[idx]=('err',res)
                             else:
-                                raise res
+                                outcomes[idx]=('err',ImportWriteUnconfirmed())
                         else:
                             outcomes[idx]=('result',res)
         except ValueError as exc:
@@ -471,7 +482,7 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
             if kind=='unstarted':
                 break
             summary.attempted+=1
-            outcome,detail='rejected',{}
+            outcome,detail=('uncertain' if kind=='result' else 'rejected'),{}
             try:
                 if kind=='skip':
                     outcome=str(val)
@@ -485,7 +496,8 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                     outcome,detail,fatal=_record_api_failure(summary,val)
                     if fatal:fatal_stop=True
             except ImportWriteUnconfirmed as exc:
-                outcome,detail,fatal_stop=_record_api_failure(summary,exc)
+                outcome,detail,fatal=_record_api_failure(summary,exc)
+                fatal_stop = fatal_stop or fatal
             finally:
                 if on_entry:on_entry(number,outcome,detail)
             # All writes in this batch have returned. A failure stops the next batch,

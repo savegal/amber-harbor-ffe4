@@ -10,11 +10,11 @@ import aiohttp
 from .api import read_json
 
 
-FLASH_HOST = 'https://www.flashproxy.com'
-FLASH_KEY_PAGE = FLASH_HOST + '/dashboard/api'
+FLASH_HOST = 'https://dashboard.flash.io'
+FLASH_KEY_PAGE = FLASH_HOST + '/developers'
 FLASH_KEY_PROMPT = 'Ответь на это сообщение ключом Flash API.'
 FLASH_STORE_PRODUCT = 'budget_proxy'
-FLASH_STORE_TITLE = 'Недорогие прокси'
+FLASH_STORE_TITLE = 'Личные прокси · Flash'
 FLASH_TOKEN = re.compile(r'fpk_live_[A-Za-z0-9_-]{8,256}')
 FLASH_PRODUCT = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
 FLASH_PLAN_ID = re.compile(r'[A-Za-z0-9_-]{1,128}')
@@ -132,6 +132,24 @@ class FlashClient:
         if not isinstance(plan, str) or not FLASH_PLAN_ID.fullmatch(plan):
             raise FlashError()
         result = await self.request('GET', '/plans/' + quote(plan, safe='') + '/usage')
+        return self.parse_lite_usage(result, plan)
+
+    async def lite_usage_multiple(self, wanted):
+        plans = (await self.request('GET', '/usage')).get('plans')
+        if not isinstance(plans,list):
+            raise FlashError()
+        found = {}
+        for row in plans:
+            if not isinstance(row,dict) or not isinstance(plan:=row.get('plan_id'),str) or plan not in wanted:
+                continue
+            try:
+                found[plan] = self.parse_lite_usage(row,plan)
+            except FlashError:
+                continue
+        return found
+
+    @staticmethod
+    def parse_lite_usage(result, plan):
         usage = result.get('usage')
         status = result.get('status')
         if (result.get('plan_id') != plan or result.get('product') != FLASH_LITE_PRODUCT
@@ -155,6 +173,14 @@ class FlashClient:
             raise FlashError()
         return FlashUsage(plan, 'Residential Lite', _bytes(usage.get('bytes_used')), remaining, limit,
                           _bytes(usage.get('queued_bytes')), status)
+
+    async def extension_quote(self, plan, gb):
+        if not isinstance(plan,str) or not FLASH_PLAN_ID.fullmatch(plan) or type(gb) is not int or gb < 1:
+            raise FlashError()
+        result=await self.request('GET', '/plans/' + quote(plan,safe='') + '/extend/quote',params={'gb':gb})
+        if result.get('plan_id')!=plan or result.get('added')!={'gb':gb} or result.get('currency')!='USD':
+            raise FlashError()
+        return _dollars(result.get('price_usd'))
 
     async def verify_new_lite_purchase(self, plan, *, paid_at, volume):
         offset = 0

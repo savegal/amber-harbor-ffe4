@@ -28,8 +28,8 @@ PAGE_SIZE = 6
 USAGE_PAGE_SIZE = 3
 PURCHASE_DECLINED = {'INSUFFICIENT_BALANCE', 'INVALID_REQUEST', 'PURCHASE_NOT_SUPPORTED',
                      'PRICE_MISMATCH', 'PAYMENT_REFUSED', 'UNAUTHORIZED', 'FORBIDDEN'}
-LITE_STAGE = {'preparing':'Готовим прокси', 'setup':'Ждёт подключения личных прокси',
-              'checking':'Проверяем и подключаем', 'connected':'Пакет готов', 'review':'Подключение уточняется'}
+LITE_STAGE = {'preparing':'Подключаем', 'setup':'Ждёт подключения личных прокси',
+              'checking':'Проверяем и подключаем', 'connected':'Готов к подключению', 'review':'Требуется внимание'}
 LITE_DELIVERY_HINT = {
     'pool':'Владелец должен подключить личный пул. Оплата уже учтена.',
     'supplier':'Бот ждёт доступ к тарифу у поставщика.',
@@ -123,7 +123,7 @@ class FlashMixin:
             await self.say(uid, 'Хранилище ключей сейчас недоступно.')
             return False
         self.db.conn.execute('UPDATE flash_config SET api_key=?,permissions=? WHERE id=1',
-                             (encrypted, ','.join(sorted(permissions & {'usage', 'purchase', 'proxies'}))))
+                             (encrypted, ','.join(sorted(permissions & {'usage', 'purchase', 'proxies','extend'}))))
         await self.flash_dashboard(uid, note='Ключ проверен и сохранён.')
         return True
 
@@ -437,6 +437,15 @@ class FlashMixin:
             return 'Уточняем выкуп' if review else 'Выкуп в обработке'
         return 'Оплачено · готовится'
 
+    @staticmethod
+    def flash_balance_status(usage):
+        if usage is None or usage.remaining is None:
+            return 'Остаток неизвестен'
+        if usage.remaining:
+            return ''
+        return {'expired':'Срок тарифа истёк','suspended':'Тариф приостановлен',
+                'cancelled':'Тариф отменён'}.get(usage.status,'Ждёт активации трафика' if usage.queued else 'Трафик закончился')
+
     async def flash_orders_screen(self, uid, page, *, waiting=False):
         owner = self.owner(uid)
         if not owner and not self.member_payable(uid):
@@ -446,7 +455,7 @@ class FlashMixin:
         params = () if owner else (uid,)
         total = self.db.conn.execute(f'SELECT count(*) FROM {FLASH_ORDERS} WHERE {conditions}', params).fetchone()[0]
         page = min(page, max(0, (total-1)//PAGE_SIZE))
-        rows = self.db.conn.execute(f'''SELECT f.client_id,f.fulfilled_at,f.purchase_product,f.purchase_review,
+        rows = self.db.conn.execute(f'''SELECT f.client_id,f.fulfilled_at,f.purchase_product,f.purchase_review,f.plan_id,
             p.user_id,p.amount,p.proxy_bytes,p.paid_at,d.stage
             FROM {FLASH_ORDERS} WHERE {conditions}
             ORDER BY p.paid_at DESC,f.client_id DESC LIMIT ? OFFSET ?''', (*params, PAGE_SIZE, page*PAGE_SIZE)).fetchall()
@@ -455,10 +464,17 @@ class FlashMixin:
             values.append(('Открытый счёт',f'{format_proxy_bytes(pending["proxy_bytes"])} · {pending["amount"]} USDT'))
             buttons.append([('Открыть счёт','pay:budget:invoice:'+pending['client_id'],'primary'),
                             ('Проверить оплату','pay:budget:check:'+pending['client_id'],None)])
+        service=getattr(self,'flash_lite',None)
+        source=getattr(self,'flash_lite_source','')
+        connected={row['plan_id'] for row in rows if row['stage']=='connected' and row['plan_id']}
+        if service and connected:
+            await service.warm_usage((source,plan) for plan in connected)
         for row in rows:
             subject = self._member_label(row['user_id']) if owner else self.format_date(row['paid_at'])
             status = self.flash_order_status(stage=row['stage'],fulfilled=row['fulfilled_at'],
                                              purchase=row['purchase_product'],review=row['purchase_review'])
+            if service and row['plan_id'] in connected:
+                status=self.flash_balance_status(await service.usage(source,row['plan_id'])) or status
             volume = format_proxy_bytes(row['proxy_bytes'])
             values.append((subject, f'{volume} · {row["amount"]} USDT · {status}'))
             buttons.append([(f'{volume} · {subject[:25]}' if owner else f'{volume} · {status}',
@@ -471,7 +487,8 @@ class FlashMixin:
                              subtitle=f'Оплачено · {total}' if total else 'Оплаченных покупок пока нет.')
         await self.tg.rich(uid, rich, plain, keyboard(*buttons, pagination(prefix, page, (page+1)*PAGE_SIZE<total),
             [('↶ Flash', 'flash:admin', None)] if owner else
-            [('↶ Прокси', 'proxies', None), ('Купить прокси', 'pay:budget', None)]))
+            [('↶ Прокси', 'ws:proxy-home' if hasattr(self,'flash_shop_workspace') else 'proxies', None),
+             ('Купить прокси', 'pay:budget', None)]))
 
     async def flash_order_screen(self, uid, client_id, *, note=''):
         order = self.flash_order(client_id)
@@ -496,13 +513,14 @@ class FlashMixin:
                 values.append(('Израсходовано по пакету', format_proxy_bytes(usage.used)))
             if usage and usage.queued:
                 values.append(('Ждёт активации', format_proxy_bytes(usage.queued)))
-            if usage and usage.remaining == 0 and order['lite_stage']=='connected':
-                queued = usage.status=='active' and bool(usage.queued)
-                state = {'expired':'Срок тарифа истёк','suspended':'Тариф приостановлен',
-                         'cancelled':'Тариф отменён'}.get(usage.status,'Ждёт активации трафика' if queued else 'Трафик закончился')
-                values[0] = ('Статус',state)
-                if not owner and not queued:
+            if order['lite_stage']=='connected':
+                if balance_status:=self.flash_balance_status(usage):
+                    values[0] = ('Статус',balance_status)
+                queued = usage and usage.status=='active' and bool(usage.queued)
+                if not owner and usage and usage.remaining==0 and not queued:
                     buttons.append([('Выбрать новый пакет','pay:budget','primary')])
+                if order['plan_id'] and not queued:
+                    buttons.append([('Проверить пополнение','flash:extendcheck:'+client_id,None)])
             if not note and order['lite_stage']!='connected':
                 note = LITE_DELIVERY_HINT.get(order['lite_reason'],'')
             if traffic := getattr(self, 'flash_order_traffic', None):
@@ -824,6 +842,27 @@ class FlashMixin:
 
     async def flash_callback(self, uid, action):
         owner = self.owner(uid)
+        if match:=re.fullmatch(r'flash:extendcheck:('+INVOICE_ID.pattern+r')', action):
+            client_id=match[1]
+            order=self.flash_order(client_id)
+            if not self.flash_can_view_order(uid,order) or not order['plan_id'] or order['lite_stage']!='connected':
+                return
+            back=keyboard([('↶ К пакету','flash:order:'+client_id,None)])
+            client=self.flash_client()
+            if not client:
+                return await self.say(uid,'Пополнение сейчас не удалось проверить.',back)
+            gb=min(self.flash_prices(),default=1)
+            try:
+                usage=await client.lite_plan_usage(order['plan_id'])
+                if usage.queued:
+                    return await self.say(uid,f'⏳ Уже ждёт активации {format_proxy_bytes(usage.queued)}.',back)
+                price=await client.extension_quote(order['plan_id'],gb)
+            except FlashError as exc:
+                note='Этот пакет не поддерживает пополнение.' if exc.code=='EXTENSION_NOT_SUPPORTED' else 'Пополнение сейчас не удалось проверить.'
+                return await self.say(uid,note,back)
+            details=(f'{gb} ГБ · {amount_text(price)} USD по расчёту Flash.' if owner else
+                     f'Для этого пакета доступно пополнение на {gb} ГБ. Условия оплаты можно уточнить у владельца.')
+            return await self.say(uid,'<b>Пополнение доступно</b>\n\n'+details,back)
         if match := re.fullmatch(r'flash:(mine|queue|orders|usage):([0-9]{1,6})', action):
             section, page = match[1], int(match[2])
             if not owner and section != 'mine':

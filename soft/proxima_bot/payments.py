@@ -269,7 +269,7 @@ class PaymentsMixin:
             [('Выключить приём' if enabled else 'Включить приём',f'bill:toggle:{int(not enabled)}',None)],
             [('Счета','bill:invoices:open:0',None)],
             [('API-токен xRocket','bill:key',None),('Продажа трафика','traffic:settings',None)],
-            [('Недорогие прокси','flash:admin',None)],
+            [(FLASH_STORE_TITLE,'flash:admin',None)],
             [('↶ Панель','admin',None)]))
 
     async def payment_invoices(self,uid:int,view:str,page:int)->None:
@@ -388,10 +388,10 @@ class PaymentsMixin:
                          ('Проверить оплату',prefix+':check'+invoice_ref,None)])
         elif proxy:
             if self.proxy_payment_available(uid) and self.payment_client():
-                rich,plain=screen('Пополнить трафик',subtitle='Пакет расходуется после месячного лимита. Остаток переносится на следующий месяц.')
-                rows=[[(f'{gb} ГБ · {price} USDT',f'{prefix}:new:{gb}',None)] for gb,price in self.proxy_pack_prices().items()]
+                rich,plain=screen('Трафик кабинета',subtitle='Пакет расходуется после месячного лимита. Остаток переносится на следующий месяц.')
+                rows=[[(f'{gb} ГБ · {price} USDT',f'{prefix}:offer:{gb}:{price}',None)] for gb,price in self.proxy_pack_prices().items()]
             else:
-                rich,plain=screen('Пополнить трафик',subtitle='Покупка пакетов сейчас недоступна.')
+                rich,plain=screen('Трафик кабинета',subtitle='Покупка пакетов сейчас недоступна.')
         elif product==FLASH_STORE_PRODUCT:
             if self.flash_shop_available(uid) and self.payment_client():
                 rich,plain=screen(FLASH_STORE_TITLE, subtitle='Выбери пакет. Сумма и способ получения будут видны перед оплатой.',
@@ -409,7 +409,8 @@ class PaymentsMixin:
             rich,plain=screen('Оплата доступа',subtitle='Чтобы получить или продлить доступ, обратись к владельцу.')
         if product==FLASH_STORE_PRODUCT:
             rows.append([('Мои покупки','flash:mine:0',None)])
-        back={'proxy':('↶ Мой трафик','traffic',None), FLASH_STORE_PRODUCT:('↶ Прокси','proxies',None),
+        proxy_home='ws:proxy-home' if hasattr(self,'flash_shop_workspace') else 'proxies'
+        back={'proxy':('↶ Мой трафик','traffic',None), FLASH_STORE_PRODUCT:('↶ Прокси',proxy_home,None),
               'subscription':('↶ Подписка','access',None)}[product]
         await self.tg.rich(uid,rich,plain,keyboard(*rows,[back]))
 
@@ -423,17 +424,35 @@ class PaymentsMixin:
                 or not self.payment_client() or not (price:=self.flash_prices().get(gb))):
             return await self.payment_screen(uid,FLASH_STORE_PRODUCT)
         lite=self.flash_config()['supplier_product']==FLASH_LITE_PRODUCT
-        rich,plain=screen('Пакет прокси',[
-            ('Трафик',f'{gb} ГБ'),('Итого',price+' USDT'),('Оплата','xRocket'),
-            ('Получение','В личном пуле' if lite else 'TXT в «Моих покупках»')],
+        rich,plain=screen('◈ Подтверждение покупки',[
+            ('Тип','Flash Residential Lite' if lite else 'Личные прокси · Flash'),('Объём',f'{gb} ГБ'),
+            ('Кабинет','Личный' if lite else 'Выбирается при импорте'),
+            ('Подключение','Администратор оформит пакет, бот подключит его к личному кабинету' if lite else 'Администратор подготовит TXT в «Моих покупках»'),
+            ('К оплате',price+' USDT')],
             subtitle='Условия изменились. Проверь обновлённый пакет.' if changed else '',
             caption=('После подтверждения платежа бот подготовит пакет. Прокси, уже привязанные к аккаунтам, сохранятся.'
                      if lite else 'Когда список будет готов, бот пришлёт уведомление.'))
         confirm=f'{prefix}:buy:{gb}:{self.flash_offer_fingerprint(gb,price)}'
         await self.tg.rich(uid,rich,plain,keyboard(
-            [('Создать счёт',confirm,'success')],[('↶ К пакетам',prefix,None),('Мои покупки','flash:mine:0',None)]))
+            [('Создать счёт',confirm,'success')],[('Изменить объём',prefix,None),('Мои покупки','flash:mine:0',None)]))
 
-    def reserve_invoice(self,uid,quantity,client,product='subscription',*,offer_fingerprint=''):
+    async def proxy_offer_screen(self,uid,gb,previous=''):
+        prefix=INVOICE_PREFIXES['proxy']
+        price=self.proxy_pack_prices().get(gb)
+        if not price or self.pending_invoice(uid,'proxy') or not self.proxy_payment_available(uid) or not self.payment_client():
+            return await self.payment_screen(uid,'proxy')
+        changed=bool(previous and previous!=price)
+        values=[('Пакет',f'{gb} ГБ')]
+        if changed:
+            values.extend([('Было',previous+' USDT'),('Сейчас',price+' USDT')])
+        else:
+            values.append(('К оплате',price+' USDT'))
+        rich,plain=screen('Трафик кабинета',values,subtitle='Стоимость изменилась' if changed else 'Подтверждение покупки')
+        label=f'Продолжить за {price} USDT' if changed else 'Создать счёт'
+        await self.tg.rich(uid,rich,plain,keyboard([(label,f'{prefix}:buy:{gb}:{price}','primary' if changed else 'success')],
+                                                 [('Отмена',prefix,None)]))
+
+    def reserve_invoice(self,uid,quantity,client,product='subscription',*,offer_fingerprint='',proxy_price=''):
         with self.db._write_transaction():
             if row:=self.pending_invoice(uid,product):
                 return row
@@ -445,6 +464,8 @@ class PaymentsMixin:
                 price = prices.get(quantity)
                 available = self.proxy_payment_available if product=='proxy' else self.flash_shop_available
                 if not price or not available(uid):
+                    return None
+                if proxy_price and price!=proxy_price:
                     return None
                 if offer_fingerprint and offer_fingerprint!=self.flash_offer_fingerprint(quantity,price):
                     return None
@@ -683,30 +704,43 @@ class PaymentsMixin:
             return await self.access(uid)
         if budget and (offer:=re.fullmatch(r'pay:budget:offer:([0-9]{1,2})',action)):
             return await self.flash_offer_screen(uid,int(offer[1]))
+        proxy_offer=re.fullmatch(r'pay:proxy:(offer|buy):([0-9]{1,2}):([^:]+)',action) if proxy else None
+        if proxy_offer and (not MONEY.fullmatch(proxy_offer[3]) or proxy_offer[1]=='offer'):
+            return await self.proxy_offer_screen(uid,int(proxy_offer[2]),proxy_offer[3] if MONEY.fullmatch(proxy_offer[3]) else '')
         confirmed=re.fullmatch(r'pay:budget:buy:([0-9]{1,2}):([a-f0-9]{16})',action) if budget else None
         match=re.fullmatch(re.escape(prefix)+r':new:([0-9]{1,2})',action)
+        if proxy and match:
+            return await self.proxy_offer_screen(uid,int(match[1]))
+        if budget and match:
+            return await self.flash_offer_screen(uid,int(match[1]))
         tracked=re.fullmatch(re.escape(prefix)+r':(check|invoice):([A-Za-z0-9_-]{1,46})',action)
-        if action not in (prefix+':check',prefix+':invoice') and not (match or confirmed or tracked):
+        if action not in (prefix+':check',prefix+':invoice') and not (match or confirmed or tracked or proxy_offer):
             return
         client=self.payment_client()
-        if proxy and match and self.proxy_payment_available(uid) and not self.pending_invoice(uid,'proxy'):
+        if proxy_offer and self.proxy_payment_available(uid) and not self.pending_invoice(uid,'proxy'):
+            if self.proxy_pack_prices().get(int(proxy_offer[2]))!=proxy_offer[3]:
+                return await self.proxy_offer_screen(uid,int(proxy_offer[2]),proxy_offer[3])
             try:
                 await verify_shared_proxy_inventory(self.api)
             except (ApiError,ValueError):
                 return await self.say(uid,'Покупка пакетов временно недоступна.',keyboard([('↶ Мой трафик','traffic',None)]))
-        if (budget and (match or confirmed) and self.flash_shop_available(uid) and not self.pending_invoice(uid,FLASH_STORE_PRODUCT)
+        if (confirmed and self.flash_shop_available(uid) and not self.pending_invoice(uid,FLASH_STORE_PRODUCT)
                 and self.flash_config()['supplier_product']==FLASH_LITE_PRODUCT):
             try:
                 await self.verify_flash_checkout(uid)
             except (ApiError, ValueError):
                 return await self.say(uid, 'Пока не удалось проверить готовность личных прокси. '
                                       'Счёт появится, когда подключение будет готово.',
-                                      keyboard([('↶ Недорогие прокси', prefix, None)]))
+                                      keyboard([('↶ Личные прокси · Flash', prefix, None)]))
         if tracked:
             testnet=int(os.getenv('XROCKET_TESTNET','').lower()=='true')
             row=self.db.conn.execute('''SELECT * FROM payment_invoices
                 WHERE client_id=? AND user_id=? AND product=? AND testnet=?''',
                 (tracked[2],uid,product,testnet)).fetchone()
+        elif proxy_offer:
+            row=self.reserve_invoice(uid,int(proxy_offer[2]),client,'proxy',proxy_price=proxy_offer[3]) if client else None
+            if not row:
+                return await self.proxy_offer_screen(uid,int(proxy_offer[2]),proxy_offer[3])
         else:
             request=confirmed or match
             row=(self.reserve_invoice(uid,int(request[1]),client,product,offer_fingerprint=confirmed[2] if confirmed else '')

@@ -50,7 +50,7 @@ async def pay_for_budget_proxies(app):
     await app.input_draft(99, '8,50')
     await app.callback(99, {'data':'flash:toggle:1'})
     await app.callback(7, {'data':'pay:budget'})
-    assert 'Недорогие прокси' in app.tg.out[-1][1]
+    assert 'Личные прокси · Flash' in app.tg.out[-1][1]
     await app.callback(7, {'data':button_callback(app, 'pay:budget:offer:')})
     assert not app.pending_invoice(7,FLASH_STORE_PRODUCT)
     await app.callback(7, {'data':button_callback(app, 'pay:budget:buy:')})
@@ -156,7 +156,7 @@ def test_budget_proxy_checkout_and_private_manual_delivery(monkeypatch):
             app.tg.attachment.assert_awaited_once_with(7,(secret+'\n').encode(),'proxima-proxies.txt',
                                                        'Данные подключения к твоим прокси.',protect_content=True)
             assert all(secret not in body for _,body,_ in app.tg.out)
-            assert all('flash' not in body.lower() for uid,body,_ in app.tg.out if uid==7)
+            assert all('flashproxy.io' not in body.lower() for uid,body,_ in app.tg.out if uid==7)
 
     asyncio.run(run())
 
@@ -365,7 +365,14 @@ def test_flash_order_notice_opens_the_right_workspace_for_owner_and_buyer():
             await app.handle_chat_update(query(7,1,action))
             await app.handle_chat_update(query(99,1,action))
             assert [call.args for call in seller.flash_order_screen.await_args_list]==[(7,client_id),(99,client_id)]
-            assert app.registry.selected(7,99)==app.registry.selected(99,99)==workspace
+            assert app.registry.selected(7,99)=='main'
+            assert app.registry.selected(99,99)==workspace
+            seller.flash_orders_screen=AsyncMock()
+            purchase_route=app.registry.pack_callback(workspace,'flash:mine:0')
+            await app.handle_chat_update(query(7,3,f'ws:proxy-purchases:{workspace}'))
+            await app.handle_chat_update(query(7,4,purchase_route))
+            assert [call.args for call in seller.flash_orders_screen.await_args_list]==[(7,0),(7,0)]
+            assert app.registry.selected(7,99)=='main'
         finally:
             await app.close()
             app.db.close()

@@ -161,7 +161,9 @@ def test_main_menu_data_extraction_from_upstream_payload():
         sent_text = app.tg.out[0][1]
         assert '<h2>𝗣𝗿𝗼𝘅𝗶𝗺𝗮 𝗦𝗼𝗳𝘁</h2>' in sent_text
         assert '<td>Аккаунты</td><td>147 из 359 активны</td>' in sent_text
-        assert '<td>Заказы бота</td><td>В работе 0 · ждут 0</td>' in sent_text
+        assert '<td>Выполняются</td><td>0</td>' in sent_text
+        assert '<td>В очереди</td><td>0</td>' in sent_text
+        assert '<td>На паузе</td><td>0</td>' in sent_text
         assert 'Комментарии <b>60</b> · Ответы <b>0</b>' in sent_text
         assert 'На модерации · <b>1</b>' in sent_text
         assert '<details><summary>Статистика публикаций</summary>' in sent_text
@@ -202,7 +204,8 @@ def test_main_menu_fallback_on_api_error():
         assert '<td>Аккаунты</td><td>Всего 2 · статус уточняется</td>' in text
         assert 'Комментарии <b>0</b> · Ответы <b>0</b>' in text
         assert 'Подписка не активна' in text
-        assert app.tg.out[-1][2]['inline_keyboard'][0][0]['callback_data']=='access'
+        assert app.tg.out[-1][2]['inline_keyboard'][0][0]['callback_data']=='create'
+        assert app.tg.out[-1][2]['inline_keyboard'][4][0]['callback_data']=='access'
         assert 'Всего опубликовано · <b>0</b>' in text
 
         db.close()

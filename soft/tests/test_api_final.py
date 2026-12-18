@@ -46,6 +46,7 @@ def test_member_results_project_only_public_fields():
         app.api.call=entries
         app.api.download=download
         await app.accounts(7)
+        await app.callback(7,{'data':button_callback(app,'ac:list')})
         await app.task(7,tid)
         await app.report(7,tid)
         await app.task_entries(7,tid)

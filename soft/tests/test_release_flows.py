@@ -123,7 +123,7 @@ def test_home_cover_upload_and_remove_keeps_main_menu_actions(supports_rich):
                 assert method=='sendRichMessage'
                 assert 'tg://photo?id=preview' in payload['rich_message']['html']
                 assert payload['rich_message']['media'][0]['media']['media']=='cover-file-id'
-                assert 'data="create"' in payload['rich_message']['html']
+                assert payload['reply_markup']['inline_keyboard'][0][0]['callback_data']=='create'
             else:
                 assert method=='sendPhoto' and payload['photo']=='cover-file-id'
                 assert payload['reply_markup']['inline_keyboard'][0][0]['callback_data']=='create'
@@ -227,10 +227,8 @@ def test_start_home_sends_cover_and_buttons_without_requesting_live_metrics(supp
             assert any(b.get('callback_data')=='accounts' for row in data['reply_markup']['inline_keyboard'] for b in row)
             if supports_rich:
                 assert [name for name,_ in app.tg.calls] == ['sendRichMessage']
-                body = data['rich_message']['html']
-                assert body.index('data="create"') < body.index('<table')
                 assert data['rich_message']['media'][0]['media']['media'] == 'start-video'
-                assert all(b.get('callback_data')!='create' for row in data['reply_markup']['inline_keyboard'] for b in row)
+                assert data['reply_markup']['inline_keyboard'][0][0]['callback_data']=='create'
             else:
                 assert [name for name,_ in app.tg.calls] == ['sendRichMessage', 'sendVideo']
                 assert method=='sendVideo' and data['video']=='start-video'

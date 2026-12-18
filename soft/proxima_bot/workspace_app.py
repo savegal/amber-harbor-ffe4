@@ -35,7 +35,7 @@ from .db import MAX_USER_ID, now
 from .extended import ProximaApp
 from .presentation import h, keyboard, number
 from .provider_alerts import ProviderAlerts
-from .proxy_upload import UPLOAD, proxy_document
+from .proxy_upload import PROBE_BUTTON, PROBE_ROUTE, PROBE_STEP, UPLOAD, proxy_document
 from .proxy_traffic import PROXY_SOURCE_LABELS, free_proxy_allowance, personal_proxy_inventory
 from .rich_ui import screen
 from .updates import HubUnavailable, TOKEN_TEXT, UpdateInbox, hub_image_message
@@ -484,6 +484,8 @@ class WorkspaceApp:
             return await self.open_personal_import(uid)
         if action=='proxy-help' and not is_owner and not parts:
             return await self.personal_import_help(uid)
+        if action=='proxy-home' and not is_owner and not parts:
+            return await self.cabinets[self.registry.selected(uid,self.cfg.owner_id)].app.proxies(uid)
         if action == 'menu' and not parts:
             return await self.menu(uid)
         if action == 'new' and is_owner and not parts:
@@ -520,13 +522,13 @@ class WorkspaceApp:
         if action=='flash-order' and len(parts)==2 and INVOICE_ID.fullmatch(parts[1]):
             app=self.cabinets[workspace].app
             if app.flash_can_view_order(uid, app.flash_order(parts[1])):
-                self.registry.select(uid,workspace)
+                if is_owner:
+                    self.registry.select(uid,workspace)
                 return await app.flash_order_screen(uid,parts[1])
             return
         if action in ('budget','proxy-purchases') and len(parts)==1 and not is_owner:
             app=self.cabinets[workspace].app
             if app.flash_shop_visible(uid):
-                self.registry.select(uid,workspace)
                 if action=='proxy-purchases':
                     return await app.flash_orders_screen(uid,0)
                 return await app.payment_screen(uid,FLASH_STORE_PRODUCT)
@@ -556,6 +558,12 @@ class WorkspaceApp:
                 return await self.tg.send(uid, "Заказ больше не доступен.")
             self.registry.select(uid, workspace)
             return await app.task(uid, parts[1])
+        if action=='account-import' and len(parts)==2 and re.fullmatch(r'[0-9a-f]{12}',parts[1]):
+            importer=self.cabinets[workspace].app.account_imports
+            if importer.get_job(uid,import_id=parts[1]):
+                self.registry.select(uid,workspace)
+                return await importer.show(uid,import_id=parts[1])
+            return
         if action == 'subscription' and len(parts) == 1:
             self.registry.select(uid, workspace)
             return await self.cabinets[workspace].app.access(uid)
@@ -1352,7 +1360,7 @@ class WorkspaceApp:
         if data.startswith('wc:'):
             route=self.registry.callback_route(data)
             data=route[1] if route else ''
-        return data in ('pp:upload','pp:import_info','px:import','px:cli','ws:proxy-import') or data.startswith(('ws:proxy-import:','flash:manual:'))
+        return data in ('pp:upload','pp:import_info','px:import','px:cli',PROBE_ROUTE,'ws:proxy-import') or data.startswith(('ws:proxy-import:','flash:manual:'))
 
     def is_direct_proxy_file(self, uid, document):
         if uid!=self.cfg.owner_id or not proxy_document(document):
@@ -1445,6 +1453,9 @@ class WorkspaceApp:
             if actor==self.cfg.owner_id and draft and draft['mode']==FLASH_DELIVERY:
                 return await app.tg.send(actor,'Загрузка прервалась. Открой заявку и отправь список повторно.',
                     keyboard([('↶ К заявке','flash:order:'+draft['step'],None)]))
+            if actor==self.cfg.owner_id and draft and (draft['mode'],draft['step'])==(UPLOAD,PROBE_STEP):
+                return await app.tg.send(actor,'Загрузка прервалась. Открой проверку и отправь файл повторно.',
+                    keyboard([PROBE_BUTTON]))
             if actor==self.cfg.owner_id:
                 return await app.tg.send(actor,'Загрузка прервалась. Отправь файл повторно.',
                     keyboard([('↑ Импортировать прокси','px:import',None)]))
@@ -1487,6 +1498,7 @@ class WorkspaceApp:
         album = message.get('media_group_id') if self.cfg.hub_mode and not query and hub_image_message(message) else None
         album_route = self.registry.image_album(actor, album) if album else None
         unknown_origin = PRIMARY_WORKSPACE if len(self.cabinets) == 1 else None
+        flash_shop_route = False
         if query:
             if data.startswith('ws:'):
                 return await self.callback(actor, query)
@@ -1509,16 +1521,25 @@ class WorkspaceApp:
                 elif match:=re.fullmatch(r'tr:view:([0-9a-f]{12})',data):
                     data=f'ws:template-review:{origin}:{match[1]}'
             route=data.split(':',3)
-            notification_routes={'open','subscription','flash-order','member-job'}
+            notification_routes={'open','subscription','flash-order','member-job','account-import'}
             if actor==self.cfg.owner_id:
                 notification_routes.update(('adm-job','template-review','proxy-stock'))
             opens_origin=(len(route)>=3 and route[0]=='ws' and route[1] in notification_routes and route[2]==origin)
-            opens_personal_proxy=len(route)==3 and route[:2]==['ws','proxy'] and actor!=self.cfg.owner_id
+            opens_personal_proxy=actor!=self.cfg.owner_id and (
+                (len(route)==3 and route[:2]==['ws','proxy']) or data=='ws:proxy-home')
+            if (origin != selected and origin in self.cabinets and data=='pp:lite-replace'
+                    and self.can_open_proxy_workspace(actor,origin,'personal')):
+                self.leave_section(actor)
+                self.registry.select(actor,origin)
+                selected=origin
+            flash_shop_route=bool(actor!=self.cfg.owner_id and origin in self.cabinets
+                and self.registry.can_open(origin,actor,self.cfg.owner_id)
+                and (data=='pay:budget' or data.startswith(('pay:budget:','flash:mine:','flash:order:','flash:file:','flash:extendcheck:'))))
             global_likes_route = (
                 data.startswith(('pl:o:', 'pl:oref:', 'pl:ocxl:', 'pl:wallet', 'pl:ledger:', 'pl:inv:', 'pl:invchk:', 'pl:quote', 'pl:intro', 'pl:menu'))
                 or (actor == self.cfg.owner_id and data.startswith('pl:adm:'))
             )
-            if origin != selected and not (opens_origin or opens_personal_proxy or global_likes_route):
+            if origin != selected and not (opens_origin or opens_personal_proxy or global_likes_route or flash_shop_route):
                 try:
                     await self.tg.answer_callback(query['id'], 'Открой экран в текущем пуле через /workspaces.')
                 except TelegramError:
@@ -1542,7 +1563,7 @@ class WorkspaceApp:
                 or (actor == self.cfg.owner_id and data.startswith('pl:adm:'))
             )
         )
-        if is_global_likes and origin and origin in self.cabinets and self.registry.can_open(origin, actor, self.cfg.owner_id):
+        if flash_shop_route or (is_global_likes and origin and origin in self.cabinets and self.registry.can_open(origin, actor, self.cfg.owner_id)):
             app = self.cabinets[origin].app
         if album:
             if album_route is None:

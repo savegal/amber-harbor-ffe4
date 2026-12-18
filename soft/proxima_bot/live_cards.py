@@ -26,12 +26,14 @@ class LiveCard:
     kind: str = 'task'
     report_route: str = ''
     edit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    proxy_import: dict | None = None
 
 
 class LiveCards:
     def __init__(self, app):
         self.app = app
         self.cards: dict[int, LiveCard] = {}
+        self.pending_summary: dict[int,asyncio.Task] = {}
         self.edit_slots = asyncio.Semaphore(8)
         listeners = getattr(app.tg, 'edit_listeners', None)
         if listeners is not None:
@@ -73,6 +75,23 @@ class LiveCards:
     async def open_account_import(self,uid:int,job:dict):
         view = self.app.account_imports.render(uid,job)
         return await self.open_check(uid, 'import', view, job['state']=='running', job['import_id'])
+
+    async def open_personal_proxy_import(self,uid:int,view:tuple,report:dict):
+        await self.open_check(uid,'personal_proxy_import',view,True)
+        if card:=self.cards.get(uid):
+            card.proxy_import=report
+
+    async def open_personal_proxy_summary(self,uid:int,view:tuple):
+        await self.open_check(uid,'personal_proxy_summary',view,True)
+        card=self.cards.get(uid)
+        if card and uid not in self.pending_summary:
+            task=asyncio.create_task(self.refresh(uid,card))
+            self.pending_summary[uid]=task
+            def complete(finished):
+                self.pending_summary.pop(uid,None)
+                if not finished.cancelled() and finished.exception():
+                    log.warning('Proxy summary refresh failed: %s',type(finished.exception()).__name__)
+            task.add_done_callback(complete)
 
     async def open_workspace_task(self,uid:int,task:dict):
         if not self.app.owner(uid):
@@ -122,6 +141,8 @@ class LiveCards:
                         status = await read_workspace_account_check(self.app.api, self.app.db)
                         view = self.app.render_account_check(status,origin=card.task_id)
                         keep = self.app.account_check_active(status)
+                        if not keep:
+                            self.app.invalidate_account_views()
                     elif card.kind == 'proxies':
                         status = await self.app.api.call('GET','/v1/proxies/check',retries=0)
                         view = self.app.render_proxy_check(status)
@@ -143,6 +164,27 @@ class LiveCards:
                         card.retry_at=time.monotonic()+max(10,exc.retry_after)
                         return
                 if self.cards.get(uid) is not card:return
+            elif card.kind == 'personal_proxy_summary':
+                if not self.app.personal_proxy_access(uid):
+                    self.cards.pop(uid,None)
+                    return
+                try:
+                    async with asyncio.timeout(POLL_SECONDS):
+                        view=await self.app.personal_proxy_screen(uid,listing=False,render_only=True)
+                except (ApiError,TimeoutError) as exc:
+                    card.retry_at=time.monotonic()+max(5,getattr(exc,'retry_after',0))
+                    return
+                if view is None:
+                    self.cards.pop(uid,None)
+                    return
+                keep=False
+            elif card.kind == 'personal_proxy_import':
+                try:
+                    async with asyncio.timeout(POLL_SECONDS):
+                        view,keep=await self.app.refresh_personal_proxy_import(uid,card.proxy_import)
+                except (ApiError,TimeoutError) as exc:
+                    card.retry_at=time.monotonic()+max(10,getattr(exc,'retry_after',0))
+                    return
             elif card.kind == 'pool':
                 job = self.app.pool_checks.get(uid, card.task_id)
                 if not job:
@@ -196,7 +238,7 @@ class LiveCards:
                     self.cards.pop(uid, None)
 
     async def tick(self):
-        cards=list(self.cards.items())
+        cards=[(uid,card) for uid,card in self.cards.items() if uid not in self.pending_summary]
         outcomes=await asyncio.gather(*(self.refresh(uid,card) for uid,card in cards),return_exceptions=True)
         for (uid,card), outcome in zip(cards,outcomes):
             if isinstance(outcome,Exception):
@@ -205,6 +247,12 @@ class LiveCards:
                     card.retry_at=time.monotonic()+30
 
     async def run(self):
-        while True:
-            await asyncio.sleep(POLL_SECONDS)
-            await self.tick()
+        try:
+            while True:
+                await asyncio.sleep(POLL_SECONDS)
+                await self.tick()
+        finally:
+            tasks=list(self.pending_summary.values())
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)

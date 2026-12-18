@@ -65,6 +65,7 @@ class HubHttpServer:
         else:
             sub_label = 'не активна'
         counts = cab.db.task_counts(tg_id)
+        has_pool=cab.has_order_pool(tg_id)
         cached = cab._home_stats_cache.get('owner' if is_owner else f'user:{tg_id}')
         return {
             'tg_id': int(tg_id),
@@ -74,8 +75,8 @@ class HubHttpServer:
             'subscription_label': sub_label,
             'is_active': bool(is_active),
             'is_blocked': bool(member.get('blocked')),
-            'has_draft': bool(cab.resumable_order(tg_id)),
-            'can_create_order': is_active and cab.has_order_pool(tg_id),
+            'has_draft': has_pool and bool(cab.resumable_order(tg_id)),
+            'can_create_order': is_active and (has_pool or cab.likes_available_for_user(tg_id)),
             'queued_orders': counts.get('queued', 0),
             'account_count': len(cab.db.account_ids(tg_id)),
             'available_accounts': cached[1].get('available_accounts') if cached else None,

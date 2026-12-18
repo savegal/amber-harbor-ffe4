@@ -278,10 +278,13 @@ def test_lite_checkout_waits_for_verified_private_pool_and_remembers_offer(monke
             target.app.db.conn.execute('UPDATE personal_proxy_config SET member_id=7')
             target.api.only = False
             await seller.callback(7, {'data':'pay:budget:new:5'})
+            await seller.callback(7, {'data':button_callback(seller,'pay:budget:buy:')})
             assert not seller.pending_invoice(7,'budget_proxy')
             assert 'не удалось проверить готовность' in seller.tg.out[-1][1]
             target.api.only = True
             await seller.callback(7, {'data':'pay:budget:new:5'})
+            assert not seller.pending_invoice(7,'budget_proxy')
+            await seller.callback(7, {'data':button_callback(seller,'pay:budget:buy:')})
             invoice = seller.pending_invoice(7,'budget_proxy')
             assert invoice and invoice['flash_offer_product'] == FLASH_LITE_PRODUCT
             seller.db.conn.execute("UPDATE flash_config SET supplier_product='residential'")
@@ -346,6 +349,53 @@ def test_lite_import_waits_for_engine_sync_and_rejects_reused_inventory_id():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('late_write',[False,True])
+def test_mass_replacement_retries_only_failed_accounts(late_write):
+    class Provider(LiteProvider):
+        failed=False
+
+        async def accounts_for(self,ids):
+            if 'edit10' in ids and 'edit0' not in ids:
+                self.bound['edit10']='manually-changed'
+            return await super().accounts_for(ids)
+
+        async def call(self,method,path,**kwargs):
+            if path=='/v1/accounts/edit5/proxy' and not self.failed:
+                self.failed=True
+                raise ApiError('upstream_error',503)
+            return await super().call(method,path,**kwargs)
+
+    async def run():
+        app=new_app()
+        api=app.api=Provider()
+        app.personal_proxy_target_allowed=lambda uid:uid==7
+        with closing(app.db) as db:
+            db.conn.execute('UPDATE personal_proxy_config SET member_id=7')
+            aids=[f'edit{index}' for index in range(12)]
+            for aid in aids:
+                db.assign(7,aid)
+                api.bound[aid]='old'
+            service=ManagedLiteProxies(app,lambda _:None)
+
+            async def choices(uid,**_):
+                return {aid:'old' for aid in aids if api.bound[aid]=='old'},['new']
+
+            service.replacement_choices=choices
+            progress=AsyncMock()
+            _,nonce,count=await service.propose_replacement(7)
+            assert count==12
+            assert await service.confirm_replacement(7,nonce,progress=progress)==(10,12)
+            progress.assert_any_await(10,12)
+            if late_write:
+                api.bound['edit5']='new'
+            assert await service.confirm_replacement(7,nonce)==(1,1)
+            assert api.bound['edit10']=='manually-changed'
+            assert all(api.bound[aid]=='new' for aid in aids if aid!='edit10')
+            assert len([call for call in api.writes if call[0]=='PUT'])==(10 if late_write else 11)
+
+    asyncio.run(run())
+
+
 def test_job_waits_for_quota_and_failed_proxy_until_buyer_confirms_replacement():
     async def run():
         app = new_app()
@@ -356,6 +406,7 @@ def test_job_waits_for_quota_and_failed_proxy_until_buyer_confirms_replacement()
             plans = {'old':0, 'new':GB}
             supplier = FlashClient(None, 'test')
             supplier.lite_plan_usage = AsyncMock(side_effect=lambda plan:lite_usage(plan,plans[plan]))
+            supplier.lite_usage_multiple = AsyncMock(side_effect=lambda wanted:{plan:lite_usage(plan,plans[plan]) for plan in wanted if plan=='new'})
             service = app.flash_lite = ManagedLiteProxies(app, lambda _:supplier)
             for plan in plans:
                 db.conn.execute('INSERT INTO flash_lite_imports(client_id,source,plan_id,user_id,registered) VALUES (?, ?, ?, 7, 1)',
@@ -369,7 +420,10 @@ def test_job_waits_for_quota_and_failed_proxy_until_buyer_confirms_replacement()
             await worker.tick()
             assert db.task(tid)['state'] == 'queued' and db.task(tid)['error_code'] == LITE_EXHAUSTED
             assert api.bound['acc7'] == 'old' and not api.started
-            assert any(uid == 7 and 'Заказ ждёт прокси' in body for uid, body, _ in app.tg.out)
+            supplier.lite_usage_multiple.assert_awaited()
+            supplier.lite_plan_usage.assert_any_await('old')
+            assert any(uid == 7 and f'Заказ №{tid} ждёт прокси' in body and f'task:{tid}' in str(markup)
+                       for uid, body, markup in app.tg.out)
             await app.personal_proxy_screen(7)
             assert 'Трафик закончился' in app.tg.out[-1][1]
             assert 'lite.flashproxy.io' not in app.tg.out[-1][1]

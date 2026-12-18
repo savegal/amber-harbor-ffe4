@@ -7,6 +7,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 from .accounts import account_counts,account_health_summary,check_status,summary_from_preflight,valid_task_folder
 from .updates import HubUnavailable
 from .api import ACCOUNT_FOLDER_ID,ApiError,TASK_STATE_MAP,Tokora,Telegram,read_task_slots,task_finish_pending
@@ -23,7 +24,7 @@ from .brand import soft_notice
 from .presentation import h, keyboard, public_system_text
 from .provider_alerts import request_diagnostic
 from .proxy_traffic import (assign_personal_proxies, ensure_proxy_workspace_idle, personal_account_has_proxy, personal_proxy_inventory,
-                            proxy_row_status, shared_proxy_remaining, verify_shared_proxy_inventory)
+                            PROXY_BUDGET_HOLD, proxy_row_status, shared_proxy_remaining, verify_shared_proxy_inventory)
 
 if TYPE_CHECKING:
     from .flash_lite import ManagedLiteProxies
@@ -217,7 +218,7 @@ class Worker:
                 deadline += max(0,now()-hold['since'])
             if managed and hold and hold['reason'] and not hold['since'] and state=='paused':
                 managed.confirm_task_pause(task_id)
-                await managed.notify_hold(job['user_id'],hold['reason'])
+                await managed.notify_hold(job['user_id'],hold['reason'],task_id)
             if managed and state in ('running', 'paused') and (not deadline or now() < deadline):
                 result, proxy_error = await managed.check_active_task(job, state, result, hold)
                 state = snapshot_state(result, state)
@@ -234,10 +235,14 @@ class Worker:
             prev_snap=json.loads(job.get('snapshot_json') or '{}')
             if prev_snap.get('executionTimeLimit'):
                 result={**result,'executionTimeLimit':True,'executionLimitSeconds':prev_snap.get('executionLimitSeconds') or limit_seconds}
+            if state in ('running','paused') and job['error_code']==PROXY_BUDGET_HOLD:
+                proxy_error=PROXY_BUDGET_HOLD
             changed=self.store.transition(job['task_id'],state,snapshot=result,
                 error_code='execution_failed' if state=='failed' else proxy_error,expected_state=job['state'],
                 expected_snapshot=job['snapshot_json'],summary_only=summary_only)
             if changed:self.report_finished_task(job,state,result)
+            if changed and state in ('running','paused') and job['proxy_mode'] in ('shared','purchased'):
+                await self.apply_proxy_budget(job,state,result,proxy_error)
             self.status_retry_at.pop(task_id, None)
         except ApiError as exc:
             if exc.status==404 or exc.code in ('job_not_found','not_found'):
@@ -253,6 +258,45 @@ class Worker:
                     delay = min(delay, deadline - now())
                 self.status_retry_at[task_id] = time.monotonic() + delay
                 log.warning('Refresh upstream job failed: %s',exc.code)
+
+    async def apply_proxy_budget(self,job,state,snapshot,error):
+        uid=job['user_id']
+        mode=job['proxy_mode']
+        depleted=self.store.proxy_budget_depleted(uid,self.config.owner_id,mode)
+        if state=='running' and depleted:
+            action='pause'
+        elif (state=='paused' and error==PROXY_BUDGET_HOLD and not depleted
+              and self.store.proxy_can_launch(uid,self.config.owner_id,mode)
+              and self.store.is_active(uid,self.config.owner_id) and not self.store.dispatch_paused()
+              and (self.dispatch_allowed is None or self.dispatch_allowed())):
+            if self.member_dispatch_allowed is not None:
+                try:
+                    if not await self.member_dispatch_allowed(uid):
+                        return
+                except HubUnavailable:
+                    return
+            action='resume'
+        else:
+            return
+        current=self.store.task(job['task_id'],uid)
+        if not current or current['state']!=state:
+            return
+        task_path=quote(job['upstream_id'],safe='')
+        try:
+            result=await self.tokora.call('POST',f'/v1/tasks/{task_path}/{action}',retries=0)
+        except ApiError as exc:
+            if action=='pause' and (exc.status>=500 or exc.code in UNCERTAIN):
+                self.store.transition(job['task_id'],state,error_code=PROXY_BUDGET_HOLD,
+                    expected_state=state,expected_snapshot=current['snapshot_json'])
+            raise
+        if result.get('id')!=job['upstream_id']:
+            raise ApiError('invalid_response')
+        confirmed=snapshot_state(result,state)
+        if confirmed not in ('running','paused'):
+            return
+        self.store.transition(job['task_id'],confirmed,snapshot={**snapshot,**result},
+            error_code=PROXY_BUDGET_HOLD if action=='pause' or confirmed=='paused' else '',expected_state=state,
+            expected_snapshot=current['snapshot_json'])
 
     async def refresh_settlement(self,job:dict)->None:
         observed=now()
@@ -387,7 +431,7 @@ class Worker:
             if reason:
                 self.store.defer_launch(task_id,previous,reason,now()+60,{})
                 if self.managed_proxies:
-                    await self.managed_proxies.notify_hold(uid, reason)
+                    await self.managed_proxies.notify_hold(uid, reason, task_id)
                 return
         elif queued['user_id']!=self.config.owner_id and not purchased:
             traffic=self.store.proxy_overview(queued['user_id'])
@@ -589,7 +633,7 @@ class Worker:
                 reason = 'personal_proxy_required'
             if reason:
                 self.store.defer_launch(task_id, previous, reason, now()+60, {})
-                await self.managed_proxies.notify_hold(current['user_id'], reason)
+                await self.managed_proxies.notify_hold(current['user_id'], reason, task_id)
                 return
             if (self.store.launch_proxy_bindings(task_id) is not None
                     or set(bindings.values()) & self.managed_proxies.managed_ids(current['user_id'])):

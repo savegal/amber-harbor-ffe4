@@ -40,6 +40,8 @@ def test_member_filters_search_and_card_return_are_scoped_to_assigned_accounts()
             await app.callback(7,{'data':button_callback(app,prefix)})
         try:
             await app.accounts(7)
+            assert 'Сессия истекла</td><td>12' in app.tg.out[-1][1]
+            await click('ac:list')
             assert 'Истёкшие · 12' in app.tg.out[-1][1] and 'Только веб · 1' in app.tg.out[-1][1]
             await click('ac:mine:expired:0')
             await click('ac:mine:expired:1')
@@ -53,6 +55,45 @@ def test_member_filters_search_and_card_return_are_scoped_to_assigned_accounts()
             await click('ac:mine:web_only:0')
             assert '@web_user' in app.tg.out[-1][1]
             assert 'example_foreign' not in str(app.tg.out) and 'private-' not in str(app.tg.out)
+        finally:
+            app.db.close()
+    asyncio.run(run())
+
+
+def test_pool_check_cancel_restores_order_and_check_invalidates_display_cache():
+    async def run():
+        app=new_app()
+        state='active'
+        reads=0
+
+        async def page(*args,**kwargs):
+            nonlocal reads
+            reads+=1
+            return {'accounts':[account('acc7',status=state)],'total':1}
+
+        async def check(method,path,**kwargs):
+            assert (method,path)==('POST','/v1/accounts/acc7/check')
+            return account('acc7',status=state)
+
+        app.api.account_page=page
+        app.api.call=check
+        try:
+            app.db.save_draft(7,'fetch','videos',{'source':'example'})
+            before=app.db.draft(7)
+            await app.accounts(7)
+            await app.callback(7,{'data':'ac:list'})
+            assert reads==1
+            await app.callback(7,{'data':'check_pool'})
+            await app.callback(7,{'data':button_callback(app,'pc:cancel:')})
+            assert app.db.draft(7)['data']==before['data']
+            assert app.db.draft(7)['mode']==before['mode']
+            assert (await app.get_main_menu_data(7))['available_accounts']==1
+            state='expired'
+            await app.callback(7,{'data':'check_pool'})
+            await app.callback(7,{'data':button_callback(app,'pc:run:')})
+            await app.pool_checks.task
+            assert (await app.get_main_menu_data(7))['available_accounts']==0
+            assert reads==2 and app.db.draft(7)['data']==before['data']
         finally:
             app.db.close()
     asyncio.run(run())
@@ -305,9 +346,10 @@ def test_member_account_card_and_csv_hide_foreign_accounts_and_sensitive_fields(
         app.api.call = call
         try:
             await app.accounts(7)
+            assert button_callback(app,'check_pool') == 'check_pool'
+            await app.callback(7,{'data':button_callback(app,'ac:list')})
             card = button_callback(app,'ac:member:')
             assert aid not in json.dumps(app.tg.out[-1][2])
-            assert button_callback(app,'check_pool') == 'check_pool'
             await app.callback(8,{'data':card})
             assert not app.api.calls
             await app.callback(7,{'data':card})

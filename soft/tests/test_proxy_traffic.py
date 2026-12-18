@@ -7,14 +7,30 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from proxima_bot.db import Store, now
+from proxima_bot import db as db_module
 from proxima_bot.payments import PaymentError
-from proxima_bot.proxy_traffic import GB, personal_proxy_inventory, proxy_amount, verify_shared_proxy_inventory
+from proxima_bot.proxy_traffic import GB, PROXY_BUDGET_HOLD, personal_proxy_inventory, proxy_amount, verify_shared_proxy_inventory
 from proxima_bot.worker import Worker
-from test_extended import new_app
+from test_extended import button_callback, new_app
 
 
 def queue(db, uid, name):
     return db.queue_task(uid,name,'fetch',{'assets':{'accountIds':db.account_ids(uid)}})
+
+
+def test_batch_workspace_lease_renews_but_cannot_reacquire_an_expired_lease(monkeypatch):
+    timestamp=1000
+    monkeypatch.setattr(db_module,'now',lambda:timestamp)
+    with closing(Store(':memory:')) as db:
+        with db.account_action(None) as renew:
+            timestamp+=db_module.ACCOUNT_ACTION_TTL-1
+            renew()
+            timestamp+=2
+            assert db.workspace_action_active()
+            timestamp+=db_module.ACCOUNT_ACTION_TTL
+            with pytest.raises(ValueError,match='истёк'):
+                renew()
+            assert not db.workspace_action_active()
 
 
 def test_inventory_rejects_unconfirmed_source_and_managed_lines_in_personal_pool():
@@ -95,6 +111,54 @@ def test_proxy_quota_gates_claim_and_skips_member_until_top_up():
         assert db.proxy_overview(7)['excess']==GB
     finally:
         db.close()
+
+
+@pytest.mark.parametrize('pause_response_lost',[False,True])
+def test_running_order_pauses_at_confirmed_traffic_limit_and_resumes_after_credit(pause_response_lost):
+    from test_worker import FakeTokora
+    from proxima_bot.api import ApiError
+
+    class Provider(FakeTokora):
+        actions=[]
+
+        async def call(self,method,path,**kwargs):
+            action=path.rsplit('/',1)[1]
+            assert method=='POST' and path.startswith('/v1/tasks/job1/')
+            self.actions.append(action)
+            self.final['job1']['state']='paused' if action=='pause' else 'running'
+            if action=='pause' and pause_response_lost:
+                raise ApiError('connection_unavailable',503)
+            return dict(self.final['job1'])
+
+    async def run():
+        app=new_app()
+        with closing(app.db) as db:
+            db.set_proxy_limit(7,0)
+            db.grant_proxy_bytes(7,5*GB)
+            task_id=queue(db,7,'Трафик')
+            db.transition(task_id,'running',upstream_id='job1',snapshot={'proxyBytes':0})
+            api=Provider()
+            api.final['job1']={'id':'job1','state':'running','proxyBytes':5*GB+300_000_000}
+            worker=Worker(db,api,app.tg,app.cfg)
+            await worker.refresh_job(db.task(task_id))
+            if pause_response_lost:
+                assert db.task(task_id)['state']=='running' and db.task(task_id)['error_code']==PROXY_BUDGET_HOLD
+                worker.status_retry_at.clear()
+                await worker.refresh_job(db.task(task_id))
+            assert (db.task(task_id)['state'],db.task(task_id)['error_code'])==('paused',PROXY_BUDGET_HOLD)
+            assert db.proxy_overview(7)['excess']==300_000_000
+            await worker.refresh_job(db.task(task_id))
+            assert api.actions==['pause']
+            db.grant_proxy_bytes(7,GB)
+            db.set_dispatch_paused(True)
+            await worker.refresh_job(db.task(task_id))
+            assert api.actions==['pause'] and db.task(task_id)['error_code']==PROXY_BUDGET_HOLD
+            db.set_dispatch_paused(False)
+            await worker.refresh_job(db.task(task_id))
+            assert db.task(task_id)['state']=='running' and api.actions==['pause','resume']
+            assert db.proxy_overview(7)['credit']==GB
+
+    asyncio.run(run())
 
 
 def test_proxy_admin_and_member_views_keep_other_members_private():
@@ -254,7 +318,12 @@ def test_proxy_purchase_is_separate_and_verified_before_credit(monkeypatch):
             db.conn.execute("INSERT INTO payment_prices VALUES (1,'1')")
             db.conn.execute('UPDATE payment_config SET enabled=1')
             subscription = app.reserve_invoice(7,1,client)
-            await app.callback(7,{'data':'pay:proxy:new:5'})
+            await app.callback(7,{'data':'pay:proxy:offer:5:5'})
+            assert 'Стоимость изменилась' in app.tg.out[-1][1]
+            assert app.pending_invoice(7,'proxy') is None
+            await app.callback(7,{'data':'pay:proxy:buy:5:5'})
+            assert app.pending_invoice(7,'proxy') is None
+            await app.callback(7,{'data':button_callback(app,'pay:proxy:buy:5:')})
             proxy = app.pending_invoice(7,'proxy')
             assert proxy and subscription['client_id']!=proxy['client_id']
             check = 'pay:proxy:check:'+proxy['client_id']

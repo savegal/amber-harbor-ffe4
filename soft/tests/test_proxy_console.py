@@ -134,7 +134,7 @@ def test_proxy_inventory_never_shares_credentials_and_restricts_member_reads():
             assert 'private' not in member_text and 'px0' not in member_text
             assert all(path!=PROXY_LIST for _,path,_ in app.api.calls)
             before = app.api.calls.copy()
-            assert 'Импортировать прокси' in str(app.tg.out[-1][2])
+            assert 'Добавить свои' in str(app.tg.out[-1][2])
             await click(app,'pp:import_info',uid=7)
             assert 'импорт пока не подключён' in app.tg.out[-1][1]
             assert app.db.draft(7) is None

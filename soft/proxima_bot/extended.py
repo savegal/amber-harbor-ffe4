@@ -34,7 +34,7 @@ from .catalog import (
     validate_username_targets, video_search_terms, edit_video_search_terms, video_search_settings,
 )
 from .api import ACCOUNT_FOLDER_ID, ApiError, Telegram, TelegramError, scan_active_tasks
-from .db import (ACTIVE_STATES, ORDER_DRAFT_MODES, QUEUED_POOL_CHANGE, TERMINAL_STATES, ActiveOrderLimit, now, payload_account_ids,
+from .db import (ORDER_DRAFT_MODES, QUEUED_POOL_CHANGE, TERMINAL_STATES, ActiveOrderLimit, now, payload_account_ids,
                  settlement_deadline, task_execution_limit_seconds, task_updates_live)
 from .export_parts import EXPORT_PART_BYTES, ExportParts
 from .live_cards import LiveCards, POLL_SECONDS, workspace_task_updates_live
@@ -46,7 +46,7 @@ from .presentation import (MODE_SYMBOLS, account_launch_rejected, error_breakdow
                            TASK_KIND_LABELS, task_progress, task_state_text,
                            REPLY_CHECK_NOTE, task_has_replies, empty_video_search, public_system_text)
 from .worker import snapshot_state
-from .proxy_upload import UPLOAD, proxy_document
+from .proxy_upload import PROBE_STEP, UPLOAD, proxy_document
 from .proxy_console import ProxyConsoleMixin, execute_pool_operation
 from .personal_proxies import PersonalProxiesMixin
 from .flash_ui import FLASH_DELIVERY, FlashMixin
@@ -64,7 +64,7 @@ from .order_images import OrderImagesMixin, PLACEMENTS, image_placements, valid_
 from .personal_settings import PersonalSettingsMixin
 from .payments import PaymentsMixin
 from .proxy_traffic_ui import ProxyTrafficMixin
-from .proxy_traffic import PROXY_SOURCE_LABELS
+from .proxy_traffic import LITE_ACTIVATING, PROXY_BUDGET_HOLD, PROXY_SOURCE_LABELS
 from .home_cover import HOME_COVER_DRAFT, HomeCoverMixin
 from .likes_service import LikesService
 from .likes_store import LikesStore
@@ -509,31 +509,24 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         pool=public_system_text(pool)
         if is_owner:
             access=''
-            counts=self.db.counts()
-            orders=(counts['running'],counts['queued'])
         else:
             if active:
                 access='Подписка до '+self.format_date(member['expires_at'])
             else:
                 access='Доступ ограничен' if member.get('blocked') else 'Подписка неактивна' if self.cfg.hub_mode else 'Подписка не активна'
-            counts=self.db.task_counts(uid)
-            orders=(sum(counts.get(state,0) for state in ACTIVE_STATES),counts.get('queued',0))
-        accounts=('◇ '+('Аккаунты' if is_owner else 'Мои аккаунты'),'accounts',None)
+        counts=self.db.task_counts(None if is_owner else uid)
+        paused=counts.get('paused',0)
+        orders=(counts.get('running',0),counts.get('queued',0))
         subscription=('◇ Подписка','access',None)
         secondary = None
         has_pool=active and self.has_order_pool(uid)
-        if not active:
-            primary=('◇ Подписка','access','primary')
-        elif is_owner and not has_pool:
-            primary=('↑ Загрузить аккаунты','acctimp:self','primary')
-        else:
-            primary=('＋ Новый заказ','create','success')
+        if active:
             if has_pool and self.resumable_order(uid):
                 secondary=('Продолжить черновик','wiz_continue',None)
             elif not has_pool:
                 secondary=('↑ Загрузить аккаунты','acctimp:self',None)
-        rich,plain=home_card(metrics,access=access,pool=pool,orders=orders,primary=primary,
-                             secondary=secondary,
+        rich,plain=home_card(metrics,access=access,pool=pool,orders=orders,
+                             paused=paused,
                              order_label='Заказы бота' if is_owner else 'Мои заказы',
                              title=HUB_TIKTOK_LABEL if self.cfg.hub_mode else HOME_TITLE,
                              description='Заказы и аккаунты TikTok.'
@@ -542,39 +535,42 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if is_owner:
             attention=sum(self.attention_counts(now()).values())
             if attention:shortcuts.append((f'Требуют внимания · {number(attention)}','adm:attention',None))
-            if sum(orders):shortcuts.append(('Живая очередь','adm:liveq:0',None))
+            if sum(orders)+paused+counts.get('starting',0)+counts.get('stopping',0):
+                shortcuts.append(('Живая очередь','adm:liveq:0',None))
+        sections=[
+            [('＋ Новый заказ','create','success')],
+            [('◈ Прокси','proxies',None),('◇ Аккаунты','accounts',None)],
+            [('▣ Мои заказы','bot_tasks:0' if is_owner else 'tasks',None)],
+            [('◇ Изображения','images',None),('▥ Отчёты','tools',None)],
+            [subscription,('⚙ Настройки','settings',None)],
+        ]
+        if not is_owner:
+            if counts.get('paused'):
+                paused_job=next((task for task in self.db.running() if task['user_id']==uid and task['state']=='paused'
+                                 and task['error_code'] in (LITE_EXHAUSTED,LITE_FAILED,LITE_ACTIVATING,PROXY_BUDGET_HOLD)),None)
+                if paused_job:
+                    task_id=paused_job['task_id']
+                    reason={LITE_EXHAUSTED:'Закончился трафик прокси.',LITE_FAILED:'Прокси заказа недоступны.',
+                            LITE_ACTIVATING:'Дополнительный трафик ждёт активации.',
+                            PROXY_BUDGET_HOLD:'Закончился трафик кабинета.'}[paused_job['error_code']]
+                    notice=f'⚠️ Заказ №{h(task_id)} приостановлен. {reason}'
+                    rich+=f'<p>{notice}</p>'
+                    plain+='\n\n'+notice
+                    sections.append([('Как продолжить заказ','task:'+task_id,'primary')])
+        if secondary:
+            sections.append([secondary])
         if is_owner:
-            sections=[
-                [('▣ Все заказы','tasks',None),accounts],
-                [('Шаблоны','templates',None),('Изображения','images',None)],
-                [('◈ Прокси','proxies',None),('⚙ Настройки','settings',None)],
-                [('▥ Отчёты и расписание','tools',None),subscription],
-            ]
-        elif active:
-            sections=[
-                [('◈ Прокси','proxies',None),('◇ Аккаунты','accounts',None)],
-                [('Изображения','images',None),('⚙ Настройки','settings',None)],
-                [subscription,('▥ Отчёты','tools',None)],
-                [('▣ Мои заказы','tasks',None)],
-            ]
-        else:
-            sections=[
-                [accounts],
-                [('▣ Мои заказы','tasks',None),('▥ Отчёты','tools',None)],
-            ]
+            sections.extend([[('▣ Все заказы','tasks',None),('Шаблоны','templates',None)],
+                             shortcuts,[('▣ Панель владельца','admin','primary')]])
         rows=(
-            shortcuts,
+            *sections,
             [('↻ Обновить сводку','home',None)]
                 if metrics.get('stats_unavailable') else [],
-            *sections,
             [('▦ Рабочие пулы','ws:menu',None)] if can_switch else [],
             [(HUB_OFFERS_LABEL,'hub:traffic',None)] if self.cfg.hub_mode else [],
             [('↶ Назад','hub:back',None),('⌂ Главная','hub:main',None)] if self.cfg.hub_mode else [],
-            [('▣ Панель владельца','admin','primary')] if is_owner else [],
         )
-        top = [primary, secondary] if secondary else [primary]
-        full=keyboard(top,*rows)
-        await self.section_screen(uid,'home',rich,plain,keyboard(*rows),fallback_keyboard=full)
+        await self.section_screen(uid,'home',rich,plain,keyboard(*rows))
 
     async def tools_menu(self,uid:int)->None:
         if not self.owner(uid):
@@ -2176,6 +2172,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             rows.append([('✓ Подтвердить новый пул','orderpool:'+task_id,'primary')])
         if state=='queued' and t.get('proxy_held'):
             rows.append([('Мой трафик','traffic','primary')])
+        if state=='paused' and t.get('error_code')==PROXY_BUDGET_HOLD:
+            rows.append([('Трафик кабинета','traffic','primary')])
         if state=='queued' and t.get('error_code')=='personal_proxy_required':
             rows.append([('Проверить личные прокси','pp:mine','primary')])
         if state in ('queued', 'paused') and t.get('error_code') in (LITE_EXHAUSTED, LITE_FAILED):
@@ -3980,6 +3978,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             draft=self.db.draft(int(actor['id']))
             if self.owner(int(actor['id'])):
                 prompted=bool(draft and draft['mode']==UPLOAD)
+                if prompted and draft['step']==PROBE_STEP:
+                    return await self.receive_proxy_probe(int(actor['id']),msg)
                 direct=(not draft or draft['mode']=='suspended_order') and proxy_document(msg.get('document') or {})
                 if prompted or direct:
                     return await self.cabinet_proxy_message(int(actor['id']),msg,prompted=prompted)

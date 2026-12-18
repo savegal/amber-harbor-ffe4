@@ -13,7 +13,7 @@ from .operations import VALID_ID
 from .presentation import keyboard
 from .brand import soft_notice
 from .proxy_traffic import (BIND_BATCH, LITE_CHECKING, LITE_EXHAUSTED, LITE_FAILED, LITE_HOLDS,
-                            PROXY_CHECK, PROXY_LIST, assign_personal_proxies,
+                            LITE_ACTIVATING, PROXY_CHECK, PROXY_LIST, assign_personal_proxies,
                             ensure_proxy_workspace_idle, personal_account_has_proxy,
                             personal_proxy_inventory, proxy_endpoint, proxy_row_status)
 
@@ -81,6 +81,32 @@ class ManagedLiteProxies:
             self.balances[key] = now() + delay, usage
             return usage
 
+    async def warm_usage(self, plans, *, fresh=False):
+        sources = {}
+        for source,plan in plans:
+            sources.setdefault(source,set()).add(plan)
+        for source, wanted in sources.items():
+            async with self.balance_locks.setdefault(source, asyncio.Lock()):
+                stamp=now()
+                if fresh:
+                    for plan in wanted:
+                        self.balances.pop((source,plan),None)
+                else:
+                    wanted={plan for plan in wanted if self.balances.get((source,plan),(0,None))[0]<=stamp}
+                supplier = self.supplier(source)
+                load = getattr(supplier,'lite_usage_multiple',None)
+                if len(wanted)<2 or not load or self.balances.get((source,None),(0,None))[0]>stamp:
+                    continue
+                try:
+                    records=await load(wanted)
+                except FlashError as exc:
+                    if exc.status==429:
+                        self.balances[(source,None)]=(now()+max(60,exc.retry_after),None)
+                else:
+                    for plan,usage in records.items():
+                        if plan in wanted:
+                            self.balances[source,plan]=(now()+BALANCE_TTL,usage)
+
     def pins(self, uid):
         return dict(self.db.conn.execute('SELECT account_id,proxy_id FROM flash_lite_pins WHERE user_id=?', (uid,)))
 
@@ -89,7 +115,7 @@ class ManagedLiteProxies:
 
     def wake_orders(self, uid):
         self.db.conn.execute("""UPDATE tasks SET target_retry_at=0 WHERE user_id=? AND state='queued'
-            AND error_code IN (?,?,?,?)""", (uid, 'personal_proxy_required', *LITE_HOLDS))
+            AND error_code IN (?,?,?,?,?)""", (uid, 'personal_proxy_required', LITE_ACTIVATING, *LITE_HOLDS))
 
     async def install(self, uid, source, client_id, plan, lines):
         if not self.app.personal_proxy_access(uid):
@@ -173,9 +199,7 @@ class ManagedLiteProxies:
         """Return unavailable purchased lines and the subset needing a health check."""
         tracked = self.db.conn.execute('''SELECT l.proxy_id,i.source,i.plan_id,l.created_at,i.checked_after FROM flash_lite_lines l
             JOIN flash_lite_imports i USING(client_id) WHERE i.user_id=?''', (uid,)).fetchall()
-        if fresh_balance:
-            for _, source, plan, _, _ in tracked:
-                self.balances.pop((source, plan), None)
+        await self.warm_usage(((source,plan) for pid,source,plan,_,_ in tracked if focus is None or pid in focus),fresh=fresh_balance)
         failures, stale = {}, []
         for pid, source, plan, created, after in tracked:
             if focus is not None and pid not in focus:
@@ -185,11 +209,12 @@ class ManagedLiteProxies:
                     or row.get('hasCredentials') is not True or created is not None and row.get('createdAt')!=created):
                 failures[pid] = LITE_FAILED
                 continue
-            count = await self.remaining(source, plan)
+            usage = await self.usage(source, plan)
+            count = usage.remaining if usage else None
             if count is None:
                 failures[pid] = LITE_CHECKING
             elif count == 0:
-                failures[pid] = LITE_EXHAUSTED
+                failures[pid] = LITE_ACTIVATING if usage.status=='active' and usage.queued else LITE_EXHAUSTED
             else:
                 status = proxy_row_status(row)
                 outdated = not max(after,now()-HEALTH_TTL) <= checked_at(row) <= now()+60 or now() < after
@@ -255,11 +280,11 @@ class ManagedLiteProxies:
             with self.db._write_transaction():
                 self.db.conn.executemany('INSERT OR REPLACE INTO flash_lite_pins VALUES (?,?,?)', changes)
 
-    async def bind_empty(self, uid, ready, *, limit=BIND_BATCH):
+    async def bind_empty(self, uid, ready, *, limit=BIND_BATCH, **options):
         managed = self.managed_ids(uid)
         return await assign_personal_proxies(self.api, self.db, uid, ready,
             lambda: self.app.personal_proxy_access(uid), protected=self.pins(uid),
-            on_bound=lambda aid, pid: self.pin(uid, aid, pid) if pid in managed else None, limit=limit)
+            on_bound=lambda aid, pid: self.pin(uid, aid, pid) if pid in managed else None, limit=limit, **options)
 
     async def dispatch_inventory(self, uid, inventory, accounts, *, check=True, during_hold=False):
         self.remember_bindings(uid, accounts)
@@ -274,26 +299,30 @@ class ManagedLiteProxies:
                 holds.add(LITE_FAILED)
         if check and stale:
             await self.request_check(stale, during_hold=during_hold)
-        reason = next((code for code in (LITE_EXHAUSTED, LITE_FAILED, LITE_CHECKING) if code in holds), '')
+        reason = next((code for code in (LITE_EXHAUSTED, LITE_FAILED, LITE_ACTIVATING, LITE_CHECKING) if code in holds), '')
         ready = {pid: row for pid, row in inventory.items() if pid not in failures}
         return ready, reason
 
-    async def notify_hold(self, uid, reason):
+    async def notify_hold(self, uid, reason, task_id=None):
         if reason not in (LITE_EXHAUSTED, LITE_FAILED):
             return
-        key = f'flash_lite_notice:{uid}:{reason}'
+        key = f'flash_lite_notice:{uid}:{task_id or ""}:{reason}'
         stamp = self.db.conn.execute('SELECT value FROM metadata WHERE key=?', (key,)).fetchone()
         if stamp and int(stamp[0]) > now() - 6 * 3600:
             return
         text = ('На привязанном прокси закончился трафик.' if reason == LITE_EXHAUSTED
                 else 'Один или несколько привязанных прокси не работают.')
-        message = soft_notice(f'<b>Заказ ждёт прокси</b>\n\n{text} Замена возможна после твоего подтверждения.')
+        title=f'Заказ №{task_id} ждёт прокси' if task_id else 'Заказ ждёт прокси'
+        message = soft_notice(f'<b>{title}</b>\n\n{text} Замена возможна после твоего подтверждения.')
         markup = keyboard([('Проверить и выбрать замену', 'pp:lite-replace', 'primary')])
         outbox = getattr(self.app, 'notification_outbox', None)
+        workspace = getattr(self.app,'notification_workspace','')
+        if task_id:
+            route=f'ws:member-job:{workspace}:{task_id}' if workspace else f'task:{task_id}'
+            markup=keyboard([('Как продолжить заказ',route,'primary')])
         if outbox is not None:
-            workspace = self.app.notification_workspace
-            outbox.enqueue(f"hold:{workspace}:{uid}:{reason}:{now() // (6 * 3600)}", uid, "orders",
-                           "Заказ ждёт прокси", text=message, markup=markup, workspace=workspace)
+            outbox.enqueue(f"hold:{workspace}:{uid}:{task_id or ''}:{reason}:{now() // (6 * 3600)}", uid, "orders",
+                           title, text=message, markup=markup, workspace=workspace)
         else:
             try:
                 await self.app.tg.send(uid, message, markup)
@@ -338,11 +367,13 @@ class ManagedLiteProxies:
                 or not self.app.personal_proxy_access(uid)):
             return snapshot, retained
         observed = {aid: account.get('proxyId') for aid, account in accounts.items()}
+        if state=='running' and not reason:
+            await self.notify_low_plan(uid,task_id,observed.values())
         launched = self.db.launch_proxy_bindings(task_id)
         if launched is not None and launched != observed:
             reason = LITE_FAILED
         bindings = json.dumps(launched if launched is not None else observed, sort_keys=True)
-        if reason in (LITE_EXHAUSTED, LITE_FAILED):
+        if reason in (LITE_EXHAUSTED, LITE_FAILED, LITE_ACTIVATING):
             if state == 'paused':
                 return snapshot, retained
             self.db.conn.execute("""INSERT INTO flash_lite_task_holds(task_id,reason,retry_at,bindings) VALUES (?,?,?,?)
@@ -375,13 +406,43 @@ class ManagedLiteProxies:
             raw_state = result.get('state')
             if isinstance(raw_state,str) and raw_state.strip().lower() == 'paused':
                 self.confirm_task_pause(task_id)
-                await self.notify_hold(uid, reason)
+                await self.notify_hold(uid, reason, task_id)
             return {**snapshot, **result}, reason
         self.db.conn.execute('UPDATE flash_lite_task_holds SET retry_at=? WHERE task_id=?', (now()+30, task_id))
         if result.get('state') in ('running', 'active'):
             self.finish_hold(task_id)
             return {**snapshot, **result}, ''
         return {**snapshot, **result}, retained
+
+    async def notify_low_plan(self,uid,task_id,proxy_ids):
+        tracked = self.db.conn.execute('''SELECT l.proxy_id,i.source,i.plan_id FROM flash_lite_lines l
+            JOIN flash_lite_imports i USING(client_id) WHERE i.user_id=? AND i.registered=1''',(uid,))
+        used={pid for pid in proxy_ids if isinstance(pid,str)}
+        keys={(source,plan) for pid,source,plan in tracked if pid in used}
+        for source,plan in keys:
+            usage=await self.usage(source,plan)
+            if not usage or usage.queued or not usage.limit or usage.remaining is None:
+                continue
+            key=f'flash_low:{uid}:{source}:{plan}'
+            if usage.remaining*20>usage.limit:
+                self.db.conn.execute('DELETE FROM metadata WHERE key=?',(key,))
+                continue
+            if usage.remaining==0 or self.db.conn.execute('SELECT 1 FROM metadata WHERE key=?',(key,)).fetchone():
+                continue
+            from .proxy_traffic import format_proxy_bytes
+            workspace=getattr(self.app,'notification_workspace','')
+            route=f'ws:member-job:{workspace}:{task_id}' if workspace else f'task:{task_id}'
+            title='На прокси осталось не больше 5% трафика'
+            message=soft_notice(f'<b>{title}</b>\n\nОстаток · {format_proxy_bytes(usage.remaining)}')
+            markup=keyboard([('Открыть заказ',route,'primary')])
+            if outbox:=getattr(self.app,'notification_outbox',None):
+                outbox.enqueue(f'{key}:{now()//3600}',uid,'orders',title,text=message,markup=markup,workspace=workspace)
+            else:
+                try:
+                    await self.app.tg.send(uid,message,markup)
+                except TelegramError:
+                    continue
+            self.db.conn.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',(key,str(now())))
 
     async def replacement_choices(self, uid, *, check=True):
         inventory, _ = await personal_proxy_inventory(self.api)
@@ -392,7 +453,10 @@ class ManagedLiteProxies:
         if check and stale:
             await self.request_check(stale)
         pins = self.pins(uid)
-        ready = sorted(pid for pid in self.managed_ids(uid) if pid in inventory and pid not in failures)
+        used = {row.get('proxyId') for row in accounts.values() if isinstance(row.get('proxyId'),str)}
+        managed = self.managed_ids(uid)
+        ready = sorted((pid for pid,row in inventory.items() if pid not in failures and proxy_row_status(row)=='valid'),
+                       key=lambda pid:(pid in used,pid not in managed,pid))
         affected = {}
         for aid in ids:
             account = accounts.get(aid)
@@ -411,7 +475,7 @@ class ManagedLiteProxies:
         if not affected or not ready:
             return len(affected), None, 0
         pairs = [(aid, old, ready[i % len(ready)]) for i, (aid, old) in enumerate(
-                 list(affected.items())[:ASSIGN_LIMIT])]
+                 affected.items())]
         nonce = token_hex(6)
         self.replacement = uid, nonce, now() + REPLACEMENT_TTL, pairs
         return len(affected), nonce, len(pairs)
@@ -420,30 +484,69 @@ class ManagedLiteProxies:
         if self.replacement and self.replacement[0] == uid:
             self.replacement = None
 
-    async def confirm_replacement(self, uid, nonce):
+    async def confirm_replacement(self, uid, nonce, *, progress=None):
         proposal = self.replacement
         if not proposal or proposal[:2] != (uid, nonce) or now() >= proposal[2]:
             raise ValueError('Replacement confirmation expired.')
-        self.replacement = None
         changed = 0
-        with self.db.account_action(None):
+        failed = []
+        with self.db.account_action(None) as renew:
             await ensure_proxy_workspace_idle(self.api)
             affected, ready = await self.replacement_choices(uid, check=False)
             pairs = proposal[3]
-            if (not self.app.personal_proxy_access(uid) or any(affected.get(aid) != old or new not in ready
-                    for aid, old, new in pairs)):
+            if not self.app.personal_proxy_access(uid):
                 raise ValueError('Replacement conditions changed.')
-            for aid, _, new in pairs:
-                if self.db.account_assignee(aid) != uid or not self.app.personal_proxy_access(uid):
+            self.replacement = None
+            if progress:
+                await progress(0,len(pairs))
+            managed_ids=self.managed_ids(uid)
+            ready=set(ready)
+            accounts={}
+            for index, (aid, old, new) in enumerate(pairs):
+                if index%ASSIGN_LIMIT==0:
+                    try:
+                        renew()
+                        if index:
+                            await ensure_proxy_workspace_idle(self.api)
+                        batch=pairs[index:index+ASSIGN_LIMIT]
+                        accounts=await self.api.accounts_for([item[0] for item in batch])
+                        renew()
+                    except (ApiError,ValueError):
+                        failed.extend(pairs[index:])
+                        break
+                if not self.app.personal_proxy_access(uid):
                     break
-                try:
-                    row = await self.api.call('PUT', '/v1/accounts/' + aid + '/proxy',
-                                              payload={'proxyId': new}, retries=0)
-                except ApiError:
+                account=accounts.get(aid,{})
+                if self.db.account_assignee(aid)!=uid or account.get('accountId')!=aid:
+                    failed.append((aid,old,new))
                     continue
+                actual=account.get('proxyId')
+                row=account
+                if actual!=new and affected.get(aid)==old and new in ready and (
+                        actual==old or not personal_account_has_proxy(account)):
+                    try:
+                        row = await self.api.call('PUT', '/v1/accounts/' + aid + '/proxy',
+                                                  payload={'proxyId': new}, retries=0)
+                    except ApiError as exc:
+                        if exc.status==429:
+                            failed.extend(pairs[index:])
+                            break
+                        try:
+                            row = (await self.api.accounts_for([aid])).get(aid,{})
+                        except ApiError:
+                            row = {}
                 if row.get('accountId') == aid and row.get('proxyId') == new:
-                    self.pin(uid, aid, new)
+                    if new in managed_ids:
+                        self.pin(uid, aid, new)
+                    else:
+                        self.db.conn.execute('DELETE FROM flash_lite_pins WHERE user_id=? AND account_id=?',(uid,aid))
                     changed += 1
+                elif affected.get(aid)==old and new in ready and (actual==old or not personal_account_has_proxy(account)):
+                    failed.append((aid,old,new))
+                if progress and (index+1)%ASSIGN_LIMIT==0:
+                    await progress(index+1,len(pairs))
+        if failed and self.app.personal_proxy_access(uid):
+            self.replacement = uid,nonce,now()+REPLACEMENT_TTL,failed
         if changed:
             self.wake_orders(uid)
         return changed, len(proposal[3])

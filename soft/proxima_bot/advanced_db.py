@@ -115,6 +115,13 @@ class ExtendedStore(Store):
                                   (target_id,*access)).fetchone()
         return {**dict(row),'summary':json.loads(row['summary_json'])} if row else None
 
+    def account_import_history(self,uid:int,target:int,*,admin:bool=False,limit:int=8,offset:int=0)->list[dict]:
+        scope='' if admin else ' AND owner_id=?'
+        params=(target,) if admin else (target,uid)
+        return [{**dict(row),'summary':json.loads(row['summary_json'])} for row in self.conn.execute(
+            'SELECT * FROM account_imports WHERE target_id=?'+scope+' ORDER BY rowid DESC LIMIT ? OFFSET ?',
+            (*params,limit,offset))]
+
     def member_import_folder(self,uid:int)->str|None:
         row=self.conn.execute('SELECT folder_id FROM member_import_folders WHERE user_id=?',(uid,)).fetchone()
         return row['folder_id'] if row else None

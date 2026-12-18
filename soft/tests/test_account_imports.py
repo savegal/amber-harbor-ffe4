@@ -74,7 +74,7 @@ def test_assignment_only_uses_verified_ids_and_never_transfers_other_users_accou
                 account(value) for value in ('ok', 'ok', 'waiting', 'other', 'invalid', 'missing-id', 'unknown')
             ])
             assert (summary.total, summary.assigned, summary.pending, summary.duplicates,
-                    summary.conflicts, summary.rejected, summary.unverified) == (7, 2, 1, 1, 1, 2, 0)
+                    summary.conflicts, summary.rejected, summary.unverified,summary.uncertain) == (7, 2, 1, 1, 1, 1, 0, 1)
             assert 'Для сверки' in summary.stopped
             assert imported==['ok','waiting','invalid','missing-id']
             assert db.account_ids(7) == ['ok', 'waiting']

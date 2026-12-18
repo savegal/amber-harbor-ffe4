@@ -37,15 +37,15 @@ def test_personal_proxy_navigation_from_home_keeps_purchase_and_progress_close()
             await app.show_home(uid)
             await app.callback(uid,{'data':button_callback(app,'proxies')})
             _, html, markup = app.tg.out[-1]
-            assert 'Личные прокси' in html and 'Готовы к работе</td><td>1' in html
+            assert '◈ Прокси' in html and 'Готовы к работе</td><td>1' in html
             assert 'user:secret' not in html and 'user:secret' not in str(markup)
-            buy, purchases = next(row for row in markup['inline_keyboard']
-                                  if any(button['callback_data']=='ws:budget:seller' for button in row))
-            assert buy['text'].endswith('Купить пакет прокси') and purchases['text'].endswith('Мои покупки')
+            assert 'pp:item:proxy1' not in actions(app)
             assert button_callback(app,'ws:budget:') == 'ws:budget:seller'
             assert button_callback(app,'ws:proxy-purchases:') == 'ws:proxy-purchases:seller'
+            assert button_callback(app,'traffic:report') == 'traffic:report'
+            await app.callback(uid,{'data':button_callback(app,'pp:list:')})
             assert button_callback(app,'pp:item:') == 'pp:item:proxy1'
-            assert button_callback(app,'traffic') == 'traffic'
+            await app.callback(uid,{'data':'pp:mine'})
 
             await app.callback(uid,{'data':button_callback(app,'pp:check')})
             _, html, markup = app.tg.out[-1]
@@ -73,7 +73,7 @@ def test_member_can_open_traffic_and_purchases_without_account_statistics():
             assert 'недоступны' in body and 'С привязкой прокси' not in body
             assert 'выключена' in body and 'connection_unavailable' not in body
             actions={b['callback_data'] for row in markup['inline_keyboard'] for b in row}
-            assert {'proxies','pay:budget','flash:mine:0','traffic','accounts'}<=actions
+            assert {'proxies','pay:budget','flash:mine:0','traffic:report','accounts'}<=actions
             assert 'pp:upload' not in actions
     asyncio.run(run())
 
@@ -127,6 +127,7 @@ def test_personal_proxy_filters_keep_page_and_can_check_one_long_id():
             pid = 'p' * 128
             app.api.inventory[9]['id'] = pid
             await app.proxies(7)
+            await app.callback(7,{'data':button_callback(app,'pp:list:')})
             assert 'Проблемы · 10' in app.tg.out[-1][1]
             assert 'Аккаунты с прокси</td><td>0 из 1' in app.tg.out[-1][1]
             assert 'pp:bind' in actions(app)
@@ -144,7 +145,7 @@ def test_personal_proxy_filters_keep_page_and_can_check_one_long_id():
             assert 'pp:list:failed:1' in actions(app)
             app.api.bound['acc7'] = 'item0'
             await app.callback(7,{'data':'pp:mine'})
-            assert 'Аккаунты с прокси</td><td>1 из 1' in app.tg.out[-1][1]
+            assert 'Аккаунты с рабочим прокси</td><td>1 из 1' in app.tg.out[-1][1]
             assert 'pp:bind' not in actions(app)
             assert 'secret' not in str(app.tg.out)
     asyncio.run(run())
@@ -284,7 +285,10 @@ def test_proxy_rich_and_fallback_actions_match_without_credentials():
                     app.api = ProxyApi()
                     app.api.items[0]['id'] = 'a'*128
                 tg = app.tg = TelegramTransport(supports_rich=False)
-                await app.proxies(uid)
+                if uid==7:
+                    await app.callback(uid,{'data':'pp:list:all:0'})
+                else:
+                    await app.proxies(uid)
                 (method,rich),(fallback,plain) = tg.calls
                 assert (method,fallback) == ('sendRichMessage','sendMessage')
                 def routes(message):

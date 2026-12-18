@@ -9,12 +9,17 @@ from urllib.parse import quote, urlsplit
 from .api import ApiError, TelegramError
 from .db import now
 from .presentation import h, keyboard
+from .proxy_probe import PROBE_LIMIT, probe_proxy_list
 from .proxy_traffic import ensure_proxy_workspace_idle
 
 MAX_BYTES = 1024 * 1024
 MAX_ROWS = 1000
 PREVIEW_TTL = 600
 UPLOAD = 'cabinet_proxy_upload'
+PROBE_STEP = 'probe'
+PROBE_ROUTE = 'px:probe'
+PROBE_BUTTON = ('✓ Проверить по списку', PROBE_ROUTE, None)
+PROBE_BYTES = 16 * 1024
 BACK = ('↶ Прокси', 'proxies', None)
 RETRY = ('↑ Другой файл', 'px:import', None)
 
@@ -82,7 +87,7 @@ def _normalize(line):
     return f'{url.scheme}://{auth+"@" if auth else ""}{host}:{port}'
 
 
-def parse_proxy_list(text, limit):
+def _proxy_rows(text, limit):
     unique, invalid = {}, []
     received = duplicates = 0
     for index, line in enumerate(text.lstrip('\ufeff').splitlines(), 1):
@@ -101,8 +106,13 @@ def parse_proxy_list(text, limit):
             continue
         if proxy in unique:
             duplicates += 1
-        unique[proxy] = None
-    return list(unique), invalid, duplicates, received
+        unique.setdefault(proxy, index)
+    return unique, invalid, duplicates, received
+
+
+def parse_proxy_list(text, limit):
+    rows, invalid, duplicates, received = _proxy_rows(text, limit)
+    return list(rows), invalid, duplicates, received
 
 
 class CabinetProxyUploadMixin:
@@ -124,6 +134,56 @@ class CabinetProxyUploadMixin:
             'Без префикса используется HTTP. Можно указать HTTPS или SOCKS5.\n\n'
             'Сначала покажу результат разбора. Список в кабинете сохранится.',
             keyboard([('↶ Отмена', 'proxies', None)]))
+
+    async def prompt_proxy_probe(self, uid):
+        if not self.owner(uid):
+            return
+        self.forget_proxy_preview()
+        self.db.save_draft(uid, UPLOAD, PROBE_STEP, {})
+        await self.say(uid, '<b>✓ Проверка по списку</b>\n\n'
+            f'Пришли файл TXT или CSV до 16 КБ. До {PROBE_LIMIT} прокси, по одному на строку. '
+            'Логины и пароли укажи внутри файла, без подписи к нему.\n\n'
+            '<pre>host:port\nhost:port:login:password\nsocks5://login:password@host:port</pre>\n'
+            'Поддерживаются HTTP, HTTPS и SOCKS5. Без префикса используется HTTP. '
+            'Результат появится здесь и не изменит список прокси в кабинете.',
+            keyboard([('↶ Отмена', 'proxies', None)]))
+
+    async def receive_proxy_probe(self, uid, msg):
+        draft = self.db.draft(uid)
+        if not self.owner(uid) or not draft or (draft['mode'], draft['step']) != (UPLOAD, PROBE_STEP):
+            return
+        retry = keyboard([PROBE_BUTTON, BACK])
+        rows, invalid, duplicates = {}, [], 0
+        error = ''
+        try:
+            if not msg.get('document'):
+                raise ValueError()
+            text = await read_proxy_input(self.tg, msg, PROBE_BYTES)
+            try:
+                rows, invalid, duplicates, _ = _proxy_rows(text, PROBE_LIMIT)
+            except ValueError as exc:
+                error = h(exc)
+        except (ValueError, KeyError, TelegramError):
+            error = 'Пришли прокси файлом TXT или CSV до 16 КБ.'
+        finally:
+            if type(msg.get('message_id')) is int:
+                try:
+                    await self.tg.call('deleteMessage', {'chat_id': uid, 'message_id': msg['message_id']})
+                except TelegramError:
+                    pass
+        if error:
+            return await self.say(uid, error, retry)
+        invalid_note = ('\nОшибки формата в строках ' + ', '.join(map(str, invalid))) if invalid else ''
+        if not rows:
+            return await self.say(uid, 'В файле нет прокси для проверки.' + invalid_note, retry)
+        self.db.clear_draft(uid)
+        await self.say(uid, f'⏳ Проверяю прокси · <b>{len(rows)}</b>')
+        results = await probe_proxy_list(rows)
+        working = sum(ok for ok, _ in results)
+        details = '\n'.join(f'{"✅" if ok else "⚠️"} Строка {line} · {h(status)}'
+                            for line, (ok, status) in zip(rows.values(), results, strict=True))
+        summary = f'HTTPS работает · <b>{working} из {len(rows)}</b>\nПовторы пропущены · {duplicates}'
+        await self.say(uid, '<b>✓ Проверка по списку завершена</b>\n\n' + summary + invalid_note + '\n\n' + details, retry)
 
     async def cabinet_proxy_message(self, uid, msg, *, prompted):
         if not self.owner(uid):

@@ -111,6 +111,14 @@ def test_personal_txt_upload_uses_message_entry_and_attempts_to_remove_secrets()
 
     class Telegram(FakeTG):
         deleted=[]
+        updates=[]
+
+        async def rich(self,uid,rich,plain,markup=None):
+            await super().rich(uid,rich,plain,markup)
+            return {'message_id':101,'rich_message':True}
+
+        async def edit_rich(self,uid,message_id,rich,markup):
+            self.updates.append((uid,message_id,rich,markup))
 
         async def fetch_upload(self,key,limit):
             assert key=='file' and limit==100*1024
@@ -132,10 +140,15 @@ def test_personal_txt_upload_uses_message_entry_and_attempts_to_remove_secrets()
                                          'document':{'file_name':'proxies.txt','file_id':'file'}}})
             assert app.tg.deleted==[{'chat_id':7,'message_id':42}]
             assert db.draft(7) is None and 'Добавлено' in app.tg.out[-1][1]
-            assert ('POST','/v1/proxies/check',{}) in app.api.writes
+            assert ('POST','/v1/proxies/check',{'ids':['proxy1']}) in app.api.writes
             assert app.api.inventory_reads==1
             assert 'pp:mine' in str(app.tg.out[-1][2])
             assert all('secret:password' not in message for _,message,_ in app.tg.out)
+            await app.live_cards.tick()
+            assert len(app.tg.updates)==1
+            uid,message_id,body,markup=app.tg.updates[0]
+            assert (uid,message_id)==(7,101) and 'Прошли проверку</td><td>1' in body
+            assert 'pp:bind' in str(markup)
     asyncio.run(run())
 
 

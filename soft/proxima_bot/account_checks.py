@@ -174,7 +174,8 @@ class PoolChecks:
         rich,plain = table_html('✓ Проверка сессий пула', [('Аккаунтов',number(len(ids)))], caption)
         history = [('▤ Последний результат','pc:view:'+last['check_id'],None)] if last else []
         await self.app.tg.rich(uid,rich,plain,keyboard(
-            [('✓ Начать проверку','pc:run:'+token,'success')], history, [self.back(uid,target)]))
+            [('✓ Начать проверку','pc:run:'+token,'success')], history,
+            [('↶ Отмена','pc:cancel:'+token,None)]))
 
     async def show(self, uid: int, check_id: str):
         job = self.get(uid, check_id)
@@ -226,6 +227,16 @@ class PoolChecks:
                 await self.show(uid, value)
         elif action == 'run':
             await self.start(uid, value)
+        elif action == 'cancel':
+            draft = self.db.draft(uid)
+            if draft and draft['mode']=='pool_check' and draft['data'].get('token')==value:
+                target = draft['data']['target']
+                self.db.clear_draft(uid)
+                if self.allowed(uid,target):
+                    if self.app.owner(uid):
+                        await self.app.admin_callback(uid,f'adm:uaccounts:{target}')
+                    else:
+                        await self.app.accounts(uid)
         return True
 
     async def start(self, uid: int, token: str):
@@ -312,3 +323,4 @@ class PoolChecks:
         finally:
             self.save(check_id, counts, state, note)
             self.running_id = None
+            self.app.invalidate_account_views(target)

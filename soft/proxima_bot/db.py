@@ -20,7 +20,7 @@ OPEN_STATES = ('queued','reconcile','starting','running','paused','stopping')
 ACTIVE_STATES = ('starting','running','paused','stopping')
 TERMINAL_STATES = ('completed','stopped','failed','canceled')
 ORDER_DRAFT_MODES = frozenset(MODES) | {'source_reply','media_order','task_copy'}
-ORDER_SIDE_FORMS = frozenset({'local_template','template_rename','template_search','order_default','account_import',
+ORDER_SIDE_FORMS = frozenset({'local_template','template_rename','template_search','order_default','account_import','pool_check',
                               'image_upload','cabinet_proxy_upload','personal_proxy_upload','personal_proxy_remove',
                               'proxy_console','account_console','flash_setting','flash_delivery'})
 RECONCILE_HOLD_CODES = ('reconcile_review','reconcile_access_revoked')
@@ -384,8 +384,17 @@ class Store(ProxyTrafficStore):
                     raise ValueError('Аккаунт больше не назначен этому участнику.')
             self.conn.execute('INSERT OR REPLACE INTO account_actions VALUES (?,?,?)',
                               (account, token, now() + ACCOUNT_ACTION_TTL))
+
+        def renew():
+            timestamp = now()
+            updated = self.conn.execute('''UPDATE account_actions SET expires_at=?
+                WHERE account_id=? AND token=? AND expires_at>?''',
+                (timestamp + ACCOUNT_ACTION_TTL, account, token, timestamp)).rowcount
+            if not updated:
+                raise ValueError('Срок блокировки кабинета истёк. Повтори операцию.')
+
         try:
-            yield
+            yield renew
         finally:
             # Keep the token so preflight can detect a mutation completed during its GET.
             self.conn.execute('UPDATE account_actions SET expires_at=0 WHERE account_id=? AND token=?',
@@ -662,7 +671,9 @@ class Store(ProxyTrafficStore):
             'SELECT * FROM tasks WHERE user_id=?'+visibility+state_scope+' ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?',
             (uid,*states,limit,offset))]
 
-    def task_counts(self, uid:int) -> dict[str,int]:
+    def task_counts(self, uid:int|None) -> dict[str,int]:
+        if uid is None:
+            return dict(self.conn.execute('SELECT state,COUNT(*) FROM tasks GROUP BY state'))
         return dict(self.conn.execute('SELECT state,COUNT(*) FROM tasks WHERE user_id=? GROUP BY state',(uid,)))
 
     def scheduled_tasks(self, uid:int, limit:int, offset:int=0) -> list[dict]:

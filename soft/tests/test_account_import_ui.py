@@ -1,12 +1,14 @@
 import asyncio
 from dataclasses import asdict
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from proxima_bot.advanced_db import ExtendedStore
 from proxima_bot.api import ApiError
 from proxima_bot.config import Config
+from proxima_bot.db import now
 from proxima_bot.extended import ProximaApp
 from proxima_bot.imports import ImportSummary
 
@@ -31,6 +33,82 @@ class TelegramWithEdits(FakeTG):
         self.out.append((uid,rich,markup))
 
 
+def test_busy_member_keeps_three_hundred_import_records_and_can_retry():
+    async def run():
+        app=new_app()
+        app.tg=TelegramWithEdits()
+        async def fetch(_file_id,_limit):
+            return account_rows(*(f'fixture-{i}' for i in range(300))),'list.txt'
+        app.tg.fetch_upload=fetch
+        app.db.bind_member_import_folder(7,'abcd1234')
+        task_id=app.db.queue_task(7,'Текущий заказ','fetch',{'assets':{'accountIds':['acc7']}})
+        app.db.transition(task_id,'running',upstream_id='remote-job')
+        try:
+            await app.callback(7,{'data':'acctimp:self'})
+            await app.handle(document('many',uid=7))
+            apply=button_callback(app,'acctimp:apply:')
+            preview=app.account_imports.previews[7]
+            await app.callback(7,{'data':apply})
+            assert 'Импорт пока недоступен' in app.tg.out[-1][1]
+            assert app.account_imports.previews[7] is preview and len(preview.accounts)==300
+            assert button_callback(app,'acctimp:apply:')==apply
+            assert app.db.account_import(7,target_id=7) is None
+            await app.callback(7,{'data':button_callback(app,'acctimp:discard:')})
+            assert 7 not in app.account_imports.previews
+        finally:
+            await app.account_imports.close()
+            app.db.close()
+    asyncio.run(run())
+
+
+def test_interrupted_import_reports_only_unsent_row_numbers():
+    async def run():
+        app=new_app()
+        import_id='a'*12
+        try:
+            app.db.create_account_import(import_id,7,7,{**asdict(ImportSummary(4)),
+                                         'created_at':now(),'journal_version':1})
+            app.db.conn.executemany('INSERT INTO account_import_details VALUES (?,?,?,?)',[
+                (import_id,1,'assigned','{"created":true}'),(import_id,3,'writing','{}')])
+            app.db.conn.execute("UPDATE account_imports SET state='interrupted'")
+            job=app.account_imports.get_job(7,import_id=import_id)
+            assert job['summary']['created']==job['summary']['uncertain']==1
+            await app.callback(7,{'data':'acctimp:remaining:'+import_id})
+            assert app.tg.documents[-1][1]==b'2\n4\n'
+            await app.callback(7,{'data':'acctimp:details:'+import_id})
+            assert '3. Запрос мог быть отправлен' in app.tg.documents[-1][1].decode('utf-8-sig')
+        finally:
+            app.db.close()
+    asyncio.run(run())
+
+
+def test_write_is_journaled_before_provider_reply_and_survives_cancellation():
+    async def run():
+        app=new_app()
+        started=asyncio.Event()
+
+        async def provider(method,path,**kwargs):
+            if path=='/v1/accounts/import/check':
+                return {'exists':False,'accountId':None,'uid':'123','hidden':False}
+            assert (method,path)==('POST','/v1/accounts/import')
+            assert app.db.conn.execute('SELECT outcome FROM account_import_details WHERE number=1').fetchone()[0]=='writing'
+            started.set()
+            await asyncio.Event().wait()
+
+        app.api.call=provider
+        try:
+            await app.account_imports.launch(99,99,[{'cookies':[{'name':'sid_guard','value':'test-secret'}]}])
+            await asyncio.wait_for(started.wait(),1)
+            await app.account_imports.close()
+            job=app.account_imports.get_job(99,target_id=99)
+            assert job['state']=='interrupted' and job['summary']['uncertain']==1
+            assert 'test-secret' not in json.dumps(job)
+        finally:
+            await app.account_imports.close()
+            app.db.close()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('target',[7,99])
 def test_owner_imports_uploaded_files_to_selected_recipient(target):
     async def run():
@@ -39,6 +117,9 @@ def test_owner_imports_uploaded_files_to_selected_recipient(target):
         files={'doc-1':account_rows('private-one','private-two'), 'doc-2':account_rows('private-three')}
         downloads=[]
         imports=[]
+        notices=[]
+        app.notification_workspace='main'
+        app.notification_outbox=SimpleNamespace(enqueue=lambda *args,**kwargs:notices.append((args,kwargs)))
 
         async def fetch(file_id,limit):
             downloads.append(file_id)
@@ -78,12 +159,15 @@ def test_owner_imports_uploaded_files_to_selected_recipient(target):
         assert job['state']=='finished'
         assert job['summary']['total']==job['summary']['assigned']==3
         assert imports==['private-one','private-two','private-three']
+        assert len(notices)==1 and notices[0][0][1]==99
+        assert 'ws:account-import:main:'+job['import_id'] in str(notices[0][1]['markup'])
         assert all(f'new-account-{index}' in app.db.account_ids(target) for index in range(1,4))
         other=7 if target==99 else 99
         assert any(aid.startswith('new-account-') for aid in app.db.account_ids(other)) if target==7 else not any(aid.startswith('new-account-') for aid in app.db.account_ids(other))
         assert all('private-one' not in text for _,text,_ in app.tg.out)
-        assert 'Итог импорта' in app.tg.out[-1][1]
-        result=button_callback(app,'acctimp:result:')
+        assert 'Импорт завершён' in app.tg.out[-1][1]
+        result='acctimp:result:'+job['import_id']
+        assert result not in str(app.tg.out[-1][2])
         await app.callback(7,{'data':result})
         assert app.tg.documents==[]
         await app.callback(99,{'data':result})
@@ -282,12 +366,12 @@ def test_member_import_uses_only_reserved_folder_and_cannot_update_other_account
             await asyncio.wait_for(app.account_imports.task,timeout=2)
             first=app.db.account_import(10,target_id=10)
             assert first['state']=='finished'
-            assert first['summary']==asdict(ImportSummary(5,attempted=5,assigned=1,conflicts=2,unverified=2))
+            assert first['summary']=={**asdict(ImportSummary(5,attempted=5,assigned=1,conflicts=2,unverified=2,created=1)),
+                                      'created_at':first['summary']['created_at'],'journal_version':1}
             assert app.db.account_ids(10)==['member-new']
             assert app.db.account_assignee('acc8')==8 and app.db.account_assignee('common') is None
-            assert 'Итог импорта' in app.tg.out[-1][1]
-            assert button_callback(app,'pp:import_info')=='pp:import_info'
-            assert button_callback(app,'proxies')=='proxies'
+            assert 'Добавлено новых' in app.tg.out[-1][1]
+            assert button_callback(app,'accounts')=='accounts'
             detail=button_callback(app,'acctimp:details:')
             await app.callback(11,{'data':detail})
             assert not app.tg.documents
@@ -295,13 +379,13 @@ def test_member_import_uses_only_reserved_folder_and_cannot_update_other_account
             text=app.tg.documents[-1][1].decode('utf-8-sig')
             assert 'Добавлен в пул' in text and 'Недоступен для твоего пула' in text
             assert all(secret not in text for secret in ('sid_guard','member-new','bad0f01d','another-proxy'))
-            result=button_callback(app,'acctimp:result:')
+            result='acctimp:result:'+first['import_id']
             await app.callback(11,{'data':result})
             assert len(app.tg.documents)==1
             await app.callback(10,{'data':result})
             assert app.tg.documents[-1][1]=='member-new · готов\n'.encode()
             await app.callback(99,{'data':'acctimp:last:10'})
-            assert button_callback(app,'acctimp:result:')==result
+            assert button_callback(app,'acctimp:details:')==detail
 
             await app.callback(10,{'data':start})
             await app.handle(document('next',uid=10))
@@ -309,6 +393,10 @@ def test_member_import_uses_only_reserved_folder_and_cannot_update_other_account
             await asyncio.wait_for(app.account_imports.task,timeout=2)
             assert posted==['new','own']
             assert app.db.account_import(10,target_id=10)['summary']['assigned']==1
+            actual=app.db.account_import(10,target_id=10)['summary']
+            assert actual['created']==0 and actual['updated']==1
+            await app.callback(10,{'data':'acctimp:history:10:0'})
+            assert str(app.tg.out[-1][2]).count('acctimp:status:')==2
         finally:
             await app.account_imports.close()
             app.db.close()
@@ -376,7 +464,7 @@ def test_member_can_import_first_file_after_access_without_owner(first_response)
             await app.callback(12,{'data':'acctimp:self'})
             assert app.db.draft(12) is None
             await app.show_home(10)
-            assert 'Загрузить аккаунты' in app.tg.out[-1][1]
+            assert button_callback(app,'acctimp:self')=='acctimp:self'
             await app.callback(10,{'data':'acctimp:self'})
             await app.handle(document('10',uid=10))
             assert not created and not imported

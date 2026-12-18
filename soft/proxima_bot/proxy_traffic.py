@@ -19,11 +19,14 @@ PROXY_LIST = '/v1/proxies'
 PROXY_CHECK = '/v1/proxies/check'
 ACCOUNT_CHECK = '/v1/accounts/check'
 BIND_BATCH = 50
+BIND_PROGRESS_BATCH = 10
 PROXY_SOURCE_LABELS = {'personal':'Личные прокси','purchased':'Трафик из пакетов'}
 LITE_CHECKING = 'personal_proxy_checking'
 LITE_EXHAUSTED = 'personal_proxy_exhausted'
 LITE_FAILED = 'personal_proxy_replacement'
 LITE_HOLDS = (LITE_CHECKING, LITE_EXHAUSTED, LITE_FAILED)
+LITE_ACTIVATING = 'personal_proxy_activating'
+PROXY_BUDGET_HOLD = 'proxy_budget_exhausted'
 
 
 class ProxySaleInventoryError(ValueError):
@@ -184,26 +187,50 @@ def personal_account_has_proxy(account):
     return has_proxy_binding(account) or bool(account.get('proxySource') not in (None,'','none'))
 
 
-async def assign_personal_proxies(api,db,uid,inventory,allowed,*,protected=(),on_bound=None,limit=BIND_BATCH):
+async def assign_personal_proxies(api,db,uid,inventory,allowed,*,protected=(),on_bound=None,limit=BIND_BATCH,
+                                  targets=None,failed_ids=None,progress=None,renew=None):
     """Fill empty bindings while preserving existing assignments, even when a proxy failed."""
     ready=[key for key,row in inventory.items() if proxy_row_status(row)=='valid']
     ids=[aid for aid in db.account_ids(uid) if VALID_ID.fullmatch(aid)]
     if not ready or not ids:
         raise ValueError('Нужны проверенные прокси и аккаунты.')
     accounts=await api.accounts_for(ids)
-    assigned = Counter(account.get('proxyId') for aid,account in accounts.items() if aid in ids)
+    assigned = Counter(account['proxyId'] for aid,account in accounts.items()
+                       if aid in ids and isinstance(account.get('proxyId'),str))
     choices = [(assigned[pid],pid) for pid in ready]
     heapify(choices)
+    if targets is not None:
+        ids=[aid for aid in ids if aid in targets]
+    if progress and targets is None:
+        ids=[aid for aid in ids if not personal_account_has_proxy(accounts.get(aid) or {}) and aid not in protected]
+    if progress:
+        await progress(0,len(ids))
     bound=unchanged=failed=index=remaining=0
-    for aid in ids:
+    for position,aid in enumerate(ids):
+        if progress and position%BIND_PROGRESS_BATCH==0:
+            try:
+                if renew:
+                    renew()
+                if position:
+                    await ensure_proxy_workspace_idle(api)
+                accounts=await api.accounts_for(ids[position:position+BIND_PROGRESS_BATCH])
+                if renew:
+                    renew()
+            except (ApiError,ValueError):
+                failed+=len(ids)-position
+                if failed_ids is not None:
+                    failed_ids.update(ids[position:])
+                break
         account=accounts.get(aid)
         if not account or account.get('accountId')!=aid or db.account_assignee(aid)!=uid or not allowed():
             failed+=1
+            if failed_ids is not None:
+                failed_ids.add(aid)
             continue
         if personal_account_has_proxy(account) or aid in protected:
             unchanged+=1
             continue
-        if index>=limit:
+        if limit is not None and index>=limit:
             remaining+=1
             continue
         count,pid=heappop(choices)
@@ -211,15 +238,23 @@ async def assign_personal_proxies(api,db,uid,inventory,allowed,*,protected=(),on
         index+=1
         try:
             row=await api.call('PUT','/v1/accounts/'+aid+'/proxy',payload={'proxyId':pid},retries=0)
-        except ApiError:
-            failed+=1
-            continue
+        except ApiError as exc:
+            if progress and exc.status==429:
+                failed+=len(ids)-position
+                if failed_ids is not None:
+                    failed_ids.update(ids[position:])
+                break
+            row={}
         if row.get('accountId')==aid and row.get('proxyId')==pid:
             bound+=1
             if on_bound:
                 on_bound(aid,pid)
         else:
             failed+=1
+            if failed_ids is not None:
+                failed_ids.add(aid)
+        if progress and (position+1)%BIND_PROGRESS_BATCH==0:
+            await progress(position+1,len(ids))
     return bound,unchanged,failed,remaining
 
 
@@ -409,13 +444,14 @@ class ProxyTrafficStore:
         required='shared' if mode=='purchased' else mode
         if configured is None or (required is not None and required != configured):
             return False
-        if configured == 'personal':
-            return True
-        if user_id == owner_id:
-            return True
+        return not self.proxy_budget_depleted(user_id,owner_id,mode or configured)
+
+    def proxy_budget_depleted(self,user_id,owner_id,mode):
+        if user_id==owner_id or mode not in ('shared','purchased'):
+            return False
         stats = self.proxy_overview(user_id)
         allowance=free_proxy_allowance(stats,mode)
-        return allowance is None or stats['used']-stats['personal'] < allowance or stats['credit'] > 0
+        return allowance is not None and stats['used']-stats['personal']>=allowance and stats['credit']==0
 
     def grant_proxy_bytes(self, user_id, amount):
         self.conn.execute('''INSERT INTO proxy_traffic_wallets(user_id,balance) VALUES (?,?)

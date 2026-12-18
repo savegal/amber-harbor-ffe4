@@ -122,6 +122,7 @@ class BotApp:
         is_owner_scope = uid is None or self.owner(uid)
         cache_key = 'owner' if is_owner_scope else f'user:{uid}'
         now_ts = time.monotonic()
+        account_revision = getattr(self,'_account_view_revision',0)
         if not isinstance(getattr(self, '_home_stats_cache', None), dict):
             self._home_stats_cache = {}
         cache_entry = self._home_stats_cache.get(cache_key)
@@ -144,7 +145,7 @@ class BotApp:
             avail_accts = None if user_ids else 0
             if user_ids:
                 try:
-                    accounts = await asyncio.wait_for(self.assigned_accounts(user_ids), timeout=2.5)
+                    accounts,_ = await asyncio.wait_for(self.account_display_snapshot(uid,user_ids), timeout=2.5)
                     if isinstance(accounts,dict) and (not accounts or all(isinstance(accounts.get(aid),dict) for aid in user_ids)):
                         avail_accts = sum(
                             1 for aid in user_ids if aid in accounts and session_state(accounts[aid]) == 'active'
@@ -215,7 +216,8 @@ class BotApp:
                 'total_published': tot_pub,
                 'by_order_date': True,
             }
-            self._home_stats_cache[cache_key] = (now_ts, data)
+            if account_revision==getattr(self,'_account_view_revision',0):
+                self._home_stats_cache[cache_key] = (now_ts, data)
             return data
 
         def _extract_totals(d: Any) -> tuple[int, int, int]:
@@ -339,7 +341,8 @@ class BotApp:
         if not isinstance(stats_res,dict):
             data['stats_unavailable']=True
         if stats_res is not None or accts_res is not None or not cache_entry:
-            self._home_stats_cache[cache_key] = (now_ts, data)
+            if account_revision==getattr(self,'_account_view_revision',0):
+                self._home_stats_cache[cache_key] = (now_ts, data)
 
         return data
 
@@ -489,12 +492,61 @@ class BotApp:
     async def assigned_accounts(self,ids:list[str])->dict:
         return await lookup_accounts(self.api,ids)
 
+    def invalidate_account_views(self, uid:int|None=None)->None:
+        self._account_view_revision = getattr(self,'_account_view_revision',0)+1
+        if uid is None:
+            getattr(self,'_account_view_snapshots',{}).clear()
+            self._home_stats_cache.clear()
+            return
+        getattr(self,'_account_view_snapshots',{}).pop(uid,None)
+        self._home_stats_cache.pop(f'user:{uid}',None)
+        self._home_stats_cache.pop('owner',None)
+
+    async def account_display_snapshot(self, uid:int, ids:list[str], *, refresh=False)->tuple[dict,int]:
+        if not hasattr(self,'_account_view_snapshots'):
+            self._account_view_snapshots={}
+        key=tuple(ids)
+        revision=getattr(self,'_account_view_revision',0)
+        instant=time.monotonic()
+        for cached_uid,entry in list(self._account_view_snapshots.items()):
+            if instant-entry[1]>=20:
+                self._account_view_snapshots.pop(cached_uid,None)
+        if not refresh and (entry:=self._account_view_snapshots.get(uid)) and entry[0]==key:
+            return entry[2],entry[3]
+        records={}
+        folder=self.db.member_import_folder(uid) if ids and hasattr(self.db,'member_import_folder') else None
+        read_folder=getattr(self.api,'accounts_in_folder',None)
+        if folder and read_folder:
+            try:
+                found=await read_folder(folder,expected_count=len(ids))
+                if found.keys()==set(ids):
+                    records=found
+            except (ApiError,ValueError):
+                pass
+        if ids and not records:
+            records=await self.assigned_accounts(ids)
+        # Display snapshots contain only the fields read by the list and counters.
+        # Actions and exports still resolve the accounts through their own fresh reads.
+        snapshot={}
+        for aid in ids:
+            row=records.get(aid)
+            if not isinstance(row,dict) or row.get('accountId')!=aid:
+                continue
+            profile=row.get('profile')
+            snapshot[aid]={key:row[key] for key in ('accountId','status','folderId') if key in row}
+            if isinstance(profile,dict) and isinstance(profile.get('username'),str):
+                snapshot[aid]['profile']={'username':profile['username']}
+        stamp=now()
+        if revision==getattr(self,'_account_view_revision',0):
+            self._account_view_snapshots[uid]=(key,time.monotonic(),snapshot,stamp)
+        return snapshot,stamp
+
     async def pool_summary(self,uid:int,target:int)->None:
         if uid!=target and not self.owner(uid):return
         if not self.db.is_active(uid,self.cfg.owner_id):return await self.access(uid)
         ids=self.db.account_ids(target)
         back=f'adm:uaccounts:{target}' if self.owner(uid) else 'accounts'
-        try:accounts=await self.assigned_accounts(ids)
+        try:accounts,_=await self.account_display_snapshot(target,ids)
         except ApiError as exc:
             return await self.say(uid,safe_api_error(exc.code),keyboard([('↶ Аккаунты',back,None)]))
         counts=account_counts(ids,accounts)
@@ -706,6 +758,9 @@ class BotApp:
     async def change_task_execution(self,uid:int,job:dict,action:str)->bool:
         required={'pause':'running','resume':'paused'}.get(action)
         if not self.owner(uid) or not required or job['state']!=required or not job['upstream_id']:return False
+        if action=='resume' and self.db.proxy_budget_depleted(job['user_id'],self.cfg.owner_id,job['proxy_mode']):
+            await self.say(uid,'Трафик этого заказа закончился. Продолжить можно после пополнения.')
+            return False
         from urllib.parse import quote
         result=await self.api.call('POST','/v1/tasks/'+quote(job['upstream_id'],safe='')+'/'+action,retries=0)
         self.save_verified_snapshot(job,result,summary_only=True)

@@ -189,6 +189,8 @@ def table_html(title:str,items:list[tuple[str,Any]],caption:str='')->tuple[str,s
 
 
 ERROR_LABELS={
+    'proxy_budget_exhausted':'Заказ приостановлен. Когда появится доступный трафик, бот попробует продолжить его.',
+    'personal_proxy_activating':'Трафик ждёт активации. Бот перепроверит остаток автоматически.',
     'personal_proxy_required':'Заказ ждёт рабочие личные прокси. Открой «Прокси», чтобы посмотреть статус проверки.',
     'personal_proxy_checking':'Заказ ждёт подтверждения подключения или остатка трафика по прокси.',
     'personal_proxy_exhausted':'Заказ в ожидании. На привязанном прокси закончился трафик.',
@@ -668,6 +670,8 @@ def task_notices(t:dict,queue_paused:bool)->list[str]:
         if account_launch_rejected(t):
             notices.append('Пул аккаунтов не прошёл проверку запуска. Выполнение не началось. '
                            'Проверь сессии. Повтор возможен только с подтверждением.')
+        elif t['error_code']=='proxy_budget_exhausted' and t.get('state')=='running':
+            notices.append('Лимит трафика исчерпан. Бот ждёт подтверждения паузы.')
         else:
             notices.append(ERROR_LABELS.get(t['error_code'],'Состояние требует проверки.'))
     if empty_video_search(t):

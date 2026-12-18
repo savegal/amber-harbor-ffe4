@@ -9,6 +9,7 @@ from proxima_bot.api import ApiError, TaskSlotAvailability, TaskSlotCapacity, Te
 from proxima_bot.bot import MAIN_MENU_TEXT
 from proxima_bot.catalog import MODES, OWNER_ONLY
 from proxima_bot.db import QUEUED_POOL_CHANGE, local_day_start, now
+from proxima_bot.proxy_traffic import LITE_EXHAUSTED
 from proxima_bot.rich_ui import button_row, screen
 from proxima_bot.order_templates import template_screen
 from test_extended import approved_order_data, new_app, seed_approved_template
@@ -115,13 +116,9 @@ def test_home_preserves_order_draft_through_settings_and_requires_explicit_resum
             assert app.db.draft(7)['mode']=='suspended_order'
             payload = app.tg.calls[-1][1]
             assert {'wiz_continue','create'}<=actions(payload)
-            if rich:
-                body = payload['rich_message']['html']
-                assert body.index('data="create"') < body.index('data="wiz_continue"') < body.index('<table')
-                assert {'create','wiz_continue'}.isdisjoint(keyboard_callbacks(payload))
-            else:
-                first_row = payload['reply_markup']['inline_keyboard'][0]
-                assert [button['callback_data'] for button in first_row] == ['create', 'wiz_continue']
+            rows=payload['reply_markup']['inline_keyboard']
+            assert [button['callback_data'] for button in rows[0]] == ['create']
+            assert [button['callback_data'] for button in rows[5]] == ['wiz_continue']
             await app.input_draft(7,'Этот текст не относится к заказу')
             assert app.db.draft(7)['mode']=='suspended_order'
             await app.callback(7,{'data':'wiz_continue'})
@@ -196,42 +193,44 @@ def test_home_prioritises_next_action_and_preserves_scoped_navigation(rich):
             actions=validate_rich(payload) if rich else keyboard_callbacks(payload)
             assert actions=={'create','tasks','accounts','images','proxies','tools','settings','access','ws:menu'}
             body=payload['rich_message']['html'] if rich else payload['text']
-            if rich:
-                assert body.index('data="create" style="success"')<body.index('<table')
-                assert 'create' not in keyboard_callbacks(payload)
-            else:
-                assert payload['reply_markup']['inline_keyboard'][0]==[
-                    {'text':'＋ Новый заказ','callback_data':'create','style':'success'}]
+            rows=payload['reply_markup']['inline_keyboard']
+            assert rows[0]==[{'text':'＋ Новый заказ','callback_data':'create','style':'success'}]
+            assert [[button['callback_data'] for button in row] for row in rows[:5]]==[
+                ['create'],['proxies','accounts'],['tasks'],['images','tools'],['access','settings']]
             assert 'Тест &lt;пула&gt;' in body and 'Подписка до ' in body
-            assert 'В работе 1 · ждут 1' in body
+            assert 'Выполняются' in body and 'В очереди' in body and 'На паузе' in body
 
             app.cabinet_name='Основной'
             await app.show_home(99)
             _,payload=app.tg.calls[-1]
-            assert 'admin' in keyboard_callbacks(payload)
+            rows=payload['reply_markup']['inline_keyboard']
+            assert [[button['callback_data'] for button in row] for row in rows[:5]]==[
+                ['create'],['proxies','accounts'],['bot_tasks:0'],['images','tools'],['access','settings']]
+            assert {'admin','templates','tasks','adm:liveq:0'}<=keyboard_callbacks(payload)
             body=payload['rich_message']['html'] if rich else payload['text']
-            assert 'Заказы бота' in body and 'В работе 1 · ждут 2' in body
+            assert 'Выполняются' in body and 'В очереди' in body and 'На паузе' in body
             assert '𝗣𝗿𝗼𝘅𝗶𝗺𝗮 𝗦𝗼𝗳𝘁' in body and 'Основной' not in body
+
+            app.db.transition(active,'paused',error_code=LITE_EXHAUSTED)
+            await app.show_home(7)
+            _,payload=app.tg.calls[-1]
+            body=payload['rich_message']['html'] if rich else payload['text']
+            assert ('<td>Выполняются</td><td>0' if rich else 'Выполняются · <b>0') in body
+            assert ('<td>На паузе</td><td>1' if rich else 'На паузе · <b>1') in body
+            assert f'task:{active}' in keyboard_callbacks(payload)
 
             app.db.grant(10,30)
             await app.show_home(10)
             _,payload=app.tg.calls[-1]
-            if rich:
-                assert 'data="create" style="success"' in payload['rich_message']['html']
-                assert {'create','acctimp:self','accounts','proxies'} <= validate_rich(payload)
-            else:
-                top=payload['reply_markup']['inline_keyboard'][0]
-                assert [button['callback_data'] for button in top]==['create','acctimp:self']
-                assert {'accounts','proxies'} <= keyboard_callbacks(payload)
+            assert [[button['callback_data'] for button in row] for row in payload['reply_markup']['inline_keyboard'][:5]]==[
+                ['create'],['proxies','accounts'],['tasks'],['images','tools'],['access','settings']]
+            assert 'acctimp:self' in keyboard_callbacks(payload)
 
             await app.show_home(11)
             _,payload=app.tg.calls[-1]
-            if rich:
-                assert 'data="access" style="primary"' in payload['rich_message']['html']
-                assert {'create','settings','images','admin'}.isdisjoint(validate_rich(payload))
-            else:
-                assert payload['reply_markup']['inline_keyboard'][0][0]['callback_data']=='access'
-                assert {'create','settings','images','admin'}.isdisjoint(keyboard_callbacks(payload))
+            assert [[button['callback_data'] for button in row] for row in payload['reply_markup']['inline_keyboard'][:5]]==[
+                ['create'],['proxies','accounts'],['tasks'],['images','tools'],['access','settings']]
+            assert 'admin' not in keyboard_callbacks(payload)
         finally:app.db.close()
     asyncio.run(run())
 
@@ -256,7 +255,7 @@ def test_orders_accounts_and_admin_keep_the_same_actions_in_both_message_formats
         invoice=app.reserve_invoice(7,3,app.payment_client())
         screens=(('tasks',7,{'task:'+tid,'create','home'}),
                  ('tasks',99,{'tasks_active:0','adm:jobs:all:0','home'}),
-                 ('accounts',7,{'acctimp:self','accounts_summary','home'}),
+                 ('accounts',7,{'acctimp:self','ac:list','home'}),
                  ('admin',99,{'adm:liveq:0','adm:section:billing','adm:section:accounts'}),
                  ('adm:section:billing',99,{'bill:menu','flash:admin','admin'}),
                  ('adm:section:accounts',99,{'ac:folders:0','proxies','admin'}),
