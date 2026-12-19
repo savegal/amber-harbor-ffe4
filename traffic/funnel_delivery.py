@@ -9,7 +9,7 @@ import re
 from uuid import uuid4
 
 from aiogram.exceptions import (
-    TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter, TelegramServerError,
+    TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramNotFound, TelegramRetryAfter, TelegramServerError,
 )
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import exists, func, select, update
@@ -26,6 +26,7 @@ from transition_posts import utf16_length
 LOG = logging.getLogger("funnels")
 MEDIA = {"photo": ".jpg", "animation": ".gif", "video": ".mp4", "audio": ".mp3", "document": ""}
 MAX_MEDIA = 10 * 1024 * 1024
+MAX_PHRASES_BYTES = 256 * 1024
 MAX_CAPTION_UTF16 = 1024
 MAX_MESSAGE_UTF16 = 4096
 CLAIMED_TTL = timedelta(minutes=5)
@@ -61,6 +62,12 @@ def _is_caption_too_long(exc: BaseException) -> bool:
 
 def _fits_html(text: str, limit: int, display_fn) -> bool:
     return utf16_length(text) <= limit and utf16_length(display_fn(text)) <= limit
+
+
+def fits_message(text: str) -> bool:
+    from funnel_dialog import display_text
+
+    return _fits_html(text, MAX_MESSAGE_UTF16, display_text)
 
 
 def _split_line_safely(line: str, limit: int, display_fn) -> list[str]:
@@ -202,6 +209,31 @@ def deserialize_markup(data: dict | None) -> InlineKeyboardMarkup | None:
         if row
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+class _PhraseBuffer(BytesIO):
+    def write(self, data):
+        if self.tell() + len(data) > MAX_PHRASES_BYTES:
+            raise ValueError("Пришлите TXT размером до 256 КБ.")
+        return super().write(data)
+
+
+async def download_phrases(bot, document):
+    if not (document.file_name or "").lower().endswith(".txt"):
+        raise ValueError("Пришлите файл с расширением .txt в кодировке UTF-8.")
+    if (document.file_size or 0) > MAX_PHRASES_BYTES:
+        raise ValueError("Пришлите TXT размером до 256 КБ.")
+    try:
+        with _PhraseBuffer() as stream:
+            await bot.download(document.file_id, destination=stream)
+            value = stream.getvalue().decode("utf-8-sig").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError("Не удалось прочитать TXT. Сохраните файл в UTF-8 и отправьте заново.") from exc
+    except (TelegramBadRequest, TelegramNotFound, *_TRANSIENT_ERRORS) as exc:
+        raise ValueError("Не удалось скачать TXT. Список не изменён. Повторите отправку.") from exc
+    if not value or value == "-" or "\x00" in value:
+        raise ValueError("Пришлите непустой TXT в UTF-8, по одной фразе на строку.")
+    return value
 
 
 async def download_attachment(bot, message):

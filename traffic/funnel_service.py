@@ -2,7 +2,9 @@
 
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from html import escape
+import unicodedata
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import case, exists, func, literal, or_, select, union_all, update
@@ -16,6 +18,48 @@ from funnel_models import Funnel, FunnelBot, FunnelExposure, FunnelOutbox, Funne
 from offer_tool_links import FUNNEL, assignment, globally_enabled, live_bot, valid_link, worker_enabled
 
 
+MAX_STAGE_PHRASES = 200
+MAX_PHRASE_LENGTH = 200
+STAGE_VARIANTS = 10
+
+
+def unique_phrases(lines):
+    """Keep the first spelling, ignoring blank lines, case and extra spaces."""
+    seen = set()
+    for raw in lines:
+        phrase = raw.strip()
+        key = unicodedata.normalize("NFC", " ".join(phrase.split())).casefold()
+        if key and key not in seen:
+            seen.add(key)
+            yield phrase
+
+
+def parse_phrases(value, previous=()):
+    """Validate a whole batch before changing a stage, including appended batches."""
+    lines = []
+    for number, raw in enumerate(value.lstrip("\ufeff").splitlines(), 1):
+        phrase = raw.strip()
+        if not phrase:
+            continue
+        if len(phrase) > MAX_PHRASE_LENGTH:
+            raise ValueError(f"Строка {number} · {len(phrase)} символов. Допустимо до {MAX_PHRASE_LENGTH}.")
+        if any(ord(c) < 32 and c != "\t" for c in phrase):
+            raise ValueError(f"В строке {number} есть служебные символы. Проверьте текст.")
+        lines.append(phrase)
+    if not lines:
+        raise ValueError("Список пуст. Пришлите хотя бы одну фразу.")
+    phrases = list(unique_phrases([*previous, *lines]))
+    if len(phrases) > MAX_STAGE_PHRASES:
+        raise ValueError(f"Получилось {len(phrases)} разных фраз. На этапе может быть до {MAX_STAGE_PHRASES}.")
+    return phrases, len(previous) + len(lines) - len(phrases)
+
+
+def stage_variants(bot_id, user_id, index, lines):
+    # Stable across restarts and idempotent for an already shortened viewer snapshot.
+    seed = f"{bot_id}:{user_id}:{index}:".encode()
+    return sorted(unique_phrases(lines), key=lambda p: sha256(seed + p.encode()).digest())[:STAGE_VARIANTS]
+
+
 def default_config():
     return {
         "intro": (
@@ -27,18 +71,18 @@ def default_config():
         "stages": [
             {"text": (
                 "Поставь лайк на комментарий, из которого узнал о канале, и напиши ответ:\n"
-                "«{comment}»\n\n📸 Пришли один скриншот комментария. На нём должны быть видны твой ответ и лайк."
+                "{comment}\n\n📸 Пришли один скриншот комментария. На нём должны быть видны твой ответ и лайк."
             ), "photos": 1, "phrases": ["скинули в шапке"]},
             {"text": (
                 "Напиши 10 комментариев под видео в TikTok и поставь лайк на каждый свой комментарий.\n\n"
                 "🔎 Что искать в TikTok:\n• «актау 2012 видео»\n• «пантераа»\n• «2брата и 2 сест»\n• «три подруги»\n\n"
-                "📝 Текст комментария:\n«{comment}»\n\n"
+                "📝 Варианты комментариев\n{comment}\n\n"
                 "📸 Пришли 10 скриншотов. Можно одним альбомом. На каждом должен быть виден лайк."
             ), "photos": 10, "phrases": ["есть на что посмотреть в профиле"]},
             {"text": (
                 "Найди 5 комментариев со словами «где найти?», «где посмотреть» или «скиньте». "
                 "Ответь на них и лайкни свои ответы.\n\n"
-                "📝 Твой ответ:\n«{comment}»\n\n"
+                "📝 Варианты ответа\n{comment}\n\n"
                 "📸 Пришли 5 скриншотов. На каждом должны быть видны ответ и лайк."
             ), "photos": 5, "phrases": ["не хуже, ищи в профиле"]},
         ],

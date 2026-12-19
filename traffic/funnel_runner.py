@@ -22,7 +22,9 @@ from funnel_dialog import (
     record_exposure, reminder_result, send_screen, viewer_action,
 )
 from funnel_models import Funnel, FunnelBot, FunnelOutbox, FunnelViewer
-from funnel_delivery import deliver_broadcast, deliver_outbox, download_attachment, send_payload, update_outbox_result
+from funnel_delivery import (
+    deliver_broadcast, deliver_outbox, download_attachment, download_phrases, send_payload, update_outbox_result,
+)
 from funnel_service import check_route_status, change_status, route, utcnow
 from notifier_control import decrypt_token
 from offer_tool_links import FUNNEL, active_slots, globally_enabled, provision, reconcile_tools, recover_created_invites
@@ -192,7 +194,14 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
                     prompts.pop(uid, None)
         elif not query and uid in prompts and not command.startswith("/"):
             args, version = prompts[uid]
-            if args[0] == "media":
+            phrases = args[0] == "field" and args[2:3] == ["phrases"]
+            if phrases and message.document:
+                try:
+                    content = await download_phrases(bot, message.document)
+                except ValueError as exc:
+                    await send_screen(bot, update, Screen(str(exc)))
+                    return
+            elif args[0] == "media":
                 try:
                     content = "-" if content == "-" else await download_attachment(bot, message)
                 except ValueError as exc:
@@ -204,10 +213,15 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
             targets = list(dict.fromkeys(message_link_targets(message)))
             if len(targets) == 1 and args[0] == "custom_url":
                 content = targets[0]
+            elif targets and phrases:
+                await send_screen(bot, update, Screen("Пришлите фразы обычным текстом без скрытых ссылок или файлом TXT."))
+                return
             elif targets and args[0] != "media":
                 content = "\n".join([content, *targets])
             screen = await db(admin_action, bot_id, generation, uid, args, expected=version, value=content)
-            if not screen.retry_input:
+            if screen.next_prompt:
+                prompts[uid] = screen.next_prompt
+            elif not screen.retry_input:
                 prompts.pop(uid, None)
             await send_screen(bot, update, screen)
         elif data.startswith("fv:") or not query:
