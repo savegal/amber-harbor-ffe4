@@ -50,6 +50,33 @@ VIDEO = 'https://www.tiktok.com/@creator/video/7400000000000000001'
 COMMENT = f'{VIDEO}?comment_id=7400000000000000999'
 REPLY = f'{VIDEO}?comment_id=7400000000000000999&reply_id=7400000000000000888'
 SHORT_VIDEO = 'https://vm.tiktok.com/ZMTestShort1/'
+VT_SHORT_VIDEO = 'https://vt.tiktok.com/ZMTestShort2/'
+ANONYMOUS_VIDEO = 'https://www.tiktok.com/@/video/7400000000000000001'
+SHARE_VIDEO = 'https://www.tiktok.com/share/video/7400000000000000001'
+
+
+class FakeShortResponse:
+    status = 302
+
+    def __init__(self, location):
+        self.headers = {'Location': location}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+
+class FakeShortSession:
+    def __init__(self, *targets):
+        self.targets = list(targets)
+        self.urls = []
+
+    def get(self, url, **kwargs):
+        assert kwargs['allow_redirects'] is False
+        self.urls.append(url)
+        return FakeShortResponse(self.targets.pop(0))
 
 
 class FakeBoost:
@@ -315,29 +342,37 @@ def test_validation_short_link_resolver_and_single_wire_add():
             with pytest.raises(InputValidationError):
                 extract_canonical_video(bad_url)
 
-        # Fake short-link session redirecting to evil host vs TikTok video
-        class FakeResp:
-            def __init__(self, status, loc=None):
-                self.status = status
-                self.headers = {'Location': loc} if loc else {}
-            async def __aenter__(self): return self
-            async def __aexit__(self, *a): pass
-
-        class FakeShortSession:
-            def __init__(self, target):
-                self.target = target
-                self.urls = []
-            def get(self, url, **kw):
-                self.urls.append(url)
-                return FakeResp(302, self.target)
-
+        # Standard video links and anonymous TikTok redirects identify the same video.
+        assert extract_canonical_video(ANONYMOUS_VIDEO) == (
+            SHARE_VIDEO, vid, f'video/{vid}',
+        )
         good_sess = FakeShortSession(VIDEO)
-        rc, rvid, _ = await resolve_tiktok_video_input(SHORT_VIDEO, session=good_sess)
-        assert rvid == '7400000000000000001'
-        bad_sess = FakeShortSession('https://evil.example/steal')
-        with pytest.raises(InputValidationError):
-            await resolve_tiktok_video_input(SHORT_VIDEO, session=bad_sess)
-        # Hostile arbitrary domain fails BEFORE any session.get call
+        assert await resolve_tiktok_video_input(SHORT_VIDEO, session=good_sess) == (
+            VIDEO, vid, '@creator/video/' + vid,
+        )
+        assert good_sess.urls == [SHORT_VIDEO]
+
+        vt_sess = FakeShortSession(ANONYMOUS_VIDEO + '?_r=1&_t=share')
+        assert await resolve_tiktok_video_input(VT_SHORT_VIDEO, session=vt_sess) == (
+            SHARE_VIDEO, vid, 'video/' + vid,
+        )
+        assert vt_sess.urls == [VT_SHORT_VIDEO]
+        # Relative and scheme-relative Location headers are resolved on allowed hosts.
+        mid = 'https://www.tiktok.com/t/ZMTestShort3/'
+        chain = FakeShortSession('//www.tiktok.com/t/ZMTestShort3/', '/@/video/' + vid)
+        assert (await resolve_tiktok_video_input(VT_SHORT_VIDEO, session=chain))[0] == SHARE_VIDEO
+        assert chain.urls == [VT_SHORT_VIDEO, mid]
+
+        # No external redirect, credentials, malformed port, or comment target may be followed.
+        for target in ('https://evil.example/steal', '//evil.example/steal',
+                       'https://www.tiktok.com:invalid/video/' + vid,
+                       'https://@www.tiktok.com/video/' + vid, COMMENT,
+                       REPLY, 'https://www.tiktok.com/?video_id=' + vid):
+            bad_sess = FakeShortSession(target)
+            with pytest.raises(InputValidationError):
+                await resolve_tiktok_video_input(SHORT_VIDEO, session=bad_sess)
+            assert bad_sess.urls == [SHORT_VIDEO]
+        # Hostile arbitrary domain fails BEFORE any session.get call.
         hostile_sess = FakeShortSession(VIDEO)
         with pytest.raises(InputValidationError):
             await resolve_tiktok_video_input('https://internal.local/admin', session=hostile_sess)
@@ -883,7 +918,20 @@ def test_full_worker_clickthrough_no_leaks_and_leave_for_home(subscription):
         await app.callback(worker, {'data': 'pl:intro'})
         assert 'Proxima Likes · NEW' in app.tg.out[-1][1]
         await app.callback(worker, {'data': 'pl:new'})
-        await app.handle({'update_id': 1, 'message': {'message_id': 1, 'chat': {'id': worker, 'type': 'private'}, 'from': {'id': worker}, 'text': VIDEO}})
+        assert 'vt.tiktok.com' in app.tg.out[-1][1] and 'vm.tiktok.com' in app.tg.out[-1][1]
+        # Both ordinary links and the mobile app's short-link variants enter the same wizard.
+        input_link = VIDEO
+        expected_link = VIDEO
+        if subscription == 'expired':
+            input_link, expected_link = VT_SHORT_VIDEO, SHARE_VIDEO
+            app.likes_service.session = FakeShortSession(ANONYMOUS_VIDEO)
+        elif subscription == 'never_purchased':
+            input_link = SHORT_VIDEO
+            app.likes_service.session = FakeShortSession(VIDEO)
+        await app.handle({'update_id': 1, 'message': {'message_id': 1, 'chat': {'id': worker, 'type': 'private'}, 'from': {'id': worker}, 'text': input_link}})
+        form = app.likes_store.get_form(worker, 'main')
+        assert form['video_url'] == expected_link and form['canonical_video_id'] == '7400000000000000001'
+        assert form['awaiting_step'] == 'username'
         await app.handle({'update_id': 2, 'message': {'message_id': 2, 'chat': {'id': worker, 'type': 'private'}, 'from': {'id': worker}, 'text': '@comment_author'}})
         # Keep/back preservation check: go back to username, keep it, pick qty 50
         await app.callback(worker, {'data': 'pl:step:username'})
@@ -931,7 +979,8 @@ def test_full_worker_clickthrough_no_leaks_and_leave_for_home(subscription):
             app.callback(worker, {'data': confirm_cb}),
         )
         assert app.likes_store.wallet_balance_k(worker) == 9750
-        assert len(app.likes_store.list_orders(user_id=worker)[0]) == 1
+        orders = app.likes_store.list_orders(user_id=worker)[0]
+        assert len(orders) == 1 and orders[0]['video_url'] == expected_link
         assert app.db.is_active(worker, OWNER) == (subscription == 'active')
         assert app.db.conn.execute('SELECT COUNT(*) FROM tasks WHERE user_id=?', (worker,)).fetchone()[0] == 0
 

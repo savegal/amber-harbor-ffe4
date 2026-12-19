@@ -25,7 +25,8 @@ TIKTOK_SHORT_HOSTS = frozenset({'vm.tiktok.com', 'vt.tiktok.com'})
 TIKTOK_ALL_HOSTS = TIKTOK_VIDEO_HOSTS | TIKTOK_SHORT_HOSTS
 
 VIDEO_PATH_RE = re.compile(r'^/@([A-Za-z0-9_.]{1,64})/video/([0-9]{10,25})/?$')
-SHARE_VIDEO_PATH_RE = re.compile(r'^/(?:share/)?video/([0-9]{10,25})/?$|^/v/([0-9]{10,25})\.html$')
+# TikTok short links can redirect to /@/video/<id> without a video author's handle.
+SHARE_VIDEO_PATH_RE = re.compile(r'^/(?:share/|@/)?video/([0-9]{10,25})/?$|^/v/([0-9]{10,25})\.html$')
 SHORT_PATH_RE = re.compile(r'^/([A-Za-z0-9_-]{3,40})/?$')
 SHORT_WEB_PATH_RE = re.compile(r'^/t/([A-Za-z0-9_-]{3,40})/?$')
 COMMENT_SELECTOR_PARAMS = frozenset({
@@ -125,19 +126,23 @@ def _validate_tiktok_parsed_url(url: str) -> tuple[str, str]:
     clean = url.strip()
     if not clean or any(ch.isspace() for ch in clean):
         raise InputValidationError('Пришли одну ссылку на видео TikTok без пробелов и лишнего текста.')
-    parsed = urlparse(clean)
+    try:
+        parsed = urlparse(clean)
+        host = (parsed.hostname or '').lower()
+        port = parsed.port
+    except ValueError:
+        raise InputValidationError('Некорректная ссылка TikTok.') from None
     if parsed.scheme.lower() != 'https':
         raise InputValidationError('Разрешены только HTTPS-ссылки на видео TikTok.')
-    if parsed.username or parsed.password or not parsed.hostname:
+    if parsed.username is not None or parsed.password is not None or not host:
         raise InputValidationError('Некорректная ссылка TikTok.')
-    host = parsed.hostname.lower()
     try:
         ipaddress.ip_address(host)
     except ValueError:
         pass
     else:
         raise InputValidationError('IP-адреса не допускаются. Пришли ссылку tiktok.com.')
-    if parsed.port is not None:
+    if port is not None:
         raise InputValidationError('Нестандартные порты в ссылке запрещены.')
     if parsed.fragment:
         raise InputValidationError('Убери #фрагмент из ссылки и отправь только ссылку на видео.')
@@ -176,7 +181,7 @@ def extract_canonical_video(url: str) -> tuple[str, str, str]:
         video_id = m2.group(1) or m2.group(2)
         canon = f'https://www.tiktok.com/share/video/{video_id}'
         return canon, video_id, f'video/{video_id}'
-    raise InputValidationError('Нужна ссылка именно на видео TikTok вида https://www.tiktok.com/@user/video/123...')
+    raise InputValidationError('Это не ссылка на видео TikTok. Открой нужное видео и скопируй ссылку через «Поделиться».')
 
 
 async def resolve_tiktok_video_input(raw: str, *, session) -> tuple[str, str, str]:
@@ -196,17 +201,25 @@ async def resolve_tiktok_video_input(raw: str, *, session) -> tuple[str, str, st
         except (aiohttp.ClientError, asyncio.TimeoutError):
             raise InputValidationError('Не удалось раскрыть короткую ссылку TikTok. Пришли полную ссылку с /video/...') from None
         if status in (301, 302, 303, 307, 308) and loc:
-            candidate = urljoin(current, loc) if loc.startswith('/') and not loc.startswith('//') else loc
             try:
-                next_kind, next_clean = _validate_tiktok_parsed_url(candidate)
-            except InputValidationError as exc:
-                raise InputValidationError(str(exc)) from None
+                candidate = urljoin(current, loc)
+            except ValueError:
+                raise InputValidationError('TikTok вернул некорректный адрес видео.') from None
+            # Validate every redirect before issuing another request, including
+            # relative and scheme-relative redirects.
+            next_kind, next_clean = _validate_tiktok_parsed_url(candidate)
             if next_kind == 'full':
-                return extract_canonical_video(next_clean)
+                try:
+                    return extract_canonical_video(next_clean)
+                except InputValidationError:
+                    raise InputValidationError(
+                        'Короткая ссылка открывает страницу без видео. Проверь, доступно ли видео, '
+                        'или пришли полную ссылку из браузера.'
+                    ) from None
             current = next_clean
             continue
         break
-    raise InputValidationError('Короткая ссылка не привела к видео TikTok. Пришли полную ссылку вида tiktok.com/@user/video/...')
+    raise InputValidationError('Не удалось открыть видео по короткой ссылке. Попробуй скопировать её заново или пришли полную ссылку.')
 
 
 def _create_invoice_body(amount_k: int, opaque_payload: str, expires_in: int = 1800) -> dict:

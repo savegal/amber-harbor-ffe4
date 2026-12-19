@@ -480,7 +480,12 @@ class LikesUI:
                 subtitle='Материалы · Ссылка на видео',
                 blocks=[_kv_section('Текущий выбор', ('Поле', 'Значение'), fields)] if fields else [],
                 callouts=[
-                    _callout('Пришли HTTPS-ссылку на видео TikTok, под которым находится главный комментарий.\nПример: https://www.tiktok.com/@author/video/7400000000000000001'),
+                    _callout(
+                        'Отправь ссылку на видео, под которым находится нужный главный комментарий.\n\n'
+                        'Подойдут обычные и короткие ссылки TikTok (vt.tiktok.com, vm.tiktok.com). '
+                        'Скопируй ссылку через «Поделиться → Копировать ссылку».\n\n'
+                        'На следующем шаге укажи @username автора комментария.'
+                    ),
                     *([_callout(error, prefix='⚠️')] if error else []),
                 ],
             )
