@@ -12,9 +12,9 @@ from aiogram.exceptions import TelegramBadRequest, TelegramNotFound
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import func, select, update
 
-from db import Worker, WorkerOfferLink, begin_sqlite_immediate, session
+from db import Offer, Worker, WorkerOfferLink, begin_sqlite_immediate, session
 from funnel_models import Funnel, FunnelBot, FunnelBroadcast, FunnelExposure, FunnelMedia, FunnelOutbox, FunnelTemplate, FunnelViewer
-from funnel_service import available, default_config, offer_action_done, present, route, settings, utcnow
+from funnel_service import available, default_config, offer_action_done, present, route, settings, utcnow, viewer_offer_id, viewer_route
 from traffic_link_policy import (
     RESTRICTED, access as link_access, allows_input, clean_funnel_config, known_urls, manual_url, reference_key,
     reference_spans,
@@ -146,23 +146,44 @@ def viewer_action(bot_id, generation, user_id, update_id, action, *, photo="", a
             return Screen("Бот временно недоступен.")
         if test and s.get(Worker, funnel.worker_id).tg_id != user_id:
             return None
-        offer, link = route(s, funnel) if not funnel.paused else (None, None)
-        if not link:
+        if funnel.paused:
             return Screen("Выдача временно приостановлена. Попробуйте зайти позже.")
         key = (bot_id, user_id, test)
         viewer = s.get(FunnelViewer, key, with_for_update=True)
         current = utcnow()
+        if viewer and update_id <= viewer.last_update:
+            return None
+        if viewer:
+            viewer.offer_id = viewer_offer_id(s, viewer)
+        if viewer and action == "switch":
+            offer, link = route(s, funnel)
+            if link:
+                viewer.offer_id = offer.id
+                _plan_reminder(viewer, link, 0, current)
+                action = "start"
+        else:
+            offer, link = viewer_route(s, funnel, viewer) if viewer else route(s, funnel)
+        if viewer and action.startswith("verify:"):
+            raw = action.partition(":")[2]
+            exposed = s.get(WorkerOfferLink, int(raw)) if raw.isascii() and raw.isdecimal() and len(raw) <= 18 else None
+            if exposed and exposed.worker_id == funnel.worker_id and (viewer.offer_id is None or viewer.offer_id == exposed.offer_id):
+                offer, link = s.get(Offer, exposed.offer_id), exposed
+        if not link or not offer:
+            if viewer and action == "start" and route(s, funnel)[1]:
+                return Screen("Ссылка прежнего оффера недоступна. Можно продолжить с новым оффером.",
+                              keyboard((("Продолжить с новым оффером", "fv:switch"),)))
+            return Screen("Выдача временно приостановлена. Попробуйте зайти позже.")
         if not viewer:
             if action != "start":
                 return Screen("Откройте /start, чтобы начать.")
-            viewer = FunnelViewer(bot_id=bot_id, user_id=user_id, test=test,
+            viewer = FunnelViewer(bot_id=bot_id, user_id=user_id, test=test, offer_id=offer.id,
                                   started_at=current, stage=-1, config=settings(funnel), photos={}, last_update=-1,
                                   last_album="")
             s.add(viewer)
             if viewer.config["stages"]:
                 _plan_reminder(viewer, link, viewer.config["start_delay"], current, kind="start", stage=-1)
-        if update_id <= viewer.last_update:
-            return None
+        elif viewer.offer_id is None:
+            viewer.offer_id = offer.id
         permission = link_access(s, s.get(Worker, funnel.worker_id).tg_id)
         cfg = _viewer_config(s, funnel, viewer, permission)
         transit = transition_url(cfg)
@@ -339,9 +360,6 @@ def due_reminders(bot_id, generation, *, limit=1):
         funnel = s.get(Funnel, identity.worker_id) if identity else None
         if not available(s, funnel, identity) or funnel.generation != generation or funnel.paused:
             return []
-        offer, link = route(s, funnel)
-        if not link:
-            return []
         permission = link_access(s, s.get(Worker, funnel.worker_id).tg_id)
         known = known_urls(s, funnel.worker_id) if not permission.existing_allowed else None
         now = utcnow()
@@ -367,6 +385,13 @@ def due_reminders(bot_id, generation, *, limit=1):
             media_already = bool(viewer.reminder_media_sent)
             viewer.reminder_at = None
             viewer.reminder_media_sent = False
+            viewer.offer_id = viewer_offer_id(s, viewer)
+            offer, link = viewer_route(s, funnel, viewer) if viewer.offer_id is not None else (None, None)
+            if not link:
+                viewer.reminder_kind = ""
+                viewer.reminder_stage = -1
+                s.flush()
+                continue
             cfg = _viewer_config(s, funnel, viewer, permission, known)
             media = cfg.get("media", {})
             transit = transition_url(cfg)

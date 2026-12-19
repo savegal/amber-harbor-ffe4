@@ -108,12 +108,14 @@ def message_link_targets(message):
 
 
 def known_urls(s, worker_id):
-    urls = s.scalars(select(WorkerOfferLink.invite_link).where(
+    from offer_tool_links import valid_link
+
+    rows = s.execute(select(WorkerOfferLink, Offer).join(Offer, Offer.id == WorkerOfferLink.offer_id).where(
         WorkerOfferLink.worker_id == worker_id,
         WorkerOfferLink.is_active.is_(True),
         WorkerOfferLink.revoked_at.is_(None),
     ))
-    known = {reference_key(url) for url in urls}
+    known = {reference_key(link.invite_link) for link, offer in rows if valid_link(link, worker_id, offer)}
     from funnel_models import Funnel, FunnelBot
 
     funnel = s.get(Funnel, worker_id)
@@ -121,6 +123,23 @@ def known_urls(s, worker_id):
     if bot and funnel.enabled and bot.status in {"starting", "online", "network"}:
         known.add(reference_key(f"https://t.me/{bot.username.casefold()}"))
     return known
+
+
+def reply_links_current(s, worker_id, settings, *, include_text):
+    from offer_tool_links import known_offer_link, valid_link
+
+    # For split replies, check the upcoming URL before sending the first text.
+    references = {settings["button_url"]}
+    if include_text:
+        fields = [settings["reply_text"]]
+        if settings["use_button"]:
+            fields.append(settings["button_text"])
+        references.update(value for text in fields for _, _, value in reference_spans(text))
+    for value in references:
+        known, link, _ = known_offer_link(s, worker_id, value)
+        if known and not (link and valid_link(link, worker_id, s.get(Offer, link.offer_id))):
+            return False
+    return True
 
 
 def is_allowed(value, known):
@@ -186,12 +205,12 @@ def clean_funnel_config(config, known):
 
 
 def clean_reply_settings(s, worker_id, settings):
-    from offer_tool_links import REPLY
+    from offer_tool_links import REPLY, known_offer_link
 
     known = known_urls(s, worker_id)
     button = settings["button_url"]
     url = button
-    if button and not is_allowed(button, known):
+    if button and not is_allowed(button, known) and not known_offer_link(s, worker_id, button)[0]:
         previous = s.scalar(select(Setting.value).where(Setting.key == f"traffic_reply_offer:{worker_id}"))
         url = fallback_offer_url(s, worker_id, REPLY, previous or "")
     text = clean_text(settings["reply_text"], known)

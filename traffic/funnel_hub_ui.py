@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from config import CFG
 from db import Offer, Setting, Worker, WorkerOfferLink, session
 from funnel_models import Funnel, FunnelBot
-from funnel_service import cancel_reminders, open_offers, report, report_days, report_offers, route, save_identity
+from funnel_service import cancel_reminders, offer_breakdown, open_offers, report, report_days, report_offers, route, save_identity
 from notifier_control import TOKEN_RE, encrypt_token
 from offer_tool_links import (
     FUNNEL, GLOBAL_KEY, REPLY, TRANSITION, active_links, active_slots, assignment,
@@ -24,7 +24,7 @@ from offer_tool_links import (
 from recruitment_presentation import compact_table
 from rich_ui import RichPanel
 from telegram_client import create_telegram_bot
-from utils import edit_panel, fmt_count
+from utils import edit_panel, fmt_count, fmt_price, price_from_cents
 
 WARNING = (
     "⚠️ <b>СОЗДАВАЙТЕ БОТА В @BotFather С ОТДЕЛЬНОГО ТЕХНИЧЕСКОГО АККАУНТА.</b>\n"
@@ -129,17 +129,42 @@ def worker_card(tg_id, action):
         if action.startswith("breakdown:"):
             page = int(action.split(":")[1])
             offers = report_offers(s, worker.id, page)
-            rows = ["<b>▤ Заявки по офферам</b>", ""]
-            rows += [f"{escape(title[:100])} · {count} заявок" + (f" · {(value // 100)}.{(value % 100):02d} ₽" if value else "")
-                     for title, count, value in offers[:8]]
-            if offers:
-                rows += ["", "Суммы включают заявки из завершённых офферов с подтверждённой поштучной сверкой."]
-            else:
-                rows.append("Заявок по показанным в воронке ссылкам пока нет.")
+            rows = [((offer.title[:36] + (" · подписчики" if offer.billing_basis == "subscriber" else " · заявки"),
+                       f"fb:breakoffer:{offer.id}:{page}:0"),) for offer in offers[:8]]
             paging = tuple((label, f"fb:breakdown:{index}") for label, index in
                            (("‹ Ранее", page - 1), ("Далее ›", page + 1))
                            if (0 <= index < page) or (index > page and len(offers) > 8))
-            return worker, "\n".join(rows), buttons(paging, (("‹ Статистика", "fb:stats"),))
+            title = "<b>▤ Результаты по офферам</b>"
+            if not offers:
+                title += "\n\nПоказы ссылок в воронке пока не зарегистрированы."
+            return worker, title, buttons(*rows, paging, (("‹ Статистика", "fb:stats"),))
+        if action.startswith("breakoffer:"):
+            from app import _worker_offer_rate_cents
+
+            _, offer_id, back_page, page = action.split(":")
+            offer = next(iter(report_offers(s, worker.id, offer_id=int(offer_id))), None)
+            back_to = (("‹ К офферам", f"fb:breakdown:{back_page}"),)
+            if not offer:
+                return worker, "Оффер больше недоступен.", buttons(back_to)
+            rows = offer_breakdown(s, worker.id, offer)
+            page = min(int(page), max(0, (len(rows) - 1) // 8))
+            unit = "Подписчики" if offer.billing_basis == "subscriber" else "Заявки"
+            unit_rate = "подписчика" if offer.billing_basis == "subscriber" else "заявку"
+            title = "▤ " + offer.title[:100]
+            rate = fmt_price(price_from_cents(_worker_offer_rate_cents(worker, offer)))
+            status = f"{'🟢 Открыт' if offer.is_open else 'Завершён'} · {rate} ₽ за {unit_rate}"
+            total_cents = sum(row[2] for row in rows)
+            totals = f"Учтено · {fmt_count(sum(row[1] for row in rows))} · Начислено по сверке · {fmt_price(price_from_cents(total_cents))} ₽"
+            visible = [(name[:80], fmt_count(count), f"{fmt_price(price_from_cents(amount))} ₽")
+                       for name, count, amount in rows[page * 8:(page + 1) * 8]]
+            fallback = "\n".join(f"{escape(name)} · <b>{count}</b> · {amount}" for name, count, amount in visible)
+            fallback = f"<b>{escape(title)}</b>\n{escape(status)}\n\n{fallback or 'Результатов пока нет.'}\n\n{totals}"
+            rich = f"<h2>{escape(title)}</h2><p>{escape(status)}</p>"
+            rich += compact_table(("Ссылка", unit, "Начислено"), visible) if visible else "<p>Результатов пока нет.</p>"
+            rich += f"<footer>{totals}</footer>"
+            paging = tuple((label, f"fb:breakoffer:{offer_id}:{back_page}:{index}") for label, index in
+                           (("‹ Ранее", page - 1), ("Далее ›", page + 1)) if 0 <= index and index * 8 < len(rows))
+            return worker, RichPanel(fallback, rich), buttons(paging, back_to)
         if action.startswith("offers"):
             page = int(action.partition(":")[2] or 0)
             offers = sorted(open_offers(s), key=lambda o: (o.billing_basis == "subscriber", o.id))
@@ -177,14 +202,14 @@ def worker_card(tg_id, action):
             text += f"\nОффер · <b>{escape(offer.title)}</b> · {model}\nСсылка · {escape(link.invite_link)}"
             if funnel.auto:
                 slots, _ = active_slots(s, worker.id)
-                distributed, _, limit, _ = assignment(s, worker.id, offer, slots)
+                distributed, _, _, _ = assignment(s, worker.id, offer, slots)
                 if distributed:
                     labels = {FUNNEL: "Бот", REPLY: "Автоответчик", TRANSITION: "Переходник"}
-                    identifiers = {identifier: index for index, identifier in enumerate(
-                        dict.fromkeys(row.id for row in distributed.values()), 1)}
-                    text += "\n\n" + " · ".join(f"{labels[slot]} {identifiers[row.id]}" for slot, row in distributed.items())
-                    if len(distributed) > len(identifiers):
-                        text += f"\nИнструменты используют общую ссылку. Лимит · {limit}."
+                    pending = [labels[slot] for slot, row in distributed.items()
+                               if (slot == REPLY and slots[slot][1].button_url != row.invite_link)
+                               or (slot == TRANSITION and slots[slot].current_link_id != row.id)]
+                    if pending:
+                        text += "\n\nОбновление ссылок ещё не подтверждено · " + ", ".join(pending)
         else:
             text += "\nОффер · " + ("ожидаем автоматическую ссылку" if offer else "ожидает выбора открытого оффера")
         text += f"\nАвтозамена · {'включена' if funnel.auto else 'выключена'}"
@@ -225,11 +250,10 @@ def mutate_worker(tg_id, action):
             offer = s.get(Offer, link.offer_id) if link else None
             if not valid_link(link, worker.id, offer):
                 return False
-            offers = open_offers(s)
             funnel.manual_link_id = link.id
+            if funnel.auto:
+                funnel.auto_link_id = link.id
             funnel.restored_link_id = None
-            if len(offers) != 1:
-                funnel.auto = False
         elif kind == "detach":
             if funnel.generation != int(value):
                 return False
@@ -334,7 +358,7 @@ async def open_card(event, action="home"):
 
 
 def register(dp, is_owner):
-    @dp.callback_query(F.data.regexp(r"^fb:(?:home|notice|stats|days:(?:7|30)|breakdown:\d{1,3}|warning|token|unlink|detach:\d+|offers(?::\d{1,3})?|links:\d+(?::\d{1,3})?|use:\d+|auto:[01]|pause:[01])$"))
+    @dp.callback_query(F.data.regexp(r"^fb:(?:home|notice|stats|days:(?:7|30)|breakdown:\d{1,3}|breakoffer:\d{1,18}:\d{1,3}:\d{1,3}|warning|token|unlink|detach:\d+|offers(?::\d{1,3})?|links:\d+(?::\d{1,3})?|use:\d+|auto:[01]|pause:[01])$"))
     async def worker_callback(c, state):
         if not c.message or c.message.chat.type != "private":
             return await c.answer("Откройте личный чат с ботом.", show_alert=True)

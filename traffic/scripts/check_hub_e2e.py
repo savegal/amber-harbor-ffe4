@@ -269,11 +269,17 @@ def main() -> int:
                            and "hub:traffic" in json.dumps(e["data"], ensure_ascii=False) for e in events)
                 assert not any(e["method"] == "sendRichMessage" and e["data"].get("chat_id") in (5001, 9001)
                                for e in events)
-                owner_home = next(e["data"]["rich_message"]["html"] for e in events
-                                  if e["method"] == "editMessageText" and e["data"].get("message_id") == 11)
-                assert "🎬 Кабинет TikTok" in owner_home
+                owner_home = next(e["data"] for e in events if e["method"] == "editMessageText"
+                                  and e["data"].get("chat_id") == 9001 and e["data"].get("message_id") == 11)
+                owner_html = owner_home["rich_message"]["html"]
+                assert "🎬 Кабинет TikTok" in owner_html
                 description = "Заказы и аккаунты TikTok."
-                assert owner_home.index(description) < owner_home.index("Новый заказ") < owner_home.index("<table")
+                assert owner_html.index(description) < owner_html.index("<table")
+                first_row = owner_home["reply_markup"]["inline_keyboard"][0]
+                assert len(first_row) == 1
+                new_order = first_row[0]
+                assert new_order["text"] == "＋ Новый заказ"
+                assert new_order["style"] == "success" and new_order["callback_data"]
                 offers_home, _ = app._main_menu_view(await asyncio.to_thread(app._load_hub_worker, 5001))
                 assert offers_home.index("💼 Офферы и доход") < offers_home.index("Выбери оффер и получи ссылку.")
 
@@ -980,7 +986,9 @@ def main() -> int:
                     calls.clear()
                     with patch.object(app, "_interface_image_photo_file_id", return_value=None):
                         await app.dp.feed_update(app.bot, private_text(8892, app.BTN_HUB_OFFERS, fresh))
-                        assert [method.__api_method__ for method in calls] == ["sendMessage"]
+                        assert [method.__api_method__ for method in calls] == ["sendRichMessage"]
+                        assert app.BTN_HUB_OFFERS in calls[0].rich_message["html"]
+                        assert "media" not in calls[0].rich_message
                         assert ("⌂ Главная", "hub:main") in current_keyboard()
                         calls.clear()
                         inline = callback(8893, "hub:traffic", fresh)

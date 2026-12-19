@@ -731,12 +731,12 @@ class WorkspaceApp:
     def flash_personal_targets(self,uid):
         return {wid:self.flash_target_name(wid) for wid in self.cabinets if self.can_open_proxy_workspace(uid,wid,'personal')}
 
-    async def flash_verify_target(self, source, uid):
-        target = self.flash_personal_target(source, uid)
-        if not target:
+    async def flash_verify_target(self, source, uid, expected_target=None):
+        target = expected_target if expected_target is not None else self.flash_personal_target(source, uid)
+        if target not in self.cabinets or not self.can_open_proxy_workspace(uid, target, 'personal'):
             raise ValueError('Personal proxy workspace unavailable.')
         await personal_proxy_inventory(self.cabinets[target].api)
-        if not self.can_open_proxy_workspace(uid, target, 'personal'):
+        if target not in self.cabinets or not self.can_open_proxy_workspace(uid, target, 'personal'):
             raise ValueError('Personal proxy workspace unavailable.')
         return target
 

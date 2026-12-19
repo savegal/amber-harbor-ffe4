@@ -2705,9 +2705,12 @@ class OfferWorkerFinalLead(Base):
     source_lead_id: Mapped[int] = mapped_column(BigInteger)
     user_tg_id: Mapped[int] = mapped_column(BigInteger)
     invited_by_link: Mapped[str] = mapped_column(Text, default="")
+    invited_by_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     language_code: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     worker_price_uah: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    attribution_observed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    funnel_conversion_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     __table_args__ = (
         UniqueConstraint("offer_id", "source_lead_id", name="uq_offer_worker_final_leads_offer_source"),
         Index("idx_offer_worker_final_leads_pair", "offer_id", "worker_id"),
@@ -4846,6 +4849,7 @@ def _migrate_funnel_columns() -> None:
     timestamp_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name == "postgresql" else "DATETIME"
     specifications = {
         "funnel_viewers": {
+            "offer_id": "BIGINT",
             "reminder_kind": "VARCHAR(24) NOT NULL DEFAULT ''",
             "reminder_stage": "INTEGER NOT NULL DEFAULT -1",
             "reminder_media_sent": "BOOLEAN NOT NULL DEFAULT FALSE",
@@ -4858,6 +4862,11 @@ def _migrate_funnel_columns() -> None:
         },
         "funnel_outbox": {
             "updated_at": timestamp_type,
+        },
+        "offer_worker_final_leads": {
+            "invited_by_code": "TEXT",
+            "attribution_observed_at": timestamp_type,
+            "funnel_conversion_at": timestamp_type,
         },
     }
     with engine.begin() as connection:

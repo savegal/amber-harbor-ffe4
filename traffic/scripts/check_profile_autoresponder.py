@@ -447,6 +447,13 @@ async def checks():
         assert repo.snapshot(A)["button_url"] == "https://t.me/+ManualLink"
         await feed(callback="ar:link:" + str(own_id))
         assert repo.snapshot(A)["button_url"] == "https://t.me/+OwnLink"
+        await feed(callback="ar:home")
+        assert any(button.callback_data == "ar:links:0" and "Сменить ссылку" in button.text
+                   for row in api.calls[-1].reply_markup.inline_keyboard for button in row)
+        await feed(callback="ar:links:0")
+        choices = [button for row in api.calls[-1].reply_markup.inline_keyboard for button in row]
+        assert any(button.callback_data == f"ar:link:{own_id}" and button.text.startswith("✓") for button in choices)
+        assert not any(button.callback_data == f"ar:link:{other_id}" for button in choices)
         await feed(callback="ar:preview")
         assert len(sends()) == 0  # Preview is sent only to the worker.
         assert api.calls[-1].text == "https://t.me/+OwnLink"

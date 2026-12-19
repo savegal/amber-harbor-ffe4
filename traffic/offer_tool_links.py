@@ -2,15 +2,19 @@
 
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+import json
+import re
+from urllib.parse import urlsplit
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from autoresponder_models import ReplyAccount, ReplyLinkAutomation, ReplyLinkJob, ReplyProfile
-from db import InviteLinkRevocation, LinkPermission, Offer, Setting, TransitionChannel, TransitionJob, Worker, WorkerOfferLink, begin_sqlite_immediate, session
+from db import InviteLinkRevocation, LinkPermission, Offer, Setting, TransitionChannel, TransitionLinkHistory, Worker, WorkerNotification, WorkerOfferLink, begin_sqlite_immediate, session
 from funnel_models import Funnel, FunnelBot, ToolInviteAttempt
 from invite_link_rules import OFFER_TOTAL_LINKS_LIMIT, build_invite_link_name
+from transition_posts import distinct_snapshot_urls, link_fingerprint, normalize_url
 
 FUNNEL, REPLY, TRANSITION = "funnel", "reply", "transition"
 GLOBAL_KEY = "funnel_bots_enabled"
@@ -39,7 +43,105 @@ def valid_link(link, worker_id, offer):
         link and offer and offer.is_open and offer.channel_id and link.offer_id == offer.id
         and link.worker_id == worker_id and link.is_active and not link.revoked_at
         and link.invite_link.strip() and link.expected_join_mode == mode and not link.mode_mismatch
+        and link.observed_join_mode in (None, mode)
     )
+
+
+def invite_identity(value):
+    normalized = normalize_url(value)
+    try:
+        url = urlsplit(normalized)
+    except ValueError:
+        return normalized
+    if url.hostname in {"t.me", "telegram.me", "telegram.dog"}:
+        match = re.fullmatch(r"/(?:\+|joinchat/)([\w-]+)", url.path, re.ASCII)
+        if match:
+            return "https://t.me/+" + match[1]
+    return normalized
+
+
+def known_offer_link(s, worker_id, value):
+    """Return (known, current link row, old offer ID), including revoked and historical links."""
+    identity = invite_identity(value)
+    if not identity:
+        return False, None, None
+    raw = normalize_url(value)
+    code = identity.removeprefix("https://t.me/+") if identity.startswith("https://t.me/+") else ""
+    filters = [WorkerOfferLink.invite_link.in_({identity, raw, str(value).strip()})]
+    if code:
+        filters.append(WorkerOfferLink.invite_code == code)
+    rows = [row for row in s.scalars(select(WorkerOfferLink).where(or_(*filters)))
+            if invite_identity(row.invite_link) == identity]
+    fingerprints = {link_fingerprint(raw), link_fingerprint(identity)}
+    if code:
+        fingerprints.add(link_fingerprint("https://t.me/joinchat/" + code))
+    history = list(s.scalars(select(TransitionLinkHistory).where(
+        TransitionLinkHistory.link_fingerprint.in_(fingerprints)
+    ).order_by(TransitionLinkHistory.id.desc())))
+    owners = {row.worker_id for row in [*rows, *history]}
+    if owners != {worker_id}:
+        return bool(owners), None, None
+    link = max(rows, key=lambda row: (valid_link(row, worker_id, s.get(Offer, row.offer_id)), row.id),
+               default=None)
+    return True, link, link.offer_id if link else (history[0].source_offer_id or 0)
+
+
+def replacement_offer(s, incumbent_id=None):
+    incumbent = s.get(Offer, incumbent_id) if incumbent_id else None
+    if incumbent and incumbent.is_open and incumbent.channel_id:
+        return incumbent
+    offers = list(s.scalars(select(Offer).where(Offer.is_open.is_(True), Offer.channel_id.is_not(None)).limit(2)))
+    return offers[0] if len(offers) == 1 else None
+
+
+def reply_offer(s, profile):
+    known, _, offer_id = known_offer_link(s, profile.worker_id, profile.button_url)
+    return replacement_offer(s, offer_id) if known and offer_id is not None else None
+
+
+def transition_offer(s, channel):
+    if not channel:
+        return None
+    if channel.current_source_url:
+        known, _link, offer_id = known_offer_link(s, channel.worker_id, channel.current_source_url)
+        return replacement_offer(s, offer_id) if known and offer_id is not None else None
+    try:
+        snapshot = json.loads(channel.snapshot_json or "{}")
+    except (TypeError, ValueError):
+        return None
+    urls = distinct_snapshot_urls(snapshot) if isinstance(snapshot, dict) else ()
+    if urls:
+        sources = {offer_id for url in urls if (offer_id := known_offer_link(s, channel.worker_id, url)[2]) is not None}
+        if len(sources) == 1:
+            return replacement_offer(s, sources.pop())
+        return None
+    return replacement_offer(s, channel.current_offer_id)
+
+
+def funnel_offer(s, funnel):
+    for link_id in (funnel.manual_link_id, funnel.auto_link_id, funnel.restored_link_id):
+        link = s.get(WorkerOfferLink, link_id) if link_id else None
+        offer = s.get(Offer, link.offer_id) if link and link.worker_id == funnel.worker_id else None
+        if offer and offer.is_open and offer.channel_id:
+            return offer
+    return replacement_offer(s)
+
+
+def reply_manual_key(worker_id):
+    return f"traffic_reply_manual:{worker_id}"
+
+
+def slot_offers(s, slots):
+    destinations = {
+        FUNNEL: lambda funnel: funnel_offer(s, funnel),
+        REPLY: lambda pair: reply_offer(s, pair[1]),
+        TRANSITION: lambda channel: transition_offer(s, channel),
+    }
+    return {slot: offer for slot, config in slots.items() if (offer := destinations[slot](config))}
+
+
+def slots_for_offer(s, slots, offer):
+    return {slot: slots[slot] for slot, target in slot_offers(s, slots).items() if target.id == offer.id}
 
 
 def link_permissions(s, worker_id, offer_id):
@@ -90,24 +192,42 @@ def active_slots(s, worker_id):
 
 
 def assignment(s, worker_id, offer, slots=None):
-    """Use existing links in creation order and retain an explicit funnel choice."""
+    """Reserve explicit selections, retain installed links, then fill free slots."""
     if slots is None:
         slots, _ = active_slots(s, worker_id)
+    slots = slots_for_offer(s, slots, offer)
     limit, _ = link_permissions(s, worker_id, offer.id)
     rows = active_links(s, worker_id, offer)
     usable = list({row.invite_link: row for row in reversed(rows) if valid_link(row, worker_id, offer)}.values())
     usable.sort(key=lambda row: row.id)
-    pool = usable[:limit]
+    if not usable:
+        return {}, rows, limit, 0
+    by_id = {row.id: row for row in usable}
+    pinned, installed = {}, {}
     funnel = slots.get(FUNNEL)
-    if funnel and limit > 1:
-        selected = next((row for key in (funnel.manual_link_id, funnel.auto_link_id)
-                         for row in usable if row.id == key), None)
-        if selected:
-            pool = [selected, *[row for row in usable if row.id != selected.id]][:limit]
-    assigned = {
-        slot: pool[index] if index < len(pool) else pool[0]
-        for index, slot in enumerate(slots)
-    } if pool else {}
+    if funnel:
+        pinned[FUNNEL] = by_id.get(funnel.manual_link_id)
+        installed[FUNNEL] = by_id.get(funnel.auto_link_id) or by_id.get(funnel.restored_link_id)
+    if REPLY in slots:
+        profile = slots[REPLY][1]
+        _, current, _ = known_offer_link(s, worker_id, profile.button_url)
+        installed[REPLY] = by_id.get(current.id) if current else None
+        manual = s.scalar(select(Setting).where(Setting.key == reply_manual_key(worker_id)))
+        if manual and current and manual.value == str(current.id):
+            pinned[REPLY] = installed[REPLY]
+    if TRANSITION in slots:
+        channel = slots[TRANSITION]
+        _, current, _ = known_offer_link(s, worker_id, channel.current_source_url)
+        installed[TRANSITION] = by_id.get(current.id if current else channel.current_link_id)
+    pool = list(dict.fromkeys(row for row in [*pinned.values(), *installed.values(), *usable] if row))[:limit]
+    assigned = {slot: row for slot, row in pinned.items() if row in pool}
+    for slot, row in installed.items():
+        if slot not in assigned and row in pool and row not in assigned.values():
+            assigned[slot] = row
+    for slot in slots:
+        if slot not in assigned:
+            assigned[slot] = next((row for row in pool if row not in assigned.values()),
+                                  installed.get(slot) if installed.get(slot) in pool else pool[0])
     return assigned, rows, limit, len(pool)
 
 
@@ -124,15 +244,13 @@ def _can_create(s, offer, rows, limit, usable_count, slot_count):
 
 
 def _plan(worker_id, offer_id):
-    from transition_runtime import sole_open_offer_tx
-
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
         offer = s.scalar(select(Offer).where(Offer.id == offer_id).with_for_update())
-        sole = sole_open_offer_tx(s)
-        if not offer or not offer.channel_id or not sole or sole.id != offer_id:
+        if not offer or not offer.is_open or not offer.channel_id:
             return None
         slots, worker = active_slots(s, worker_id)
+        slots = slots_for_offer(s, slots, offer)
         _, rows, limit, count = assignment(s, worker_id, offer, slots)
         if not _can_create(s, offer, rows, limit, count, len(slots)):
             return None
@@ -165,7 +283,7 @@ def _checkpoint(attempt, status, url="", retry_at=None):
 
 
 def _finish(attempt, url, *, mode_matches=True):
-    from transition_runtime import _record_link_history_tx, sole_open_offer_tx
+    from transition_runtime import _record_link_history_tx
 
     channel_id, basis, name = attempt.channel_id, attempt.billing_basis, attempt.name
     with session() as s, s.begin():
@@ -173,10 +291,10 @@ def _finish(attempt, url, *, mode_matches=True):
         offer = s.scalar(select(Offer).where(Offer.id == attempt.offer_id).with_for_update())
         worker = s.scalar(select(Worker).where(Worker.id == attempt.worker_id).with_for_update())
         current = s.get(ToolInviteAttempt, (attempt.offer_id, attempt.worker_id, attempt.slot_key))
-        sole = sole_open_offer_tx(s)
-        if (mode_matches and offer and sole and sole.id == offer.id and offer.channel_id == channel_id
+        if (mode_matches and offer and offer.is_open and offer.channel_id == channel_id
                 and offer.billing_basis == basis and worker_enabled(worker)):
             slots, _ = active_slots(s, worker.id)
+            slots = slots_for_offer(s, slots, offer)
             _, rows, limit, count = assignment(s, worker.id, offer, slots)
             if _can_create(s, offer, rows, limit, count, len(slots)):
                 mode = "direct" if basis == "subscriber" else "approval_required"
@@ -244,22 +362,24 @@ def recover_created_invites():
 def reconcile_tools(worker_id, offer_id):
     """Apply changed assignments through the tools' existing durable queues."""
     from autoresponder_links import own_source, queue
-    from transition_runtime import queue_transition_job_tx, sole_open_offer_tx
+    from transition_runtime import queue_transition_job_tx
 
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
-        locked_offer = s.scalar(select(Offer).where(Offer.id == offer_id).with_for_update())
-        offer = sole_open_offer_tx(s)
-        if not locked_offer or not offer or offer.id != offer_id:
+        offer = s.scalar(select(Offer).where(Offer.id == offer_id).with_for_update())
+        if not offer or not offer.is_open:
             return
         s.scalar(select(Worker).where(Worker.id == worker_id).with_for_update())
         slots, _ = active_slots(s, worker_id)
+        slots = slots_for_offer(s, slots, offer)
         assigned, _, _, _ = assignment(s, worker_id, offer, slots)
+        pending = bool(slots and not assigned)
         if TRANSITION in assigned:
             channel = slots[TRANSITION]
             if channel.current_link_id != assigned[TRANSITION].id:
+                pending = True
                 channel = s.scalar(select(TransitionChannel).where(
-                    TransitionChannel.id == channel.id).with_for_update(populate_existing=True))
+                    TransitionChannel.id == channel.id).with_for_update().execution_options(populate_existing=True))
                 job = queue_transition_job_tx(s, channel, offer)
                 if job.status == "done" and job.target_link_id != assigned[TRANSITION].id:
                     channel.version += 1
@@ -267,8 +387,9 @@ def reconcile_tools(worker_id, offer_id):
         if REPLY in assigned:
             auto, profile = slots[REPLY]
             auto = s.scalar(select(ReplyLinkAutomation).where(
-                ReplyLinkAutomation.worker_id == worker_id).with_for_update(populate_existing=True))
+                ReplyLinkAutomation.worker_id == worker_id).with_for_update().execution_options(populate_existing=True))
             if profile.button_url != assigned[REPLY].invite_link and own_source(s, worker_id, profile.button_url):
+                pending = True
                 previous = s.scalar(select(ReplyLinkJob).where(
                     ReplyLinkJob.worker_id == worker_id, ReplyLinkJob.offer_id == offer_id,
                     ReplyLinkJob.version == auto.version,
@@ -276,3 +397,14 @@ def reconcile_tools(worker_id, offer_id):
                 if previous and previous.status == "done":
                     auto.version += 1
                 queue(s, auto, offer)
+        return pending
+
+
+def notify_allocation_delay(worker_id):
+    with session() as s, s.begin():
+        worker = s.get(Worker, worker_id)
+        if worker_enabled(worker):
+            s.add(WorkerNotification(
+                worker_id=worker.id, tg_id=worker.tg_id, category="tool_link_allocation_delay",
+                text="Не удалось обновить распределение ссылок. Бот повторит попытку. Проверьте текущие ссылки в профиле.",
+            ))

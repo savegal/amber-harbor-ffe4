@@ -801,11 +801,8 @@ def _test_database_rules() -> None:
                     )
                 )
                 assert transition.status == "active"
-                assert not transition.auto_replace_enabled
-                assert transition.disabled_reason == "multiple_open_offers"
-                transition.auto_replace_enabled = True
-                transition.disabled_reason = ""
-                transition.status = "active"
+                assert transition.auto_replace_enabled
+                assert transition.disabled_reason == ""
 
             # Rebinding a post must retain the traffer's explicit choice to
             # keep automation disabled after exact synchronization completes.
@@ -1062,14 +1059,13 @@ def _test_database_rules() -> None:
                 )
                 s.add(second)
                 s.flush()
-            # Recovery is the last safety net for two offer-creation callbacks
-            # that commit almost simultaneously.
+            # An unrelated offer must leave the existing transition job intact.
             assert runtime.recover_current_offer_jobs() == 0
             with Session() as s:
                 transitions = list(s.scalars(select(TransitionChannel)).all())
-                assert all(not bool(row.auto_replace_enabled) for row in transitions)
-                assert all(row.disabled_reason == "multiple_open_offers" for row in transitions)
-                assert s.scalar(select(TransitionJob.status)) == "skipped"
+                assert not any(row.disabled_reason == "multiple_open_offers" for row in transitions)
+                assert next(row for row in transitions if row.worker_id == active_worker_id).auto_replace_enabled
+                assert all(status == "pending" for status in s.scalars(select(TransitionJob.status)))
 
             with Session.begin() as s:
                 second = s.scalar(select(Offer).where(Offer.id != offer_id))
@@ -1083,7 +1079,9 @@ def _test_database_rules() -> None:
                     )
                 )
                 assert active_transition is not None
-                assert not active_transition.auto_replace_enabled  # no surprise auto-resume
+                assert active_transition.auto_replace_enabled
+
+            assert runtime.set_auto_enabled(active_worker_id, False)[0]
 
             with Session.begin() as s:
                 rebound = runtime.save_binding_tx(
@@ -1102,7 +1100,7 @@ def _test_database_rules() -> None:
                     },
                 )
                 assert not rebound.auto_replace_enabled
-                assert rebound.disabled_reason == "multiple_open_offers"
+                assert rebound.disabled_reason == "worker_disabled"
 
             enabled, message = runtime.set_auto_enabled(active_worker_id, True)
             assert enabled and "включена" in message.lower()

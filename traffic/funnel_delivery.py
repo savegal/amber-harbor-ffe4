@@ -18,7 +18,7 @@ from db import Worker, WorkerOfferLink, begin_sqlite_immediate, session
 from funnel_models import (
     Funnel, FunnelBot, FunnelBroadcast, FunnelBroadcastDelivery, FunnelExposure, FunnelMedia, FunnelOutbox, FunnelViewer,
 )
-from funnel_service import available, route, utcnow
+from funnel_service import available, route, utcnow, viewer_route
 from traffic_link_policy import access, clean_text, is_allowed, known_urls
 from transition_posts import utf16_length
 
@@ -711,7 +711,15 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
         link_id = entry.link_id
         offer = link = None
         if entry.screen_kind in {"intro", "final"} and link_id is not None:
-            offer, link = route(s, funnel)
+            original = s.get(WorkerOfferLink, link_id)
+            if original and viewer.offer_id is None:
+                viewer.offer_id = original.offer_id
+            offer, link = viewer_route(s, funnel, viewer)
+            if not original or not offer or offer.id != original.offer_id or not offer.is_open:
+                entry.status = "superseded"
+                entry.retry_at = None
+                entry.updated_at = now
+                return None
             if not link:
                 entry.retry_at = now + timedelta(seconds=5)
                 entry.updated_at = now

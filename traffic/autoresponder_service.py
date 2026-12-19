@@ -503,36 +503,67 @@ class Repository:
                 connection_id=c.id if c else None,
             )
 
-    def own_links(self, tg_id, page=0):
+    def offer_link_picker(self, tg_id, offer_id=None, page=0):
+        from app import (
+            _get_links_limit_for,
+            _get_offer_total_links_count,
+            _get_worker_offer_links_count,
+            _worker_has_unlimited_link_creation,
+            _worker_offer_rate_cents,
+        )
+        from db import Lead, SubscriberParticipation
+        from invite_link_rules import OFFER_TOTAL_LINKS_LIMIT
+        from offer_tool_links import active_links, known_offer_link, valid_link
+
         with session() as s:
             w = _worker(s, tg_id=tg_id, lock=False)
-            criteria = (
-                WorkerOfferLink.worker_id == w.id,
-                WorkerOfferLink.is_active.is_(True),
-                WorkerOfferLink.revoked_at.is_(None),
-                Offer.is_open.is_(True),
-            )
-            total = (
-                s.scalar(
-                    select(func.count())
-                    .select_from(WorkerOfferLink)
-                    .join(Offer)
-                    .where(*criteria)
-                )
-                or 0
-            )
-            page = min(max(0, page), max(0, (total - 1) // 6))
-            rows = s.execute(
-                select(WorkerOfferLink.id, Offer.title, WorkerOfferLink.link_name)
-                .join(Offer)
-                .where(*criteria)
-                .order_by(Offer.id.desc(), WorkerOfferLink.id)
-                .offset(page * 6)
-                .limit(6)
-            ).all()
-            return [tuple(row) for row in rows], page, total
+            profile = s.get(ReplyProfile, w.id)
+            _, current, _ = known_offer_link(s, w.id, profile.button_url if profile else "")
+            offers = list(s.scalars(select(Offer).where(Offer.is_open.is_(True), Offer.channel_id.is_not(None))
+                                    .order_by(Offer.id.desc())))
+            selected = next((row for row in offers if row.id == offer_id), None)
+            if offer_id is not None and not selected:
+                raise ReplyError("Оффер закрыт. Откройте выбор ссылки заново.")
+            if not selected and len(offers) == 1:
+                selected = offers[0]
+            if not selected:
+                page = min(max(0, page), max(0, (len(offers) - 1) // 6))
+                visible = offers[page * 6:(page + 1) * 6]
+                return dict(page=page, total=len(offers), offers=[
+                    (row.id, row.title, _worker_offer_rate_cents(w, row),
+                     sum(valid_link(link, w.id, row) for link in active_links(s, w.id, row)),
+                     bool(current and valid_link(current, w.id, row))) for row in visible
+                ])
+            rows = active_links(s, w.id, selected)
+            usable = [row for row in rows if valid_link(row, w.id, selected)]
+            page = min(max(0, page), max(0, (len(usable) - 1) // 6))
+            links = []
+            subscribers = selected.billing_basis == "subscriber"
+            for link in usable[page * 6:(page + 1) * 6]:
+                if subscribers:
+                    counted = select(func.count()).select_from(SubscriberParticipation).where(
+                        SubscriberParticipation.current_worker_offer_link_id == link.id,
+                        SubscriberParticipation.is_present.is_(True),
+                    )
+                else:
+                    counted = select(func.count()).select_from(Lead).where(
+                        Lead.worker_id == w.id, Lead.offer_id == selected.id,
+                        or_(Lead.invited_by_link == link.invite_link,
+                            and_(link.invite_code != "", Lead.invited_by_code == link.invite_code)),
+                    )
+                links.append((link.id, link.link_name, s.scalar(counted), bool(current and current.id == link.id)))
+            unlimited = _worker_has_unlimited_link_creation(w)
+            offer_has_space = _get_offer_total_links_count(s, selected.id) < OFFER_TOTAL_LINKS_LIMIT
+            can_add = _get_worker_offer_links_count(s, w.id, selected.id) < _get_links_limit_for(s, w.id, selected.id)
+            return dict(offer_id=selected.id, title=selected.title, links=links, page=page, total=len(usable),
+                        current=current.link_name if current and valid_link(current, w.id, selected) else "",
+                        subscribers=subscribers, multiple=len(offers) > 1,
+                        can_create=unlimited or offer_has_space and can_add,
+                        can_request=not unlimited and offer_has_space and not can_add)
 
     def choose_link(self, tg_id, link_id):
+        from offer_tool_links import valid_link
+
         with session() as s, s.begin():
             w = _worker(s, tg_id=tg_id)
             link = s.scalar(
@@ -546,7 +577,7 @@ class Repository:
                     Offer.is_open.is_(True),
                 )
             )
-            if not link:
+            if not valid_link(link, w.id, s.get(Offer, link.offer_id) if link else None):
                 raise ReplyError(
                     "Ссылка недоступна или оффер уже остановлен. Выберите другую."
                 )
@@ -595,11 +626,18 @@ class Repository:
                 ),
             )
             from autoresponder_links import snapshot_tx
+            from offer_tool_links import known_offer_link, valid_link
 
             data.update(snapshot_tx(s, w.id))
+            known, link, offer_id = known_offer_link(s, w.id, p.button_url)
+            offer = s.get(Offer, offer_id) if offer_id else None
+            data.update(offer_title=offer.title if offer else "", link_name=link.link_name if link else "",
+                        link_invalid=known and not valid_link(link, w.id, offer))
             if stats:
                 from autoresponder_policy import answered_people
+                from autoresponder_analytics import Exposure, metrics
 
+                data["requests"] = metrics(s, "my", 0, (Exposure.worker_id == w.id,))["converted"]
                 data["people"] = (
                     s.scalar(
                         select(func.count(func.distinct(ReplyDialog.peer_id))).where(
@@ -1817,9 +1855,12 @@ class Repository:
             if reason:
                 j.status, j.error = "cancelled", reason
                 return None
-            from traffic_link_policy import access as link_access, clean_reply_settings
+            from traffic_link_policy import access as link_access, clean_reply_settings, reply_links_current
 
             settings = json.loads(j.settings)
+            if not reply_links_current(s, w.id, settings, include_text=j.reply_step == 0):
+                j.status, j.error = "cancelled", "В автоответе есть недействительная ссылка Proxima Hub."
+                return None
             if not link_access(s, w.tg_id).existing_allowed:
                 settings = clean_reply_settings(s, w.id, settings)
                 j.settings = json.dumps(settings, ensure_ascii=False)

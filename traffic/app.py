@@ -847,7 +847,6 @@ from transition_runtime import (
     cancel_offer_transition_jobs_for_stop_tx as _cancel_offer_transition_jobs_for_stop_tx,
     cancel_transition_jobs_tx as _cancel_transition_jobs_tx,
     deliver_pending_alerts as _deliver_pending_transition_alerts,
-    disable_all_for_multiple_offers_tx,
     discard_spooled_channel_post as _discard_spooled_transition_post,
     drain_spooled_channel_posts as _drain_spooled_transition_posts,
     due_access_check_transition_id as _due_transition_access_check_id,
@@ -869,7 +868,6 @@ from transition_runtime import (
     set_auto_enabled as _set_transition_auto_enabled,
     set_automation_enabled as _set_transition_automation_enabled,
     set_link_control_enabled as _set_transition_link_control_enabled,
-    sole_open_offer_tx as _sole_transition_offer_tx,
     spool_channel_post_update as _spool_transition_channel_post,
     transition_post_url as _transition_post_url,
     transition_channel_used_by_offer_tx as _transition_channel_used_by_offer_tx,
@@ -4695,16 +4693,22 @@ def _freeze_offer_worker_finals(
     # One INSERT ... SELECT is materially faster and uses bounded Python
     # memory even when a high-traffic offer contains hundreds of thousands of
     # applications. It remains in the same transaction as the aggregate row.
+    from funnel_service import funnel_conversion_time
+
     s.execute(delete(OfferWorkerFinalLead).where(OfferWorkerFinalLead.offer_id == offer_id))
+    attribution_at = func.coalesce(Lead.attribution_observed_at, Lead.created_at)
     frozen_select = select(
         literal(offer_id),
         Lead.worker_id,
         Lead.id,
         Lead.user_tg_id,
         func.coalesce(Lead.invited_by_link, ""),
+        Lead.invited_by_code,
         Lead.language_code,
         effective_rate,
         Lead.created_at,
+        attribution_at,
+        funnel_conversion_time(s, Lead, attribution_at, cutoff=datetime.now(timezone.utc)),
     ).where(
         Lead.offer_id == offer_id,
         Lead.worker_id.is_not(None),
@@ -4719,9 +4723,12 @@ def _freeze_offer_worker_finals(
                 "source_lead_id",
                 "user_tg_id",
                 "invited_by_link",
+                "invited_by_code",
                 "language_code",
                 "worker_price_uah",
                 "created_at",
+                "attribution_observed_at",
+                "funnel_conversion_at",
             ],
             frozen_select,
         )
@@ -7636,6 +7643,8 @@ async def _answer_main_menu(
     Telegram allows only one keyboard type per message. Keep the short
     reply-keyboard message visible so clients reliably retain the button.
     """
+    from rich_ui import RichDelivery, RichPanel, render, render_delivery, rich_cover_panel
+
     menu_text, inline_menu = _main_menu_view(worker)
     photo = _interface_image_photo_file_id("offers")
 
@@ -7657,23 +7666,19 @@ async def _answer_main_menu(
 
     menu_sent = False
     menu_message = None
+    rich_delivery = None
+    target_bot = getattr(message, "bot", None)
 
     if photo:
-        target_bot = getattr(message, "bot", None)
         if callable(target_bot):
-            from rich_ui import RichPanel, render, rich_cover_panel
-
             panel = rich_cover_panel(menu_text, inline_menu, photo=photo, parse_mode="Markdown")
-            if isinstance(panel, RichPanel) and await render(
-                target_bot,
-                worker,
-                panel,
-                inline_menu,
-                photo=photo,
-                chat_id=getattr(getattr(message, "chat", None), "id", None),
-                new_message=True,
-            ):
-                return True
+            if isinstance(panel, RichPanel):
+                rich_delivery = await render_delivery(
+                    target_bot, worker, panel, inline_menu, photo=photo,
+                    chat_id=getattr(getattr(message, "chat", None), "id", None), new_message=True,
+                )
+                if rich_delivery:
+                    return True
         try:
             kind, file_id = split_reference(photo)
             menu_message = await getattr(message, "answer_" + kind)(
@@ -7689,10 +7694,7 @@ async def _answer_main_menu(
                 exc_info=True,
             )
     if not menu_sent:
-        from rich_ui import RichPanel, render
-
-        target_bot = getattr(message, "bot", None)
-        if isinstance(menu_text, RichPanel) and callable(target_bot):
+        if rich_delivery is not RichDelivery.UNSUPPORTED and isinstance(menu_text, RichPanel) and callable(target_bot):
             if await render(
                 target_bot,
                 worker,
@@ -24716,16 +24718,10 @@ def _prepare_offer_activation_tx(
                 reason="validated_at_offer_activation",
                 revision=1,
             ))
+    from offer_tool_links import transition_offer
+
     open_offer_count_after = _transition_open_offer_count_tx(s)
-    transitions_disabled = 0
-    transition_jobs_queued = 0
-    if open_offer_count_after > 1:
-        transitions_disabled = disable_all_for_multiple_offers_tx(
-            s,
-            notify_workers=False,
-        )
-    elif open_offer_count_after == 1:
-        transition_jobs_queued = queue_offer_transition_jobs_tx(s, ofr)
+    transition_jobs_queued = queue_offer_transition_jobs_tx(s, ofr)
     # Optional automation cannot roll back activation of the main offer.
     try:
         with s.begin_nested():
@@ -24781,13 +24777,15 @@ def _prepare_offer_activation_tx(
         transition = transitions_by_worker.get(int(announcement_worker.id))
         waiting_for_transition = bool(
             transition is not None
-            and open_offer_count_after == 1
+            and not transition.binding_pending
+            and (target := transition_offer(s, transition)) is not None
+            and target.id == ofr.id
             and _transition_automation_enabled_tx(s)
             and transition.auto_replace_enabled
             and str(transition.status or "") == "active"
         )
         parse_mode: str | None = "Markdown"
-        if transition is None:
+        if transition is None or (open_offer_count_after > 1 and not waiting_for_transition):
             message_text = (
                 "→ *Новый оффер*\n\n"
                 f"▣ *{title_md}*\n"
@@ -24805,12 +24803,6 @@ def _prepare_offer_activation_tx(
                 transition_outcome = "pending"
             elif not _transition_automation_enabled_tx(s):
                 transition_reason = "Автозамена отключена администратором."
-                transition_outcome = "manual"
-            elif open_offer_count_after > 1:
-                transition_reason = (
-                    "Одновременно открыто несколько офферов, поэтому "
-                    "автозамена безопасно остановлена."
-                )
                 transition_outcome = "manual"
             elif str(transition.status or "") == "awaiting_link":
                 transition_reason = (
@@ -24871,7 +24863,6 @@ def _prepare_offer_activation_tx(
         ],
         "skipped_not_started": int(announcement_skipped_not_started),
         "transition_jobs_queued": int(transition_jobs_queued),
-        "transitions_disabled": int(transitions_disabled),
         "recipient_count": len(queued_rows),
         "waiting_transition": int(announcement_waiting_transition),
     }
@@ -25062,7 +25053,7 @@ async def _show_multiple_offer_transition_warning(c: CallbackQuery, state: FSMCo
         callback_data=f"adm_offer_confirm_queued:{preview_id}",
     )
     kb.button(
-        text="! Открыть сейчас и отключить автозамену",
+        text="! Открыть параллельно",
         callback_data=f"adm_offer_confirm_multiple:{preview_id}",
     )
     kb.button(text="← К просмотру", callback_data=f"adm_offer_multiple_back:{preview_id}")
@@ -25074,7 +25065,7 @@ async def _show_multiple_offer_transition_warning(c: CallbackQuery, state: FSMCo
         "Рекомендуемый вариант — поставить новый оффер в очередь. Через *15 секунд* "
         "после ручной или автоматической остановки текущего оффера бот откроет следующий, "
         "запустит автозамену в переходниках и только затем доставить трафферам итог замены.\n\n"
-        "Если открыть другой оффер сейчас, автозамена будет отключена для всех переходников и автоответчиков.",
+        "Если открыть оффер сейчас, действующие ссылки остальных офферов продолжат работать.",
         reply_markup=kb.as_markup(),
         parse_mode="Markdown",
     )
@@ -25327,7 +25318,6 @@ async def adm_offer_confirm_create(c: CallbackQuery, state: FSMContext):
     approval_notification_ids: list[int] = []
     announcement_skipped_not_started = 0
     transition_jobs_queued = 0
-    transitions_disabled = 0
     announcement_recipient_count = 0
     announcement_waiting_transition = 0
     current_bot_username = await _get_bot_username()
@@ -25456,9 +25446,6 @@ async def adm_offer_confirm_create(c: CallbackQuery, state: FSMContext):
                             transition_jobs_queued = int(
                                 activation["transition_jobs_queued"]
                             )
-                            transitions_disabled = int(
-                                activation["transitions_disabled"]
-                            )
                             announcement_recipient_count = int(
                                 activation["recipient_count"]
                             )
@@ -25503,7 +25490,6 @@ async def adm_offer_confirm_create(c: CallbackQuery, state: FSMContext):
                         announcement_recipient_count = 0
                         announcement_waiting_transition = 0
                         transition_jobs_queued = 0
-                        transitions_disabled = 0
                         ofr = s.scalar(
                             select(Offer).where(Offer.create_token == create_token)
                         )
@@ -25587,11 +25573,7 @@ async def adm_offer_confirm_create(c: CallbackQuery, state: FSMContext):
         announcement_summary += (
             f" Переходники добавлены в последовательную очередь: *{fmt_count(transition_jobs_queued)}*."
         )
-    if transitions_disabled:
-        announcement_summary += (
-            f" Автозамена отключена в *{fmt_count(transitions_disabled)}* переходниках из-за нескольких открытых офферов."
-        )
-    
+
     # Ставка хранится строкой в рублях и отображается через Decimal без потери точности.
     worker_price_decimal = Decimal(str(data.get('worker_price', 0)))
     saved_notification_threshold = _validated_lead_notification_threshold(
@@ -45092,10 +45074,10 @@ _TRANSITION_DISABLED_LABELS = {
     "worker_disabled": "траффером",
     "admin_disabled": "администратором",
     "worker_inactive": "профиль траффера неактивен",
-    "multiple_open_offers": "несколько открытых офферов",
+    "multiple_open_offers": "ожидается восстановление автозамены",
     "awaiting_post_sync": "ожидается точная синхронизация публикации",
     "awaiting_post_sync_manual_off": "ожидается синхронизация; автозамена оставлена отключённой траффером",
-    "awaiting_post_sync_multiple_offers": "ожидается синхронизация; включить нужно вручную",
+    "awaiting_post_sync_multiple_offers": "ожидается точная синхронизация публикации",
 }
 
 _TRANSITION_AUTOMATION_DISABLED_WORKER_TEXT = (
@@ -45164,7 +45146,7 @@ def _transition_action_hint(summary: dict) -> str:
     disabled_reason = str(summary.get("disabled_reason") or "")
     status_reason = str(summary.get("status_reason") or "").lower()
     if disabled_reason == "multiple_open_offers":
-        return "Когда останется один открытый оффер, включи автозамену вручную."
+        return "Бот восстановит настройки при следующей проверке переходника."
     if status == "error" and "канал" in status_reason and "оффер" in status_reason:
         return "Сообщи администратору: боту нужно восстановить доступ к каналу оффера."
     return {
@@ -45574,11 +45556,7 @@ async def transition_bind_receive(m: Message, state: FSMContext):
                 transition.disabled_reason = (
                     "awaiting_post_sync_manual_off"
                     if preserved_disabled_reason == "worker_disabled"
-                    else (
-                        "awaiting_post_sync_multiple_offers"
-                        if preserved_disabled_reason == "multiple_open_offers"
-                        else "awaiting_post_sync"
-                    )
+                    else "awaiting_post_sync"
                 )
                 transition.status = "awaiting_sync" if has_own_link else "awaiting_link"
                 transition.status_reason = (
@@ -45818,7 +45796,9 @@ async def _refresh_transition_access(
                     transition.version = int(transition.version or 0) + 1
                 transition.status = "active"
                 transition.status_reason = ""
-                sole_offer = _sole_transition_offer_tx(s)
+                from offer_tool_links import transition_offer
+
+                sole_offer = transition_offer(s, transition)
                 worker_eligible = bool(
                     current_worker.is_approved
                     and not current_worker.is_blocked

@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 scratch = TemporaryDirectory(prefix="funnel-check-")
 os.environ.update(
     PROXIMA_DISABLE_DOTENV="true",
-    DATABASE_URL=f"sqlite:///{(Path(scratch.name) / 'check.db').as_posix()}",
+    DATABASE_URL=os.environ.get("FUNNEL_TEST_DATABASE_URL") or f"sqlite:///{(Path(scratch.name) / 'check.db').as_posix()}",
     BOT_TOKEN="123456:" + "A" * 35,
     ADMIN_IDS="9000",
 )
@@ -27,7 +27,7 @@ from aiogram.exceptions import (
 )
 from aiogram.methods import AnswerCallbackQuery, DeleteMessage, EditMessageText, GetUpdates, SendMessage, SendPhoto
 from aiogram.types import Message, Update
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, select, text, update
 
 import db
 from autoresponder_models import ReplyAccount, ReplyLinkAutomation, ReplyProfile
@@ -1354,6 +1354,183 @@ async def check_reliability_and_delivery_edge_cases():
     print("PASS: funnel outbox, pause/link/gate reminders, 10-reminder backoff, broadcast ledger, safe splitting and schema wait")
 
 
+async def check_background_allocation():
+    from autoresponder_links import LinkStore, manual_link_tx
+    from autoresponder_models import ReplyLinkJob
+    from funnel_runner import allocation_cycle
+    from telegram_mutations import TelegramMutationGate
+    import transition_runtime as transition
+
+    class BridgeTelegram(Telegram):
+        id = 9000
+
+        async def get_chat(self, _channel):
+            return SimpleNamespace(type="channel", title="Bridge", username="check_bridge")
+
+        async def get_chat_member(self, _channel, _bot):
+            return SimpleNamespace(status="administrator", can_edit_messages=True)
+
+        async def edit_message_text(self, **kwargs):
+            self.calls.append(kwargs)
+
+    tg_id = 9988
+    with db.session() as s, s.begin():
+        worker = db.Worker(tg_id=tg_id, is_approved=True)
+        offers = [db.Offer(title=name, description="", channel_id=-100008800000 - index)
+                  for index, name in enumerate(("Первый", "Второй", "Третий"))]
+        s.add_all([worker, *offers])
+        s.flush()
+        wid = worker.id
+        offer_ids = [offer.id for offer in offers]
+        links = [db.WorkerOfferLink(worker_id=wid, offer_id=offer_ids[index], invite_link=f"https://t.me/+Allocation{n}",
+                                    invite_code=f"Allocation{n}", link_name=f"Allocation {n}")
+                 for n, index in enumerate((0, 0, 0, 1, 2), 1)]
+        s.add_all([*links, ReplyAccount(tg_id=tg_id, worker_id=wid),
+                   db.LinkPermission(worker_id=wid, offer_id=offer_ids[0], max_links=3)])
+        s.flush()
+        for link in links:
+            transition._record_link_history_tx(s, link)
+        first, second, third, other, spare = [link.id for link in links]
+        urls = {link.id: link.invite_link for link in links}
+        snap = {"kind": "text", "text": urls[third], "entities": []}
+        s.add_all([
+            Funnel(worker_id=wid, bot_id=128880, auto_link_id=first, route_status="active"),
+            FunnelBot(bot_id=128880, worker_id=wid, username="allocation_bot", status="online"),
+            ReplyProfile(worker_id=wid, active_account_id=tg_id, button_url=urls[second]),
+            ReplyLinkAutomation(worker_id=wid, enabled=True, updated_at=datetime.now(timezone.utc)),
+            db.TransitionChannel(worker_id=wid, channel_id=-100008899000, message_id=5, snapshot_json=snapshot_json(snap),
+                                 content_fingerprint=snapshot_fingerprint(snap), current_offer_id=offer_ids[0],
+                                 current_link_id=third, current_source_url=urls[third]),
+        ])
+
+    api, db_call = BridgeTelegram(), asyncio.to_thread
+    failures = {(wid, offer_ids[0]): time.monotonic() - 301}
+    assert mutate_worker(tg_id, f"use:{second}")
+    await allocation_cycle(api, db_call, failures)
+    assert "ещё не подтверждено" in worker_card(tg_id, "home")[1]
+    store = LinkStore()
+    with db.session() as s, s.begin():
+        alerts = s.scalars(select(db.WorkerNotification).where(
+            db.WorkerNotification.worker_id == wid,
+            db.WorkerNotification.category == "tool_link_allocation_delay",
+        )).all()
+        assert len(alerts) == 1
+        job = s.scalar(select(ReplyLinkJob).where(ReplyLinkJob.worker_id == wid))
+        assert job.status == "queued"
+        job.status = "processing"
+        job_id = job.id
+    store.apply(job_id)
+    with db.session() as s, s.begin():
+        profile = s.get(ReplyProfile, wid)
+        assert profile.button_url == urls[first]
+        profile.button_url = urls[third]
+        manual_link_tx(s, wid, urls[third])
+    await allocation_cycle(api, db_call, failures)
+    with db.session() as s, s.begin():
+        job = s.scalar(select(db.TransitionJob).where(db.TransitionJob.worker_id == wid))
+        assert job.status == "pending"
+        job.status = "processing"
+        transition_job_id = job.id
+    with patch("transition_runtime.telegram_mutation_gate", TelegramMutationGate(0)):
+        await transition.process_one_job(transition_job_id, bot=api, total_link_limit=100,
+                                         build_link_name=lambda *_: "test", revoke_orphan=None)
+    await allocation_cycle(api, db_call, failures)
+    with db.session() as s, s.begin():
+        completed = s.get(db.TransitionJob, transition_job_id)
+        assert completed.status == "done", (completed.status, completed.last_error)
+        post = transition.worker_transition_tx(s, wid)
+        assert post.current_link_id == first and api.calls[-1]["text"] == urls[first]
+        assert s.get(ReplyProfile, wid).button_url == urls[third]
+        s.get(ReplyProfile, wid).button_url = urls[other]
+        manual_link_tx(s, wid, urls[other])
+        s.get(db.Offer, offer_ids[1]).is_open = False
+    store.reconcile()
+    await allocation_cycle(api, db_call, failures)
+    with db.session() as s:
+        assert s.get(ReplyLinkAutomation, wid).status == "choose_offer"
+        assert s.get(ReplyLinkAutomation, wid).enabled
+        assert route(s, s.get(Funnel, wid))[1].id == second
+        assert transition.worker_transition_tx(s, wid).current_link_id == first
+        assert s.get(ReplyProfile, wid).button_url == urls[other]
+    with db.session() as s, s.begin():
+        s.execute(update(db.Offer).where(db.Offer.id != offer_ids[0]).values(is_open=False))
+    store.reconcile()
+    with db.session() as s, s.begin():
+        job = s.scalar(select(ReplyLinkJob).where(
+            ReplyLinkJob.worker_id == wid, ReplyLinkJob.status == "queued",
+        ))
+        assert job.offer_id == offer_ids[0]
+        job.status = "processing"
+        job_id = job.id
+    store.apply(job_id)
+    with db.session() as s:
+        assert s.get(ReplyProfile, wid).button_url == urls[third]
+    print("PASS: full allocation cycle applies both queues and preserves independent offers")
+
+
+def check_pinned_funnel_and_frozen_requests():
+    from app import _freeze_offer_worker_finals
+    from funnel_service import offer_breakdown
+    from zoneinfo import ZoneInfo
+
+    day = datetime(2026, 1, 12, tzinfo=ZoneInfo("Europe/Kyiv"))
+    midnight = day.astimezone(timezone.utc)
+    worker_tg, bot_id, visitor = 9814, 128814, 9914
+    with db.session() as s, s.begin():
+        worker = db.Worker(tg_id=worker_tg, is_approved=True)
+        first = db.Offer(title="A", description="", channel_id=-100500001, price_uah=300,
+                         start_at=midnight - timedelta(days=2))
+        second = db.Offer(title="B", description="", channel_id=-100500002)
+        s.add_all([worker, first, second])
+        s.flush()
+        wid, aid, bid, channel_id = worker.id, first.id, second.id, first.channel_id
+        links = [db.WorkerOfferLink(worker_id=wid, offer_id=oid, invite_link=f"https://t.me/+Pinned{name}",
+                                    invite_code=f"Pinned{name}", link_name=name)
+                 for oid, name in ((aid, "A1"), (aid, "A2"), (bid, "B1"))]
+        s.add_all(links)
+        s.flush()
+        one, two, three = [link.id for link in links]
+        urls = [link.invite_link for link in links]
+        s.add_all([Funnel(worker_id=wid, bot_id=bot_id, auto=False, manual_link_id=one, generation=1),
+                   FunnelBot(worker_id=wid, bot_id=bot_id, username="pinned_bot", status="online")])
+    intro = viewer_action(bot_id, 1, visitor, 1, "start")
+    assert intro.invitation[0] == one
+    shown = midnight + timedelta(minutes=2)
+    record_exposure(bot_id, visitor, one, shown)
+    with db.session() as s, s.begin():
+        before = midnight - timedelta(minutes=1)
+        s.add(db.Lead(offer_id=aid, worker_id=wid, user_tg_id=visitor, invited_by_link=urls[0],
+                      invited_by_code="PinnedA1", created_at=before, attribution_observed_at=before))
+        s.add(db.JoinRequestFact(ingest_key="repeat-after-display", source_event_id=1, source_channel_id=channel_id,
+                                 user_tg_id=visitor, invite_link=urls[0], invite_code="PinnedA1",
+                                 event_at=shown + timedelta(minutes=1)))
+    assert mutate_worker(worker_tg, f"use:{two}")
+    assert viewer_action(bot_id, 1, visitor, 2, f"verify:{one}").text == "✓ Готово! Спасибо."
+    assert mutate_worker(worker_tg, f"use:{three}")
+    assert viewer_action(bot_id, 1, visitor + 1, 1, "start").invitation[0] == three
+    assert viewer_action(bot_id, 1, visitor, 3, "start").invitation[0] in (one, two)
+    with db.session() as s, s.begin():
+        viewer = s.get(FunnelViewer, (bot_id, visitor, False))
+        viewer.finished_at = datetime.now(timezone.utc)
+        viewer.reminder_at = datetime.now(timezone.utc) - timedelta(seconds=2)
+        viewer.reminder_link_id = two
+        viewer.reminder_kind = "final"
+    assert all(item[1] != three for item in due_reminders(bot_id, 1))
+    with patch("funnel_service._today_kyiv", return_value=day):
+        with db.session() as s, s.begin():
+            assert report(s, wid)["Заявки по показанной ссылке"] == [1, 1, 1]
+            assert [row[2] for row in report_days(s, wid, 2)] == [1, 0]
+            _freeze_offer_worker_finals(s, aid)
+            s.get(db.Offer, aid).is_open = False
+        with db.session() as s:
+            assert [row[2] for row in report_days(s, wid, 2)] == [1, 0]
+            assert offer_breakdown(s, wid, s.get(db.Offer, aid)) == [("A1", 1, 300)]
+    unavailable = viewer_action(bot_id, 1, visitor, 4, "start")
+    assert unavailable.markup.inline_keyboard[0][0].callback_data == "fv:switch"
+    assert viewer_action(bot_id, 1, visitor, 5, "switch").invitation[0] == three
+    print("PASS: pinned offer, archived verification, and stable Kyiv conversion day after finalization")
+
+
 async def run():
     db.init_db()
     await click_hub_funnel()
@@ -1378,6 +1555,7 @@ async def run():
     assert "«ссылка оффера»" in offline_preview.text
     api = Telegram()
     await provision(api, wid, oid, asyncio.to_thread)
+    check_route_status(wid)
     with db.session() as s, s.begin():
         link = route(s, s.get(Funnel, wid))[1]
         assert link and link.invite_link.endswith("+abc1")
@@ -1417,7 +1595,7 @@ async def run():
     with db.session() as s:
         assert report(s, wid)["Заявки по показанной ссылке"][-1] == 1
         assert list(report_days(s, wid, 7))[0][1:] == (1, 1)
-        assert report_offers(s, wid, 0) == [("Заявки", 1, 0)]
+        assert [row.title for row in report_offers(s, wid, 0)] == ["Заявки"]
         viewer = s.get(FunnelViewer, (123000, 9901, False))
         assert viewer.reminder_at is not None and not viewer.photos
     preview = viewer_action(123000, 1, 9001, 20, "start", test=True)
@@ -1485,12 +1663,19 @@ async def run():
     assert not due_reminders(123001, 2)
     assert viewer_action(123001, 2, 9903, 4, f"verify:{direct_link}").text == "✓ Готово! Спасибо."
     with db.session() as s:
+        from funnel_service import offer_breakdown
+
         assert report(s, wid)["Подписчики сейчас"][-1] == 1
+        assert sum(row[1] for row in offer_breakdown(s, wid, s.get(db.Offer, direct_id))) == 1
     with db.session() as s, s.begin():
         s.get(db.Offer, oid).is_open = True
-    assert "приостановлена" in viewer_action(123001, 2, 9903, 4, "start").text
+    parallel = viewer_action(123001, 2, 9904, 4, "start")
+    assert parallel.markup.inline_keyboard[0][0].text == "Подписаться"
     assert mutate_worker(9001, f"use:{first_id}")
-    assert viewer_action(123001, 2, 9903, 5, "start").markup.inline_keyboard[0][0].text == "Подать заявку"
+    with db.session() as s:
+        assert s.get(Funnel, wid).auto
+    assert viewer_action(123001, 2, 9903, 5, "start").markup.inline_keyboard[0][0].text == "Подписаться"
+    assert viewer_action(123001, 2, 9905, 5, "start").markup.inline_keyboard[0][0].text == "Подать заявку"
     await check_funnel_reminders_and_content(123001, wid, first_id)
     assert mutate_worker(9001, "pause:1")
     assert "приостановлена" in viewer_action(123001, 2, 9903, 6, "start").text
@@ -1499,6 +1684,8 @@ async def run():
     assert disabled_feature_for_callback("adm_notifier") == "lead_notifier_ui"
     assert disabled_feature_for_callback("adm_wln_m:1:off") == "lead_notifier_ui"
     await check_reliability_and_delivery_edge_cases()
+    await check_background_allocation()
+    check_pinned_funnel_and_frozen_requests()
     print("Funnel checks passed")
 
 

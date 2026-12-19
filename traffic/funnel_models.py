@@ -49,6 +49,7 @@ class FunnelViewer(Base):
     bot_id: Mapped[int] = mapped_column(ForeignKey("funnel_bots.bot_id", ondelete="CASCADE"), primary_key=True)
     user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     test: Mapped[bool] = mapped_column(Boolean, primary_key=True)
+    offer_id: Mapped[int | None] = mapped_column(BigInteger)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     entered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

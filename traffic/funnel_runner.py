@@ -80,15 +80,16 @@ def clear_test(bot_id, user_id):
             s.delete(viewer)
 
 
-def reminder_link_current(bot_id, generation, link_id):
-    from funnel_service import available
+def reminder_link_current(bot_id, generation, link_id, user_id=None, test=False):
+    from funnel_service import available, viewer_route
 
     with session() as s:
         identity = s.get(FunnelBot, bot_id)
         funnel = s.get(Funnel, identity.worker_id) if identity else None
         if not available(s, funnel, identity) or funnel.generation != generation or funnel.paused:
             return False
-        _, link = route(s, funnel)
+        viewer = s.get(FunnelViewer, (bot_id, user_id, test)) if user_id is not None else None
+        _, link = viewer_route(s, funnel, viewer) if viewer else route(s, funnel)
         return bool(link and link.id == link_id)
 
 
@@ -171,7 +172,7 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
                 await db(clear_test, bot_id, uid)
                 screen = await db(viewer_action, bot_id, generation, uid, update.update_id, "start", test=True)
                 if screen:
-                    if screen.invitation and not await db(reminder_link_current, bot_id, generation, screen.invitation[0]):
+                    if screen.invitation and not await db(reminder_link_current, bot_id, generation, screen.invitation[0], uid, True):
                         screen = Screen("Ссылка обновилась. Запустите тест ещё раз.")
                     append_button(screen, "‹ К предпросмотру", "fa:preview")
                     if await send_screen(bot, update, screen, fresh=True):
@@ -226,7 +227,7 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
             if result and result.duplicate and getattr(message, "media_group_id", None):
                 return message.media_group_id
             invitation = result.invitation if result else None
-            if invitation and not await db(reminder_link_current, bot_id, generation, invitation[0]):
+            if invitation and not await db(reminder_link_current, bot_id, generation, invitation[0], uid, uid == owner_id):
                 if result and result.outbox_id:
                     await db(update_outbox_result, result.outbox_id, status="superseded", error="link_changed")
                 result = Screen("Ссылка обновилась. Откройте /start.", alert=bool(query))
@@ -284,7 +285,7 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
             if not items:
                 return
             uid, link_id, screen = items[0]
-            if link_id and not await db(reminder_link_current, bot_id, generation, link_id):
+            if link_id and not await db(reminder_link_current, bot_id, generation, link_id, uid):
                 await db(reminder_result, bot_id, uid, False, 1)
                 continue
             try:
@@ -371,39 +372,58 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
 def allocation_work():
     from autoresponder_models import ReplyLinkAutomation
     from db import TransitionChannel
-    from transition_runtime import sole_open_offer_tx
+    from offer_tool_links import slot_offers
 
     with session() as s:
-        offer = sole_open_offer_tx(s)
         funnels = list(s.scalars(select(Funnel.worker_id).where(Funnel.bot_id.is_not(None))))
-        if not offer:
-            return None, {}, funnels
         workers = set(funnels)
         workers.update(s.scalars(select(ReplyLinkAutomation.worker_id).where(ReplyLinkAutomation.enabled.is_(True))))
         workers.update(s.scalars(select(TransitionChannel.worker_id).where(TransitionChannel.auto_replace_enabled.is_(True))))
-        eligible = {}
+        eligible = []
         for worker_id in sorted(workers):
             slots, _ = active_slots(s, worker_id)
-            if slots:
-                eligible[worker_id] = FUNNEL in slots or len(slots) > 1
-        return offer.id, eligible, funnels
+            by_offer = {}
+            for slot, offer in slot_offers(s, slots).items():
+                by_offer.setdefault(offer.id, set()).add(slot)
+            eligible.extend((worker_id, offer_id, FUNNEL in current or len(current) > 1)
+                            for offer_id, current in by_offer.items())
+        return eligible, funnels
+
+
+async def allocation_cycle(primary, db, failures):
+    from offer_tool_links import notify_allocation_delay
+    from time import monotonic
+
+    await db(recover_created_invites)
+    work, funnels = await db(allocation_work)
+    active = {(worker_id, offer) for worker_id, offer, _ in work}
+    for key in failures.keys() - active:
+        failures.pop(key)
+    for worker_id, offer, create_missing in work:
+        key = worker_id, offer
+        try:
+            if create_missing:
+                await provision(primary, worker_id, offer, db)
+            pending = await db(reconcile_tools, worker_id, offer)
+        except Exception as exc:
+            LOG.warning("Allocation for worker %s failed (%s)", worker_id, type(exc).__name__)
+            pending = True
+        if pending:
+            started = failures.setdefault(key, monotonic())
+            if started is not None and monotonic() - started >= 300:
+                await db(notify_allocation_delay, worker_id)
+                failures[key] = None
+        else:
+            failures.pop(key, None)
+    for worker_id in funnels:
+        await db(check_route_status, worker_id)
 
 
 async def manage_links(primary, db, stop):
+    failures = {}
     while not stop.is_set():
         try:
-            await db(recover_created_invites)
-            offer, auto_workers, funnels = await db(allocation_work)
-            for worker_id, create_missing in auto_workers.items():
-                try:
-                    if create_missing:
-                        await provision(primary, worker_id, offer, db)
-                    await db(reconcile_tools, worker_id, offer)
-                except Exception as exc:
-                    # A transport error can contain the complete Bot API URL.
-                    LOG.warning("Allocation for worker %s failed (%s)", worker_id, type(exc).__name__)
-            for worker_id in funnels:
-                await db(check_route_status, worker_id)
+            await allocation_cycle(primary, db, failures)
         except Exception as exc:
             LOG.warning("Funnel allocation scan failed (%s)", type(exc).__name__)
         await asyncio.sleep(3)

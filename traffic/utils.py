@@ -673,16 +673,20 @@ async def edit_panel(
         parse_mode: Parse mode (HTML or Markdown)
         message: Optional Message object from callback query - ÐµÑÐ»Ð¸ Ð¿ÐµÑ€ÐµÐ´Ð°Ð½, Ñ€ÐµÐ´Ð°ÐºÑ‚Ð¸Ñ€ÑƒÐµÑ‚ ÐµÐ³Ð¾ Ð½Ð°Ð¿Ñ€ÑÐ¼ÑƒÑŽ
     """
-    from rich_ui import RichPanel, render, rich_cover_panel
+    from rich_ui import RichDelivery, RichPanel, render_delivery, rich_cover_panel
 
     if new_message:
         message = None
     text = rich_cover_panel(text, reply_markup, photo=photo, parse_mode=parse_mode)
-    rich_panel = text if isinstance(text, RichPanel) else None
-    if rich_panel is not None:
-        if await render(bot, worker, rich_panel, reply_markup, message=message, photo=photo, new_message=new_message):
+    cover_fallback = None
+    if isinstance(text, RichPanel):
+        delivery = await render_delivery(bot, worker, text, reply_markup, message=message, photo=photo,
+                                         new_message=new_message)
+        if delivery:
             return
-        text = str(rich_panel)
+        if delivery is not RichDelivery.UNSUPPORTED:
+            cover_fallback = text
+        text = str(text)
 
     if photo:
         return await _edit_photo_panel(
@@ -693,7 +697,7 @@ async def edit_panel(
             reply_markup=reply_markup,
             parse_mode=parse_mode,
             message=message,
-            fallback_panel=rich_panel,
+            fallback_panel=cover_fallback,
             new_message=new_message,
         )
 
@@ -830,7 +834,7 @@ async def reset_panel(
     """Replace the saved panel after Telegram confirms the new one."""
     try:
         from db import get_ui_state, set_ui_state
-        from rich_ui import RichPanel, render, rich_cover_panel
+        from rich_ui import RichDelivery, RichPanel, render, render_delivery, rich_cover_panel
 
         previous = get_ui_state(worker.id)
         old_target = None
@@ -838,11 +842,14 @@ async def reset_panel(
             old_target = (previous["chat_id"], previous["last_message_id"])
 
         panel = rich_cover_panel(text, reply_markup, photo=photo, parse_mode=parse_mode)
-        if isinstance(panel, RichPanel) and await render(
-            bot, worker, panel, reply_markup, photo=photo, new_message=True,
-            chat_id=int(chat_id), replace_message=old_target,
-        ):
-            return True
+        cover_fallback = None
+        if isinstance(panel, RichPanel):
+            delivery = await render_delivery(bot, worker, panel, reply_markup, photo=photo, new_message=True,
+                                             chat_id=int(chat_id), replace_message=old_target)
+            if delivery:
+                return True
+            if delivery is not RichDelivery.UNSUPPORTED:
+                cover_fallback = panel
 
         caption = str(panel)
         use_cover = bool(photo) and len(caption.encode("utf-16-le")) // 2 <= TELEGRAM_CAPTION_MAX_UTF16_UNITS
@@ -857,8 +864,8 @@ async def reset_panel(
                 use_cover = False
                 cover_rejected = True
         if not use_cover:
-            if cover_rejected and isinstance(panel, RichPanel) and await render(
-                bot, worker, panel, reply_markup, new_message=True,
+            if cover_rejected and cover_fallback is not None and await render(
+                bot, worker, cover_fallback, reply_markup, new_message=True,
                 chat_id=int(chat_id), replace_message=old_target,
             ):
                 return True

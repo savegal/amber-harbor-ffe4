@@ -39,7 +39,7 @@ from autoresponder_service import (
     traffers_autoresponder_enabled_tx,
 )
 from db import session
-from utils import edit_panel
+from utils import edit_panel, fmt_price, price_from_cents
 from rich_ui import RichPanel, details, disabled_button
 from help_posts import post as help_post, structured_html_post
 from autoresponder_presentation import worker_home, responder_state, rich_article
@@ -459,12 +459,12 @@ async def action(c: CallbackQuery, state: FSMContext):
                 "↻ <b>Автозамена личной ссылки</b>\n\n"
                 + ("● Включена" if profile["auto_link_enabled"] else "○ Выключена")
                 + "\n\n"
-                "При старте единственного открытого оффера бот подставит вашу личную ссылку. "
-                "Если ссылки ещё нет, создаст её с обычными лимитами оффера.\n\n"
+                "Ручной выбор сохраняется, пока ссылка действует. Если ссылка перестанет работать, "
+                "бот проверит другие ссылки того же оффера и при необходимости создаст ссылку в пределах лимита.\n\n"
                 "Меняется поле «Ссылка» и копии прежней ссылки в тексте. Другие адреса, текст, режим и задержка сохраняются.\n\n"
-                "Без открытых офферов ссылка сохраняется. При открытии второго автозамена выключается; "
-                "после закрытия лишних включите её вручную.\n\n"
-                "Ожидающие ответы получат новую ссылку перед отправкой. Уже отправленные сообщения не редактируются.",
+                "Когда оффер завершится, бот переключится на единственный доступный оффер и сообщит об этом. "
+                "При нескольких вариантах выберите ссылку в профиле.\n\n"
+                "Автоответы с недействительной ссылкой оффера ждут обновления.",
                 keyboard(
                     [
                         [
@@ -720,34 +720,47 @@ async def action(c: CallbackQuery, state: FSMContext):
                     + [[("↻ Обновить", f"ar:history:{page}")], [("← Назад", "ar:home")]]
                 ),
             )
-        elif command == "links" and len(data) == 3:
-            rows, page, total = await run_db(
-                AUTOMATION.repo.own_links, c.from_user.id, int(data[2])
-            )
-            buttons = [
-                [(shorten(title + " · " + name, 48), f"ar:link:{link_id}")]
-                for link_id, title, name in rows
-            ]
+        elif (command == "links" and len(data) == 3) or (command == "offer" and len(data) == 4):
+            from billable_units_service import unit_label
+
+            offer_id = int(data[2]) if command == "offer" else None
+            result = await run_db(AUTOMATION.repo.offer_link_picker, c.from_user.id, offer_id, int(data[-1]))
+            page, total = result["page"], result["total"]
+            title = "↻ <b>Смена ссылки</b>"
+            if "offers" in result:
+                title += "\n\nВыберите открытый оффер." if total else "\n\nОткрытых офферов пока нет."
+                buttons = [[(shorten(("✓ " if current else "") + name, 32)
+                             + f" · {fmt_price(price_from_cents(rate))} ₽ · {count} ссыл.", f"ar:offer:{oid}:0")]
+                           for oid, name, rate, count, current in result["offers"]]
+                route = "ar:links:"
+            else:
+                oid = result["offer_id"]
+                if command == "offer" and total == 1:
+                    await run_db(AUTOMATION.repo.choose_link, c.from_user.id, result["links"][0][0])
+                    return await show(c.message, c.from_user.id)
+                title += ("\n\nОффер · <b>" + html.escape(result["title"]) + "</b>\nСейчас используется · "
+                          + html.escape(result["current"] or "—"))
+                if not total:
+                    title += "\n\nПригодных личных ссылок пока нет."
+                basis = "subscriber" if result["subscribers"] else "join_request"
+                buttons = [[(shorten(("✓ " if current else "") + name, 36)
+                             + f" · {number(count)} {unit_label(basis, count)}", f"ar:link:{lid}")]
+                           for lid, name, count, current in result["links"]]
+                route = f"ar:offer:{oid}:"
             pages = []
             if page:
-                pages += [("‹", f"ar:links:{page - 1}")]
+                pages += [("‹", f"{route}{page - 1}")]
             if (page + 1) * 6 < total:
-                pages += [("›", f"ar:links:{page + 1}")]
+                pages += [("›", f"{route}{page + 1}")]
             if pages:
                 buttons.append(pages)
-            buttons.append([("→ Ввести другую ссылку", "ar:edit:button_url")])
-            buttons.append([("← Назад", "ar:home")])
-            return await show(
-                c.message,
-                c.from_user.id,
-                "→ <b>Своя ссылка для автоответа</b>\n\n"
-                + (
-                    "Выберите свою действующую ссылку из открытого оффера."
-                    if rows
-                    else "Действующих ссылок в открытых офферах пока нет. Можно ввести ссылку вручную."
-                ),
-                keyboard(buttons),
-            )
+            if result.get("can_create"):
+                buttons.append([("+ Получить ссылку", f"offer_newlink:{oid}:page:0:op:0")])
+            elif result.get("can_request"):
+                buttons.append([("+ Запросить лимит", f"offer_request_links:{oid}:page:0:op:0")])
+            buttons.append([("Ввести вручную", "ar:edit:button_url")])
+            buttons.append([("‹ К офферам", "ar:links:0")] if result.get("multiple") else [("‹ Назад", "ar:home")])
+            return await show(c.message, c.from_user.id, title, keyboard(buttons))
         elif command == "link" and len(data) == 3:
             await run_db(AUTOMATION.repo.choose_link, c.from_user.id, int(data[2]))
         elif command != "home":

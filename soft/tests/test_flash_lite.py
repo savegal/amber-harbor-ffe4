@@ -9,9 +9,10 @@ import pytest
 
 from proxima_bot.api import ApiError
 from proxima_bot.db import now
-from proxima_bot.flash import FLASH_LITE_PRODUCT, FlashClient, FlashError, FlashUsage
+from proxima_bot.flash import FLASH_LITE_PRODUCT, FLASH_STORE_PRODUCT, FlashClient, FlashError, FlashUsage
 from proxima_bot.flash_lite import LITE_CHECKING, LITE_EXHAUSTED, LITE_FAILED, ManagedLiteProxies, lite_proxy_lines
 from proxima_bot.presentation import task_metrics
+from proxima_bot.payments import PaymentError
 from proxima_bot.proxy_traffic import GB
 from proxima_bot.worker import Worker
 from test_extended import FakeTG, button_callback, new_app
@@ -156,12 +157,14 @@ def test_purchase_delivers_only_in_buyers_isolated_workspace_after_health_check(
                                    (FLASH_LITE_PRODUCT,))
             await seller.callback(99, {'data':'flash:quote:'+cid})
             await seller.callback(99, {'data':button_callback(seller,'flash:confirm:')})
-            assert seller.flash_order(cid)['lite_stage'] == 'preparing'
-            await ws.provision_flash_lite('main')
-            assert seller.flash_order(cid)['lite_stage'] == 'setup'
-            assert seller.flash_order(cid)['lite_reason'] == 'target_unassigned'
+            assert seller.flash_order(cid)['target_waiting']
+            assert seller.flash_order(cid)['plan_id'] is None
+            supplier.buy_plan.assert_not_awaited()
+            await seller.notify_flash_sales()
+            assert any(uid==7 and 'Повторная оплата не нужна' in text for uid,text,_ in seller.tg.out)
+            assert any(uid==99 and 'Выкуп прокси ждёт доступа' in text for uid,text,_ in seller.tg.out)
             await seller.flash_order_screen(7,cid)
-            assert 'Владелец должен подтвердить кабинет' in seller.tg.out[-1][1]
+            assert 'ждёт доступ к кабинету' in seller.tg.out[-1][1]
             supplier.proxy_lines.assert_not_awaited()
 
             wid = ws.registry.create_workspace('Личный тест')
@@ -169,7 +172,9 @@ def test_purchase_delivers_only_in_buyers_isolated_workspace_after_health_check(
             target.api.clients = {'test':object()}
             ws.registry.allow_member(wid, 7)
             app = target.app
-            api = app.api = app.flash_lite.api = LiteProvider()
+            api = target.api = app.api = app.flash_lite.api = LiteProvider()
+            target.api.clients = {'test':object()}
+            ws.registry.confirm_distinct('main',wid)
             app.db.grant(7, 30)
             app.db.assign(7,'acc7')
             app.db.assign(7,'acc7-existing')
@@ -187,6 +192,15 @@ def test_purchase_delivers_only_in_buyers_isolated_workspace_after_health_check(
             assert seller.flash_order(cid)['flash_target']==''
             await seller.callback(99,{'data':button_callback(seller,'flash:destset:')})
             assert seller.flash_order(cid)['flash_target']==wid
+            await seller.callback(99, {'data':'flash:quote:'+cid})
+            confirmation = button_callback(seller,'flash:confirm:')
+            ws.registry.conn.execute('DELETE FROM tokora_workspace_members WHERE workspace=? AND user_id=7',(wid,))
+            await seller.callback(99, {'data':confirmation})
+            supplier.buy_plan.assert_not_awaited()
+            ws.registry.allow_member(wid,7)
+            await seller.callback(99, {'data':'flash:quote:'+cid})
+            await seller.callback(99, {'data':button_callback(seller,'flash:confirm:')})
+            supplier.buy_plan.assert_awaited_once()
             await deliver()
             assert seller.flash_order(cid)['lite_stage'] == 'checking'
             assert seller.flash_order(cid)['lite_reason'] == 'check'
@@ -322,6 +336,55 @@ def test_lite_checkout_waits_for_verified_private_pool_and_remembers_offer(monke
             assert seller.flash_order(cid)['lite_reason']=='target_unavailable'
             assert seller.flash_order(cid)['flash_target']==wid
             other.app.flash_lite.remaining.assert_not_awaited()
+        finally:
+            await ws.close()
+            ws.db.close()
+
+    asyncio.run(run())
+
+
+def test_prepared_invoice_is_recreated_only_for_its_original_workspace():
+    async def run():
+        ws = make_app()
+        seller = ws.cabinets['main'].app
+        rocket = FakeRocket()
+
+        def workspace(name):
+            wid = ws.registry.create_workspace(name)
+            target = ws.open_cabinet(ws.registry.workspace(wid))
+            target.api.clients = {'test': object()}
+            target.api = LiteProvider()
+            target.api.clients = {'test': object()}
+            ws.registry.confirm_distinct('main', wid)
+            ws.registry.allow_member(wid, 7)
+            target.app.db.grant(7, 30)
+            target.app.db.conn.execute('UPDATE personal_proxy_config SET member_id=7')
+            return wid
+
+        try:
+            seller.db.grant(7, 30)
+            await ws.admission.request(7, {'first_name':'Test'})
+            await ws.admission.decide(7, 'pending', True)
+            seller.payment_client = lambda: rocket
+            seller.flash_client = lambda: FlashClient(None, 'test')
+            seller.db.conn.execute("UPDATE payment_config SET application_id='merchant'")
+            seller.db.conn.execute("UPDATE flash_config SET supplier_product=?,shop_enabled=1,permissions='usage,proxies'",
+                                   (FLASH_LITE_PRODUCT,))
+            seller.db.conn.execute("INSERT INTO flash_prices VALUES(5,'3')")
+            original = workspace('Исходный')
+            row = seller.reserve_invoice(7, 5, rocket, FLASH_STORE_PRODUCT, verified_flash_target=original)
+            assert row['flash_target'] == original
+            replacement = workspace('Другой')
+            ws.registry.confirm_distinct(original, replacement)
+            ws.registry.conn.execute('DELETE FROM tokora_workspace_members WHERE workspace=? AND user_id=7',(original,))
+            assert ws.flash_personal_target('main', 7) == replacement
+            with pytest.raises(PaymentError):
+                await seller.read_payment(rocket, row, allow_create=True)
+            assert not rocket.orders
+            ws.registry.allow_member(original, 7)
+            state, _ = await seller.read_payment(rocket, row, allow_create=True)
+            assert state == 'active'
+            assert row['client_id'] in rocket.orders
         finally:
             await ws.close()
             ws.db.close()

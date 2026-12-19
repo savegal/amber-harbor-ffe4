@@ -59,6 +59,8 @@ def responder_state(data):
         return "setup", "Добавьте текст, который получит собеседник."
     if not str(data.get("button_url") or "").strip():
         return "setup", "Добавьте свою рабочую ссылку для ответа."
+    if data.get("link_invalid"):
+        return "attention", "Ссылка оффера недоступна. Смените ссылку, чтобы продолжить отправку."
     if data.get("enabled"):
         return "running", "Ответы отправляются по новым входящим сообщениям."
     return "paused", "Настройки сохранены. Автоответы начнутся после вашего включения."
@@ -81,15 +83,16 @@ def worker_home(data):
             "@" + str(data["account_username"]) if data.get("account_username")
             else clip(data.get("account_name") or "Рабочий аккаунт", 60)
         )
+        offer = html.escape(clip(data.get("offer_title") or "—", 60))
+        link = html.escape(clip(data.get("link_name") or ("Своя ссылка" if data.get("button_url") else "—"), 60))
         text = "\n\n".join([
             heading, status + "\n" + reason,
-            "Рабочий аккаунт: <b>" + html.escape(account) + "</b>",
-            "<b>Что получит собеседник</b>\n<blockquote>" + html.escape(clip(data.get("reply_text") or "Текст не добавлен", 160)) + "</blockquote>\n"
-            + ("Ссылка добавлена" if data.get("button_url") else "Ссылка не добавлена")
-            + f" · {'текст и кнопка' if data.get('use_button') else 'текст, затем ссылка'} · {int(data.get('delay_seconds') or 0)} сек.",
+            f"Рабочий аккаунт · <b>{html.escape(account)}</b>\nОффер · <b>{offer}</b>\n"
+            f"Ссылка · <b>{link}</b>\nАвтозамена · {'включена' if data.get('auto_link_enabled') else 'выключена'}",
+            "<b>Текущий ответ</b>\n<blockquote>" + html.escape(clip(data.get("reply_text") or "Текст не добавлен", 160)) + "</blockquote>",
             "<b>Результаты · всё время</b>\n"
-            f"Написали: <b>{num(data.get('people'))}</b> · полный ответ получили: <b>{num(data.get('answered'))}</b>\n"
-            f"Сообщений отправлено: <b>{num(data.get('sent'))}</b> · автоответов в очереди: <b>{num(data.get('queued'))}</b>",
+            f"Написали · <b>{num(data.get('people'))}</b>\nПолучили ответ · <b>{num(data.get('answered'))}</b>\n"
+            f"Подали заявку · <b>{num(data.get('requests'))}</b>\nВ очереди · <b>{num(data.get('queued'))}</b>",
         ])
         if data.get("unknown"):
             text += f"\n\n! Нет подтверждения отправки: <b>{num(data['unknown'])}</b> сообщений. Они могли дойти. Сначала проверьте историю."
@@ -107,10 +110,10 @@ def worker_home(data):
         elif state == "paused":
             rows += [[("▷ Включить автоответ", f"ar:run:1:{int(data.get('revision') or 0)}")]]
         rows += [
-            [("Изменить текст", "ar:edit:reply_text"), ("Изменить ссылку", "ar:edit:button_url")],
-            [("Посмотреть пример", "ar:preview")],
-            [("Статистика", "ars:my:0:0"), ("История", "ar:history:0")],
-            [("Настройки ответа", "ar:settings"), ("Рабочий аккаунт", "ar:account")],
+            [("≡ Изменить текст", "ar:edit:reply_text"), ("↻ Сменить ссылку", "ar:links:0")],
+            [("▤ Статистика", "ars:my:0:0"), ("◷ История", "ar:history:0")],
+            [("◇ Предпросмотр", "ar:preview"), ("⚙ Настройки", "ar:settings")],
+            [("◎ Рабочий аккаунт", "ar:account")],
             [("Помощь", "ar:help"), ("↻ Обновить", "ar:home")],
         ]
         if state in {"attention", "setup"} and not data.get("enabled"):

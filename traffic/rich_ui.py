@@ -5,6 +5,7 @@ Only presentation lives here: embedded buttons reuse existing callback handlers.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from enum import Enum, auto
 import html
 import logging
 import re
@@ -18,6 +19,21 @@ from hub_navigation import is_back, readable
 
 LOG = logging.getLogger(__name__)
 _USE_FALLBACK_MARKUP = object()
+
+
+class RichDelivery(Enum):
+    SENT = auto()
+    REJECTED = auto()
+    UNSUPPORTED = auto()
+
+    def __bool__(self) -> bool:
+        return self is RichDelivery.SENT
+
+    @classmethod
+    def rejection(cls, reason: str) -> RichDelivery:
+        unavailable = ("rich messages are not supported", "rich formatting unavailable",
+                       "unknown method", "method not found")
+        return cls.UNSUPPORTED if any(value in reason.lower() for value in unavailable) else cls.REJECTED
 
 
 class EditRichMessage(TelegramMethod[Message]):
@@ -291,7 +307,25 @@ async def render(
     chat_id: int | None = None,
     replace_message: tuple[int, int] | None = None,
 ) -> bool:
-    """Return False for an API rejection so the complete fallback can be shown.
+    return bool(await render_delivery(
+        bot, worker, panel, markup, message=message, photo=photo, new_message=new_message,
+        chat_id=chat_id, replace_message=replace_message,
+    ))
+
+
+async def render_delivery(
+    bot,
+    worker,
+    panel: RichPanel,
+    markup,
+    *,
+    message=None,
+    photo=None,
+    new_message=False,
+    chat_id: int | None = None,
+    replace_message: tuple[int, int] | None = None,
+) -> RichDelivery:
+    """Report whether a rich panel was delivered, rejected, or unsupported.
 
     Network/time-out errors propagate: an uncertain send must not be duplicated.
     The previous panel is removed only after Telegram confirms the replacement.
@@ -300,7 +334,7 @@ async def render(
     from db import get_ui_state, set_ui_state
 
     if not callable(bot):
-        return False
+        return RichDelivery.REJECTED
 
     # Preserve clickable plain URLs/usernames in offer descriptions and help.
     # Application IDs are already explicitly marked as code in the content.
@@ -318,7 +352,7 @@ async def render(
             payload["media"] = [{"id": "panel_cover", "media": {"type": kind, "media": file_id}}]
     if len(payload["html"].encode("utf-16-le")) // 2 > 32768:
         LOG.warning("Rich panel exceeds Telegram's size limit; using ordinary view")
-        return False
+        return RichDelivery.REJECTED
     target = None
     if not new_message:
         if message is not None:
@@ -334,15 +368,18 @@ async def render(
                 reply_markup=rich_markup,
             ))
             set_ui_state(worker.id, {"chat_id": target[0], "last_message_id": target[1]})
-            return True
+            return RichDelivery.SENT
         except (TelegramBadRequest, TelegramNotFound) as exc:
             reason = str(exc).lower()
             if "message is not modified" in reason:
                 set_ui_state(worker.id, {"chat_id": target[0], "last_message_id": target[1]})
-                return True
-            if not any(word in reason for word in ("not a rich", "no text", "can't be edited", "not found", "message_id_invalid", "media")):
+                return RichDelivery.SENT
+            rejection = RichDelivery.rejection(reason)
+            if rejection is RichDelivery.UNSUPPORTED or not any(word in reason for word in (
+                "not a rich", "no text", "can't be edited", "not found", "message_id_invalid", "media",
+            )):
                 LOG.info("Rich edit rejected; using ordinary view: %s", exc)
-                return False
+                return rejection
     try:
         target_chat_id = target[0] if target else (chat_id if chat_id is not None else worker.tg_id)
         sent = await bot(SendRichMessage(
@@ -351,7 +388,7 @@ async def render(
         ))
     except (TelegramBadRequest, TelegramNotFound) as exc:
         LOG.info("Rich send rejected; using ordinary view: %s", exc)
-        return False
+        return RichDelivery.rejection(str(exc))
     if getattr(sent, "chat", None) is not None and getattr(sent, "message_id", None) is not None:
         set_ui_state(worker.id, {"chat_id": sent.chat.id, "last_message_id": sent.message_id})
         previous = target or replace_message
@@ -362,4 +399,4 @@ async def render(
                 # Delivery and the new panel pointer are already confirmed. A
                 # cleanup failure must not turn success into an apparent send error.
                 LOG.debug("Previous panel could not be removed")
-    return True
+    return RichDelivery.SENT

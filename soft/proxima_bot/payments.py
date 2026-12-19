@@ -505,6 +505,9 @@ class PaymentsMixin:
                 return
             if row['product']==FLASH_STORE_PRODUCT:
                 self.db.conn.execute('INSERT INTO flash_orders(client_id) VALUES (?)',(row['client_id'],))
+                targets = getattr(self, 'flash_personal_targets', None)
+                if row['flash_offer_product']==FLASH_LITE_PRODUCT and targets and row['flash_target'] not in targets(uid):
+                    self.flash_wait_for_target(row['client_id'])
                 return
             self.db.register(uid)
             previous=int(self.db.user(uid)['expires_at'])
@@ -563,7 +566,7 @@ class PaymentsMixin:
                 if row['product']=='proxy':
                     await verify_shared_proxy_inventory(self.api)
                 elif row['product']==FLASH_STORE_PRODUCT and row['flash_offer_product']==FLASH_LITE_PRODUCT:
-                    await self.verify_flash_checkout(row['user_id'])
+                    await self.verify_flash_checkout(row['user_id'], row['flash_target'])
             except (ApiError, ValueError):
                 raise PaymentError() from None
             self.db.conn.execute('UPDATE payment_invoices SET creation_attempt_at=? WHERE client_id=?',
