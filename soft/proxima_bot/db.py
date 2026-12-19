@@ -414,6 +414,21 @@ class Store(ProxyTrafficStore):
         else:
             self.conn.execute("DELETE FROM metadata WHERE key='account_check_pending'")
 
+    def proxy_balance_alert_state(self) -> tuple[str, str]:
+        row = self.conn.execute("SELECT value FROM metadata WHERE key='proxy_balance_alert'").fetchone()
+        if row:
+            episode, _, status = row['value'].partition(':')
+            if episode and status in ('', 'low', 'exhausted'):
+                return episode, status
+        return '', ''
+
+    def set_proxy_balance_alert_state(self, episode: str, status: str = '') -> None:
+        if episode:
+            self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('proxy_balance_alert',?)",
+                              (f'{episode}:{status}',))
+        else:
+            self.conn.execute("DELETE FROM metadata WHERE key='proxy_balance_alert'")
+
     def dispatch_paused(self) -> bool:
         row = self.conn.execute("SELECT value FROM metadata WHERE key='dispatch_paused'").fetchone()
         return bool(row and row['value'] == '1')

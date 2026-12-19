@@ -786,6 +786,131 @@ def test_dispatch_pause_proxy_balance_alerts_and_folder_mismatch_alert(monkeypat
     asyncio.run(run())
 
 
+def test_proxy_balance_alerts_are_once_per_episode_even_across_restart(tmp_path, monkeypatch):
+    clock = [100]
+    monkeypatch.setattr('proxima_bot.worker.time', SimpleNamespace(monotonic=lambda: clock[0]))
+    status = ['low']
+    api = FakeTokora()
+    tg = FakeTelegram()
+    cfg = Config('fake', 'fake', 99, dispatch_enabled=True)
+    path = str(tmp_path / 'balance.sqlite3')
+
+    async def call(method, path, **kwargs):
+        assert (method, path) == ('GET', '/v1/proxies/balance')
+        if status[0] == 'error':
+            raise ApiError('connection_unavailable')
+        return {'hasPackage': status[0] != 'none', 'status': status[0],
+                'remainingBytes': 200_000 if status[0] == 'exhausted' else 500_000_000}
+
+    api.call = call
+
+    async def check(worker, state):
+        status[0] = state
+        clock[0] += 3600
+        await worker.check_proxy_balance()
+
+    async def run():
+        with closing(Store(path)) as db:
+            worker = Worker(db, api, tg, cfg)
+            await check(worker, 'low')
+            episode, level = db.proxy_balance_alert_state()
+            assert episode and level == 'low'
+            assert len(tg.messages) == 1
+            await check(worker, 'low')
+            assert len(tg.messages) == 1
+            await check(worker, 'exhausted')
+            assert db.proxy_balance_alert_state() == (episode, 'exhausted')
+            assert len(tg.messages) == 2
+            assert 'Трафик прокси исчерпан' in tg.messages[-1][1]
+            assert 'proxy_balance_exhausted' not in tg.messages[-1][1]
+
+        # Restart both the worker and the actual on-disk store.
+        with closing(Store(path)) as db:
+            worker = Worker(db, api, tg, cfg)
+            for state in ('exhausted', 'exhausted', 'error', 'none', 'low', 'exhausted'):
+                await check(worker, state)
+            assert len(tg.messages) == 2
+            assert db.proxy_balance_alert_state() == (episode, 'exhausted')
+            await check(worker, 'ok')
+            assert db.proxy_balance_alert_state() == ('', '')
+            await check(worker, 'low')
+            await check(worker, 'exhausted')
+            assert len(tg.messages) == 4
+            assert db.proxy_balance_alert_state()[0] != episode
+
+    asyncio.run(run())
+
+
+def test_proxy_balance_alert_outbox_suppresses_old_and_obsolete_reminders(monkeypatch):
+    from cryptography.fernet import Fernet
+    from proxima_bot.notification_outbox import NotificationOutbox
+
+    clock = [100]
+    monkeypatch.setattr('proxima_bot.worker.time', SimpleNamespace(monotonic=lambda: clock[0]))
+    status = ['low']
+    api = FakeTokora()
+    cfg = Config('fake', 'fake', 99, dispatch_enabled=True)
+
+    async def call(method, path, **kwargs):
+        return {'hasPackage': True, 'status': status[0], 'remainingBytes': 500_000_000}
+
+    api.call = call
+
+    async def run():
+        with closing(Store(':memory:')) as db:
+            cipher = Fernet(Fernet.generate_key())
+            delivered = []
+
+            async def send(method, payload, **kwargs):
+                delivered.append(payload['text'])
+                return {'message_id': len(delivered)}
+
+            app = SimpleNamespace(db=db, cfg=cfg, tg=SimpleNamespace(call=send),
+                                  cabinets={'main': SimpleNamespace(app=SimpleNamespace(db=db))},
+                                  registry=SimpleNamespace(cipher=lambda: cipher, bind_message=lambda *args: None))
+            outbox = NotificationOutbox(app)
+            worker = Worker(db, api, FakeTelegram(), cfg)
+            worker.notification_workspace = 'main'
+            worker.notification_outbox = outbox
+
+            async def poll(state):
+                status[0] = state
+                clock[0] += 3600
+                await worker.check_proxy_balance()
+
+            async def deliver_pending():
+                for row in db.conn.execute("SELECT * FROM hub_notifications WHERE status='pending' ORDER BY id").fetchall():
+                    await outbox.deliver(row)
+
+            outbox.enqueue('worker:main:proxy_balance_exhausted::123', 99, 'operations',
+                           'Old diagnostic', text='old reminder', workspace='main')
+            await poll('low')
+            await poll('low')
+            await poll('exhausted')
+            await poll('exhausted')
+            await deliver_pending()
+            assert len(delivered) == 1 and 'исчерпан' in delivered[0]
+            assert outbox.delivery_summary() == {'superseded': 2, 'sent': 1}
+
+            # The outbox record is durable and a new worker does not enqueue it again.
+            restarted = Worker(db, api, FakeTelegram(), cfg)
+            restarted.notification_workspace = 'main'
+            restarted.notification_outbox = outbox
+            await restarted.check_proxy_balance()
+            assert db.conn.execute('SELECT count(*) FROM hub_notifications').fetchone()[0] == 3
+
+            await poll('ok')
+            await poll('exhausted')
+            # Recovery before delivery means the queued warning is no longer relevant.
+            await poll('ok')
+            await deliver_pending()
+            assert len(delivered) == 1
+            assert outbox.delivery_summary() == {'superseded': 3, 'sent': 1}
+
+    asyncio.run(run())
+
+
+
 def test_worker_defers_queued_task_when_requested_accounts_differ_from_assigned():
     from proxima_bot.db import QUEUED_POOL_CHANGE
 

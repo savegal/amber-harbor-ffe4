@@ -153,7 +153,22 @@ class NotificationOutbox:
             self.finish(row, "expired")
             return
         try:
-            is_likes_notice = row["event_key"].startswith("pl:")
+            event_key = row["event_key"]
+            parts = event_key.split(":")
+            if len(parts) == 4 and parts[0] == "proxy-balance":
+                _, workspace_id, episode, status = parts
+                cabinet = self.app.cabinets.get(workspace_id)
+                current_episode, notified = cabinet.app.db.proxy_balance_alert_state() if cabinet else ("", "")
+                if current_episode != episode or (status == "low" and notified == "exhausted"):
+                    self.finish(row, "superseded")
+                    return
+            # Do not deliver the old, periodically generated balance reminders
+            # left in the outbox from before state-based deduplication.
+            if (len(parts) == 5 and parts[0] == "worker" and not parts[3]
+                    and parts[2] in ("proxy_balance_low", "proxy_balance_exhausted")):
+                self.finish(row, "superseded")
+                return
+            is_likes_notice = event_key.startswith("pl:")
             if is_likes_notice:
                 user_row = self.app.db.user(uid) if hasattr(self.app, "db") else None
                 if user_row and user_row["blocked"]:

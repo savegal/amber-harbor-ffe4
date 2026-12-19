@@ -5,6 +5,7 @@ import logging
 import math
 import sqlite3
 import time
+import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 from urllib.parse import quote
@@ -125,12 +126,14 @@ class Worker:
             previous = json.loads(job.get('snapshot_json') or '{}') if job['state'] in TERMINAL_STATES else None
             self.report_task_error(job['task_id'],snapshot,previous)
 
-    async def alert(self, code:str,task_id:str='',detail:str='')->None:
+    async def alert(self, code:str,task_id:str='',detail:str='',*,event_key:str|None=None)->bool:
         timestamp=time.monotonic()
         key = (code, task_id)
-        if timestamp-self.warned.get(key,float('-inf'))<ALERT_REPEAT_SECONDS:return
-        self.warned[key]=timestamp
+        if event_key is None:
+            if timestamp-self.warned.get(key,float('-inf'))<ALERT_REPEAT_SECONDS:return False
+            self.warned[key]=timestamp
         text='<b>Диагностика</b>\nНужна проверка · <code>'+h(public_system_text(code)[:100])+'</code>'
+        headline='Диагностика заказа'
         if code=='reconcile_scope_unknown':
             text+='\n'+h(UNKNOWN_TASK_POOL)
         elif code.startswith('account_folder_mismatch'):
@@ -138,9 +141,11 @@ class Worker:
         elif code.startswith('no_active_accounts'):
             text+='\nУ трафера нет активных сессий для запуска заказа.'
         elif code=='proxy_balance_low':
-            text+='\nТрафик прокси заканчивается. Пополни пакет в кабинете.'
+            headline='Заканчивается трафик прокси'
+            text='<b>⚠️ Трафик прокси заканчивается</b>\nПроверь остаток общего пакета прокси.'
         elif code=='proxy_balance_exhausted':
-            text+='\nТрафик прокси исчерпан. Заказы не смогут выполняться до пополнения.'
+            headline='Трафик прокси исчерпан'
+            text='<b>⚠️ Трафик прокси исчерпан</b>\nЗаказы на общем пакете прокси требуют пополнения.'
         elif code=='missing_proxies':
             text+='\nНе хватает прокси для запуска. Проверь раздел прокси в /admin.'
         if detail:
@@ -150,14 +155,18 @@ class Worker:
         if outbox is not None:
             route = f"ws:adm-job:{self.notification_workspace}:{task_id}"
             markup = keyboard([("Открыть заказ", route, "primary")]) if task_id else None
-            outbox.enqueue(f"worker:{self.notification_workspace}:{code}:{task_id}:{now() // ALERT_REPEAT_SECONDS}",
-                           self.config.owner_id, "operations", "Диагностика заказа", text=soft_notice(text),
+            outbox.enqueue(event_key or f"worker:{self.notification_workspace}:{code}:{task_id}:{now() // ALERT_REPEAT_SECONDS}",
+                           self.config.owner_id, "operations", headline, text=soft_notice(text),
                            markup=markup, workspace=self.notification_workspace)
-            return
-        try:await asyncio.wait_for(self.tg.send(self.config.owner_id,soft_notice(text)),timeout=5)
+            return True
+        try:
+            await asyncio.wait_for(self.tg.send(self.config.owner_id,soft_notice(text)),timeout=5)
         except Exception:
-            self.warned[key]=time.monotonic()-ALERT_REPEAT_SECONDS+ALERT_RETRY_SECONDS
+            if event_key is None:
+                self.warned[key]=time.monotonic()-ALERT_REPEAT_SECONDS+ALERT_RETRY_SECONDS
             log.exception('Failed to deliver admin alert')
+            return False
+        return True
 
     async def check_proxy_balance(self)->None:
         if (not self.config.dispatch_enabled
@@ -176,13 +185,29 @@ class Worker:
         if not isinstance(data,dict) or data.get('hasPackage') is not True:
             return
         status=data.get('status')
+        remaining=data.get('remainingBytes')
+        episode, notified = self.store.proxy_balance_alert_state()
+        if status == 'ok':
+            # Rearm only after confirmed recovery, not on errors or a partial refill
+            # that still leaves the package in a low/exhausted state.
+            if episode and type(remaining) is int and remaining > 0:
+                self.store.set_proxy_balance_alert_state('')
+            return
         if status not in ('low','exhausted'):
             return
-        remaining=data.get('remainingBytes')
+        if notified == 'exhausted' or notified == status:
+            return
+        if not episode:
+            episode = uuid.uuid4().hex
+            # Persist the episode before sending so outbox retries reuse the same key.
+            self.store.set_proxy_balance_alert_state(episode)
         detail=''
         if type(remaining) is int and remaining>=0:
             detail=f'Осталось: {remaining/1_000_000_000:.2f} ГБ' if remaining>=1_000_000_000 else f'Осталось: {remaining/1_000_000:.1f} МБ'
-        await self.alert('proxy_balance_'+status,detail=detail)
+        workspace = getattr(self, 'notification_workspace', 'main')
+        if await self.alert('proxy_balance_'+status,detail=detail,
+                            event_key=f'proxy-balance:{workspace}:{episode}:{status}'):
+            self.store.set_proxy_balance_alert_state(episode,status)
 
     async def refresh(self)->None:
         timestamp = time.monotonic()
