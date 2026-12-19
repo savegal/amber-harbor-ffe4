@@ -6,6 +6,7 @@ so the upstream validates them and no undocumented wire field is invented.
 """
 from __future__ import annotations
 import asyncio
+from collections import Counter
 import json
 import re
 from urllib.parse import urlsplit, parse_qs
@@ -45,7 +46,7 @@ STRING_FIELDS={'commentMethod','replyMethod','telegram'}
 
 # Local admission limits for explicit task overrides.
 TASK_LIMITS={
-    'commentsPerVideo':100,'repliesPerVideo':200000,'repliesPerComment':100,'accountsPerVideo':100,
+    'commentsPerVideo':100,'repliesPerVideo':1000,'repliesPerComment':100,'accountsPerVideo':100,
     'videoCount':100,'workers':20,'fetchWorkers':20,'verifyWorkers':20,'verifyIntervalSeconds':3600,
     'verifyTimeoutSeconds':3600,'attemptsPerItem':10,'fetchCount':1000,'likesPerItem':100,
     'likeWorkers':20,'likeRetries':10,'accountDailyLimit':1000,'likesPerComment':100,'likesPerReply':100,
@@ -147,7 +148,7 @@ def _validate_options(data:dict)->dict:
         if v is None:continue
         if key in BOOLEANS and type(v) is not bool:raise ValueError(f'{key}: требуется true/false')
         if key in TASK_LIMITS:
-            upper=max(100000,TASK_LIMITS[key])
+            upper=TASK_LIMITS[key] if key=='repliesPerVideo' else max(100000,TASK_LIMITS[key])
             if type(v) is not int or not 0<=v<=upper:
                 raise ValueError(f'{key}: требуется целое 0–{upper}')
         if key=='delaySeconds' and (type(v) not in (int,float) or not 0<=v<=3600):raise ValueError('delaySeconds: 0–3600')
@@ -490,6 +491,14 @@ async def resolve_payload_targets(api,payload:dict)->dict:
             result['replyLinks'] = list(dict.fromkeys(':'.join(re.findall(r'[0-9]+',link)) for link in links))
         else:
             result['replyLinks'] = await resolve_reply_targets(api,links)
+        # The API takes one ceiling for all videos. Count distinct, resolved
+        # comment IDs per video, preserving any lower limit already confirmed.
+        settings=result.get('settings') or {}
+        per_comment=settings.get('repliesPerComment')
+        ceiling=settings.get('repliesPerVideo')
+        if type(per_comment) is int and type(ceiling) is int:
+            per_video=Counter(pair.split(':',1)[0] for pair in result['replyLinks'])
+            result['settings']={**settings,'repliesPerVideo':min(ceiling,max(per_video.values())*per_comment)}
     if 'likeLinks' in payload:
         result['likeLinks']=validate_like_links(payload['likeLinks'])
     if 'commentTargets' in payload:

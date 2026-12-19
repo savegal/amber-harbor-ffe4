@@ -103,8 +103,17 @@ def complete_order_form(mode:str,data:dict)->dict:
             options.update(commentsPerVideo=0,likesPerComment=0)
         if not replies:options.update(repliesPerVideo=0,repliesPerComment=0,likesPerReply=0)
         if not options.get('repliesPerComment'):options['likesPerReply']=0
-        planned=(options.get('commentsPerVideo',50) if comments else 10000)*options.get('repliesPerComment',0)
-        options['repliesPerVideo']=min(planned,volume_maximum(limits,'repliesPerVideo'))
+        # For replies to existing comments the number of targets can be
+        # unknown until launch. Only use a known count or the actual ceiling.
+        ceiling=volume_maximum(limits,'repliesPerVideo')
+        per_comment=options.get('repliesPerComment',0)
+        targets=None
+        if comments:targets=options['commentsPerVideo']
+        elif mode=='reply_links':targets=len(data.get('reply_links') or [])
+        elif mode=='keyword_reply':targets=options['fetchCount']
+        elif mode=='source_reply':targets=len(data.get('target_cids') or []) or data.get('target_count')
+        planned=targets*per_comment if type(targets) is int and targets>0 else ceiling
+        options['repliesPerVideo']=min(planned,ceiling) if per_comment else 0
         comment_likes=bool(options.get('likesPerComment',0)>0)
         reply_likes=bool(options.get('likesPerReply',0)>0)
         options.update(likeEnabled=comment_likes or reply_likes,likeComments=comment_likes,likeReplies=reply_likes)
@@ -165,7 +174,7 @@ VOLUME_KEYS={'commentsPerVideo','repliesPerComment','likesPerComment','likesPerR
 
 
 def field_presets(field:OrderField)->tuple[int,...]:
-    values={'commentsPerVideo':(25,50,75,100),'repliesPerComment':(0,2,3,5),
+    values={'commentsPerVideo':(25,50,75,100),'repliesPerComment':(0,2,3,5,15,20,30,40),
             'likesPerComment':(5,10,15,20),'likesPerReply':(5,10,15,20),
             'fetchCount':(10,25,50,100,1000)}.get(field.key,(1,10,100))
     result=tuple(n for n in values if field.minimum<=n<=field.maximum)
@@ -173,6 +182,14 @@ def field_presets(field:OrderField)->tuple[int,...]:
     if rule and field.maximum<rule.maximum and field.maximum not in result:
         result=(*result,field.maximum)
     return result
+
+
+def preset_rows(field:OrderField)->list[tuple[int,...]]:
+    values=field_presets(field)
+    if field.key=='repliesPerComment':
+        # Keep the larger choices together even when zero is unavailable.
+        return [row for row in (tuple(v for v in values if v<15),tuple(v for v in values if v>=15)) if row]
+    return [values] if values else []
 
 
 VOLUME_ALIASES={'комментарии':'commentsPerVideo','ответы':'repliesPerComment',

@@ -505,6 +505,57 @@ def test_order_volume_and_review_are_valid_native_rich_with_all_editors(mode):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('mode,prefix',[
+    ('publish','wiz'),('reply_links','wiz'),('keyword_reply','wiz'),('source_reply','source'),('publish','lt'),
+])
+@pytest.mark.parametrize('rich',[True,False])
+def test_reply_quantity_buttons_are_available_in_both_telegram_layouts(mode,prefix,rich):
+    async def run():
+        app=new_app()
+        try:
+            app.tg=TelegramTransport(rich)
+            data={'replies':['Ответ'],'options':{'repliesPerComment':20}}
+            if mode=='publish':data['comments']=['Текст']
+            await app.order_form_field(7,mode,data,'token',prefix=prefix)
+            payload=app.tg.calls[-1][1]
+            if rich:
+                actions=validate_rich(payload)
+                assert '✓ 20' in payload['rich_message']['html']
+                verb='pick_repliesPerComment_'
+            else:
+                assert prefix+':form_repliesPerComment:token' in keyboard_callbacks(payload)
+                await app.order_form_field(7,mode,{**data,'form_field':'repliesPerComment'},'token',prefix=prefix)
+                actions=keyboard_callbacks(app.tg.calls[-1][1])
+                verb='value_'
+            assert {f'{prefix}:{verb}{n}:token' for n in (2,3,5,15,20,30,40)}<=actions
+            assert (f'{prefix}:{verb}0:token' in actions)==(mode=='publish')
+        finally:app.db.close()
+    asyncio.run(run())
+
+
+def test_reply_presets_respect_cabinet_limit_and_persist_as_personal_default():
+    async def run():
+        app=new_app()
+        try:
+            app.db.set_order_volume_cap(99,'repliesPerComment',20)
+            await app.callback(7,{'data':'defaults:edit:repliesPerComment'})
+            keys=keyboard_callbacks({'reply_markup':app.tg.out[-1][2]})
+            assert 'defaults:set:repliesPerComment:20' in keys
+            assert 'defaults:set:repliesPerComment:30' not in keys
+            await app.callback(7,{'data':'defaults:set:repliesPerComment:20'})
+            await options(app,'reply_links')
+            assert app.saved_order_defaults(7)['repliesPerComment']==20
+            app.tg=TelegramTransport()
+            await app.show_wizard(7)
+            actions=validate_rich(app.tg.calls[-1][1])
+            assert not any('pick_repliesPerComment_40:' in key for key in actions)
+            pick=next(key for key in actions if 'pick_repliesPerComment_15:' in key)
+            await app.callback(7,{'data':pick})
+            assert app.db.draft(7)['data']['options']['repliesPerComment']==15
+        finally:app.db.close()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('rich', [True,False])
 def test_scheduled_order_keeps_launch_notice_and_actions_in_both_layouts(rich):
     async def run():

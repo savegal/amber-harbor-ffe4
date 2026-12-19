@@ -40,7 +40,7 @@ SCENARIOS = {
         'awemeIds': [VIDEO_ID], 'settings': {
             'fetchKeywords':['Тестовая фраза'],'fetchCount':100,'collectAll':False,
             'commentsPerVideo':0,
-            'repliesPerComment':3,'repliesPerVideo':30000,'likesPerComment':0,'likesPerReply':10,
+            'repliesPerComment':3,'repliesPerVideo':300,'likesPerComment':0,'likesPerReply':10,
             'uniqueText':False,'delaySeconds':1.5,
             'likeEnabled':True,'likeComments':False,'likeReplies':True,
         },

@@ -56,7 +56,7 @@ from .order_templates import (LocalTemplatesMixin, MEDIA_TEMPLATE_MODES, TEMPLAT
     template_matches, template_order_values, template_texts, task_order_mode,
                               template_input_steps, template_values, template_mode)
 from .order_form import (order_fields, field_value, field_text, parse_field, set_field,
-                         complete_order_form, form_rows, edit_order_form, VOLUME_KEYS, field_presets, parse_volume_message,
+                         complete_order_form, form_rows, edit_order_form, VOLUME_KEYS, preset_rows, parse_volume_message,
                          publication_blocks, reply_quantity, volume_example)
 from .order_limits import FORM_LIMITS, VOLUME_RULES, default_fetch_count, fetch_quick_rows, volume_maximum
 from .media_order_form import MediaOrderFormMixin
@@ -1164,9 +1164,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         title='↪ Ответы на собранное' if mode=='source_reply' else MODE_SYMBOLS[mode]+' '+MODES[mode][0]
         if field:
             current=field_value(field,data)
-            buttons=[(str(n),route('value_'+str(n)),'primary' if n==current else None)
-                     for n in field_presets(field)]
-            rows=[buttons[i:i+4] for i in range(0,len(buttons),4)]
+            rows=[[(str(n),route('value_'+str(n)),'primary' if n==current else None) for n in row[i:i+4]]
+                  for row in preset_rows(field) for i in range(0,len(row),4)]
             rows.append([('↶ К объёму заказа',route('form_back'),None)])
             callouts=[]
             if field.hint:
@@ -1226,12 +1225,13 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 label=({'commentsPerVideo':'На каждое видео','repliesPerComment':'На каждый комментарий',
                         'likesPerComment':'Лайков каждому','likesPerReply':'Лайков каждому'}.get(item.key,item.label) if short else item.label)
                 html+='<p>'+h(label)+' · <b>'+h(value)+'</b></p>'
-                choices=[]
-                if not item.boolean:
-                    for n in field_presets(item):
-                        choices.append((f'✓ {n}' if n==current else str(n),route(f'pick_{item.key}_{n}'),'primary' if n==current else None))
-                choices.append(('Переключить' if item.boolean else 'Своё',route('form_'+item.key),'link'))
-                html+=button_row(*choices)
+                groups=[] if item.boolean else preset_rows(item)
+                for index,group in enumerate(groups or [()]):
+                    choices=[(f'✓ {n}' if n==current else str(n),route(f'pick_{item.key}_{n}'),
+                              'primary' if n==current else None) for n in group]
+                    if index==0:
+                        choices.append(('Переключить' if item.boolean else 'Своё',route('form_'+item.key),'link'))
+                    html+=button_row(*choices)
             return html
         if mode=='publish':
             main=[f for f in primary if f.key in ('commentsPerVideo','likesPerComment')]
@@ -1683,6 +1683,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             entries.append(('Лайков по плану','до '+number(len(data.get('like_links',[]))*data['likes'])))
         if mode=='reply_links':
             entries.append(('Ответов по плану','до '+number(len(data.get('reply_links',[]))*reply_quantity(data))))
+        if replies and reply_quantity(data)>0 and not comments:
+            entries.append((ORDER_LIMIT_LABELS['repliesPerVideo'],'до '+number(settings['repliesPerVideo'])))
         if mode=='keyword_reply':
             entries.append(('Кому отвечать','Только под комментариями с совпадением по фразам'))
         if mode=='fetch':
@@ -4531,6 +4533,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             rows.append(('Запрошено комментариев',target_count))
         rows.append(('Комментариев для ответов',len(selected)))
         plan_rejected=False
+        video_count=None
         try:
             plan=await self.api.call('POST','/v1/tasks/'+pth_id(src['upstream_id'])+'/reply-plan',
                                      payload={'targetIds':selected,'withPhotos':with_photo},retries=0)
@@ -4539,7 +4542,9 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             if not plan_rejected:rows.append(('План сервиса','Временно недоступен'))
         else:
             plan_rejected=type(plan.get('selected')) is int and plan['selected']!=len(selected)
-            if type(plan.get('videos')) is int:rows.append(('Видео в плане',plan['videos']))
+            if type(plan.get('videos')) is int and plan['videos']>0:
+                video_count=plan['videos']
+                rows.append(('Видео в плане',video_count))
         if plan_rejected:
             d['data'].pop('target_cids',None)
             d['data']['target_ids']=selected
@@ -4551,9 +4556,11 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         limit_min=task_execution_limit_seconds({'sourceJob':src['upstream_id'],'targetIds':selected})//60
         per_video_cap=volume_maximum(d['data'].get(FORM_LIMITS,{}),'repliesPerVideo')
         replies_per_comment=(d['data'].get('options') or {}).get('repliesPerComment') or 0
-        rows.append(('Ответов по плану','до '+number(len(selected)*replies_per_comment)))
-        self.add_image_volume_notes(rows,selected_photos,{'replies':len(selected)*replies_per_comment})
-        if len(selected)*replies_per_comment>per_video_cap:
+        requested=len(selected)*replies_per_comment
+        planned=min(requested,video_count*per_video_cap) if video_count else requested
+        rows.append(('Ответов по плану','до '+number(planned)))
+        self.add_image_volume_notes(rows,selected_photos,{'replies':planned})
+        if requested>per_video_cap:
             rows.append(('Лимит ответов на видео',number(per_video_cap)))
         launch=order_launch(None,self.cfg.timezone_name,paused=not self.dispatch_active())
         callouts=[]

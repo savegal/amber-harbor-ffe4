@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from .db import PUBLICATION_TASK_KINDS, QUEUED_POOL_CHANGE, TERMINAL_STATES, now, snapshot_preparing, snapshot_publication_started, task_execution_limit_seconds
 from .api import task_finish_pending
+from .catalog import TASK_LIMITS
 from .proxy_traffic import PROXY_SOURCE_LABELS, proxy_amount, proxy_measurement
 from .order_quality import LOW_QUALITY_HINT, PUBLICATION_KINDS, low_publication_rate
 from .order_limits import LIMITS_HOLD
@@ -189,6 +190,7 @@ def table_html(title:str,items:list[tuple[str,Any]],caption:str='')->tuple[str,s
 
 
 ERROR_LABELS={
+    'invalid_request':'Сервис отклонил параметры заказа. Проверь объём и настройки.',
     'proxy_budget_exhausted':'Заказ приостановлен. Время на паузе не входит в лимит выполнения. После пополнения бот попробует продолжить заказ.',
     'personal_proxy_activating':'Трафик ждёт активации. Бот перепроверит остаток автоматически.',
     'personal_proxy_required':'Заказ ждёт рабочие личные прокси. Открой «Прокси», чтобы посмотреть статус проверки.',
@@ -610,7 +612,8 @@ def publication_card_rows(task:dict)->list[tuple[str,str,str]]:
     if task.get('kind') not in ('publish','keyword_reply') or account_launch_rejected(task):return []
     snapshot=json.loads(task.get('snapshot_json') or '{}')
     payload=json.loads(task.get('payload_json') or '{}')
-    settings={**(payload.get('settings') or {}),**(snapshot.get('settings') or {})}
+    launch=json.loads(task.get('launch_payload_json') or '{}')
+    settings={**(payload.get('settings') or {}),**(launch.get('settings') or {}),**(snapshot.get('settings') or {})}
     videos=[video for video in snapshot.get('awemes') or [] if isinstance(video,dict)]
     rows=[]
     for field,label,target in (('comments','Комментарии','commentsPerVideo'),('replies','Ответы','repliesPerVideo')):
@@ -672,7 +675,14 @@ def task_notices(t:dict,queue_paused:bool)->list[str]:
         limit=minutes_label(max(1,limit_sec//60))
         notices.append(f'Достигнут лимит выполнения ({limit}).')
     if t.get('error_code'):
-        if account_launch_rejected(t):
+        payload=json.loads(t.get('launch_payload_json') or t.get('payload_json') or '{}')
+        requested=(payload.get('settings') or {}).get('repliesPerVideo')
+        maximum=TASK_LIMITS['repliesPerVideo']
+        if (t.get('state')=='failed' and t['error_code'] in ('invalid_request','task_limits')
+                and type(requested) is int and requested>maximum):
+            notices.append(f'Запрошено {number(requested)} ответов на видео. Допустимо до {number(maximum)}. '
+                           'Создай новый заказ с исправленным объёмом.')
+        elif account_launch_rejected(t):
             notices.append('Пул аккаунтов не прошёл проверку запуска. Выполнение не началось. '
                            'Проверь сессии. Повтор возможен только с подтверждением.')
         elif t['error_code']=='proxy_budget_exhausted' and t.get('state')=='running':
@@ -684,6 +694,21 @@ def task_notices(t:dict,queue_paused:bool)->list[str]:
     return notices
 
 
+def task_target_summary(t:dict,video_count:int)->str:
+    # Short comment links can reference the same video. Their count is
+    # known immediately, but the video count is only reliable after resolution.
+    parts=[]
+    if t.get('kind')=='publish':
+        payload=json.loads(t.get('payload_json') or '{}')
+        links=payload.get('replyLinks')
+        if links and not payload.get('sourceJob'):
+            parts.append('Ссылок на комментарии · <b>'+number(len(links))+'</b>')
+            if not t.get('launch_payload_json') and not t.get('upstream_id'):
+                video_count=0
+    if video_count:parts.append('Видео · <b>'+number(video_count)+'</b>')
+    return ' · '.join(parts)
+
+
 def task_view(t:dict,*,timezone_name:str='Asia/Jerusalem',queue_paused:bool=False,
               compact:bool=False,video_count:int=0)->str:
     body=f'<b>▣ {h(t["display_name"])}</b>\n<b>{h(task_status(t))}</b>\n'
@@ -693,7 +718,7 @@ def task_view(t:dict,*,timezone_name:str='Asia/Jerusalem',queue_paused:bool=Fals
         body+='\n<b>Запланировано</b> · '+h(date_from_unix(fire_at,timezone_name))+'\n'
     if banner:=task_execution_phase_banner(t):body+='\n<b>'+h(banner)+'</b>\n'
     rows=task_metrics(t,queue_paused=queue_paused)
-    if video_count:body+='\nВидео · <b>'+number(video_count)+'</b>\n'
+    if targets:=task_target_summary(t,video_count):body+='\n'+targets+'\n'
     if compact and (traffic:=dict(rows).get('Прокси-трафик')):
         body+='\nПрокси-трафик · <b>'+h(traffic)+'</b>\n'
         rows=[(label,value) for label,value in rows if label!='Прокси-трафик']
@@ -706,7 +731,7 @@ def task_view(t:dict,*,timezone_name:str='Asia/Jerusalem',queue_paused:bool=Fals
     publication_text=''
     if publications:
         publication_text=('\n\n<b>Публикации</b>'+''.join(
-            f'\n{h(label)} · подтверждено <b>{confirmed}</b> · цель на видео {goal}'
+            f'\n{h(label)} · подтверждено <b>{confirmed}</b> · лимит на видео {goal}'
             for label,confirmed,goal in publications)+'\nСчётчик обработанных действий включает попытки отправки.')
     if not compact or t['state']!='queued':body+=publication_text
     if compact:
@@ -740,13 +765,13 @@ def task_rich(t:dict,details:tuple[tuple[str,Any],...]=(),*,timezone_name:str='A
     if fire_at:=t.get('fire_at'):
         head+='<p><b>Запланировано</b> · '+rich_time(fire_at,date_from_unix(fire_at,timezone_name))+'</p>'
     if banner:=task_execution_phase_banner(t):head+='<p><b>'+h(banner)+'</b></p>'
-    if video_count:head+='<p>Видео · <b>'+number(video_count)+'</b></p>'
+    if targets:=task_target_summary(t,video_count):head+='<p>'+targets+'</p>'
     rows=[*task_metrics(t,queue_paused=queue_paused),*details]
     if compact and (traffic:=dict(rows).get('Прокси-трафик')):
         head+='<p>Прокси-трафик · <b>'+h(traffic)+'</b></p>'
         rows=[(label,value) for label,value in rows if label!='Прокси-трафик']
     publications=publication_card_rows(t)
-    publication_html='<h3>Публикации</h3>'+rich_table(('Тип','Подтверждено','Цель на видео'),publications) if publications else ''
+    publication_html='<h3>Публикации</h3>'+rich_table(('Тип','Подтверждено','Лимит на видео'),publications) if publications else ''
     metrics=rich_table(('Показатель','Значение'),rows) if rows else ''
     if not compact or t['state']!='queued':head+=publication_html
     if compact:

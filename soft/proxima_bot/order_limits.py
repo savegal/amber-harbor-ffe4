@@ -36,7 +36,9 @@ class OrderVolumeError(ValueError):
 
 
 def volume_maximum(limits:dict,key:str)->int:
-    return limits.get(key,VOLUME_RULES[key].maximum)
+    # Drafts may carry cabinet limits saved before an API limit changed.
+    maximum=VOLUME_RULES[key].maximum
+    return min(limits.get(key,maximum),maximum)
 
 
 def default_fetch_count(limits:dict)->int:

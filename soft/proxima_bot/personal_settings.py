@@ -1,7 +1,7 @@
 """Defaults for new orders, stored separately for each member of a cabinet."""
 from dataclasses import replace
 
-from .order_form import OrderField, field_text, order_fields, parse_field
+from .order_form import OrderField, field_text, order_fields, parse_field, preset_rows
 from .order_limits import fetch_quick_rows
 from .presentation import keyboard
 from .rich_ui import HOME_BACK, screen
@@ -109,6 +109,9 @@ class PersonalSettingsMixin:
         value=self.order_default_text(field,current)
         choices=[[(str(n),f'defaults:set:{key}:{n}',None) for n in row]
                  for row in fetch_quick_rows(limits)] if key=='fetch_count' else []
+        if key=='repliesPerComment':
+            choices=[[(str(n),f'defaults:set:{key}:{n}','primary' if n==current else None)
+                      for n in row] for row in preset_rows(field)]
         hint=(('Выбери кнопку или введи' if choices else 'Введи')+f' число от {field.minimum} до {field.maximum}.')
         rich,plain=screen(label,[('Сейчас',value)],caption=error or hint)
         await self.tg.rich(uid,rich,plain,keyboard(*choices,[('↶ Назад','defaults:group:'+GROUP_BY_FIELD[key],None)]))

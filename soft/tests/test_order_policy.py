@@ -133,7 +133,7 @@ def test_new_publication_defaults_presets_and_fixed_hidden_settings():
                 'likesPerComment': 15, 'likesPerReply': 10,
             }
             assert field_presets(fields[0]) == (25, 50, 75, 100)
-            assert field_presets(fields[1]) == (0, 2, 3, 5)
+            assert field_presets(fields[1]) == (0, 2, 3, 5, 15, 20, 30, 40)
             assert field_presets(fields[2]) == (5, 10, 15, 20)
             await click(app, 'wiz:quick:')
             await click(app, 'wiz:submit:')

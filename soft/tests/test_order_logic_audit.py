@@ -79,7 +79,7 @@ def test_publication_with_replies_only_has_a_real_reply_budget_and_honest_foreca
             await click(app, 'wiz:submit:')
             payload = json.loads(app.db.recent_tasks(7)[0]['payload_json'])
             assert payload['settings']['commentsPerVideo'] == 0
-            assert payload['settings']['repliesPerVideo'] == 30000
+            assert payload['settings']['repliesPerVideo'] == 1000
             assert payload['settings']['repliesPerComment'] == 3
         finally:
             app.db.close()
