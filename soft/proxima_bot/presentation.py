@@ -338,7 +338,8 @@ def task_has_replies(task:dict)->bool:
         return False
     payload=json.loads(task.get('payload_json') or '{}')
     assets=payload.get('assets') or {}
-    if assets.get('replyTexts') or any(payload.get(key) for key in ('replyLinks','sourceJob','replyId')):
+    if (assets.get('replyTexts') or assets.get('replyPhotoIds') or (payload.get('orderPhotos') or {}).get('replies')
+            or any(payload.get(key) for key in ('replyLinks','sourceJob','replyId'))):
         return True
     snapshot=json.loads(task.get('snapshot_json') or '{}')
     if any(snapshot.get(key) for key in ('replyLinks','sourceJob','replyByKeywords')):

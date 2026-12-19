@@ -134,7 +134,7 @@ def test_new_publication_defaults_presets_and_fixed_hidden_settings():
             }
             assert field_presets(fields[0]) == (25, 50, 75, 100)
             assert field_presets(fields[1]) == (0, 2, 3, 5, 15, 20, 30, 40)
-            assert field_presets(fields[2]) == (5, 10, 15, 20)
+            assert field_presets(fields[2]) == field_presets(fields[3]) == (0, 5, 10, 15, 20)
             await click(app, 'wiz:quick:')
             await click(app, 'wiz:submit:')
             settings = json.loads(app.db.recent_tasks(7)[0]['payload_json'])['settings']

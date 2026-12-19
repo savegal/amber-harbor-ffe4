@@ -945,7 +945,8 @@ def test_full_worker_clickthrough_no_leaks_and_leave_for_home(subscription):
         await app.handle({'update_id': 3, 'message': {'message_id': 3, 'chat': {'id': worker, 'type': 'private'}, 'from': {'id': worker}, 'text': '5'}})
         assert 'От 10 до' in app.tg.out[-1][1] or 'от 10 до' in app.tg.out[-1][1].lower()
         await app.callback(worker, {'data': 'pl:buy:100'})
-        assert 'Crypto Bot' in app.tg.out[-1][1] and any(cb.startswith('https://t.me/CryptoBot') for _, cb in buttons_of(app))
+        assert 'Crypto Bot' not in app.tg.out[-1][1] and 'USDT' in app.tg.out[-1][1]
+        assert any('Оплатить в USDT' in label and cb.startswith('https://t.me/CryptoBot') for label, cb in buttons_of(app))
         inv_id = int(cb_matching(app, 'pl:invchk:').split(':')[-1])
         cp.invoices[app.likes_store.get_topup(inv_id)['external_invoice_id']].update({
             'status': 'paid', 'paid_asset': 'USDT', 'paid_amount': '1.05',

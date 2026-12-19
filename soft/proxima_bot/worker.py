@@ -244,7 +244,8 @@ class Worker:
                         or (budget and hold and hold['since'] and job['error_code']==PROXY_BUDGET_HOLD)):
                     raise
                 result={'id':job['upstream_id'],'state':job['state']}
-            if result.get('id')!=job['upstream_id']:raise ApiError('invalid_response')
+            if result.get('id')!=job['upstream_id'] or result.get('kind',job['kind'])!=job['kind']:
+                raise ApiError('invalid_response')
             state=snapshot_state(result,job['state'])
             if deadline and hold and hold['since'] and state=='paused' and job['state']!='paused':
                 deadline += max(0,now()-hold['since'])
@@ -645,7 +646,7 @@ class Worker:
             try:
                 payload = await upload_order_images(self.tokora,self.tg,payload,db=self.store,task_id=task_id)
             except ApiError as exc:
-                if exc.status in (400,404):
+                if exc.status in (400,404,413,415,422) or exc.code in ('invalid_media','media_too_large'):
                     self.store.transition(task_id,'failed',error_code='invalid_photo',expected_state=previous)
                 else:
                     retry_at=now()+max(30,math.ceil(exc.retry_after))
@@ -694,6 +695,11 @@ class Worker:
             upstream_id=result.get('id')
             if not isinstance(upstream_id,str) or not VALID_ID.fullmatch(upstream_id):
                 raise ApiError('missing_response_id')
+            if (result.get('kind',payload['kind'])!=payload['kind']
+                    or result.get('name',payload['name'])!=payload['name']):
+                # A mismatched success may still have created our task. Reconcile
+                # by the persisted request and never bind a different order.
+                raise ApiError('invalid_response')
             state=snapshot_state(result) or 'running'
             if self.store.transition(task_id,state,upstream_id=upstream_id,snapshot=result,
                                      error_code='execution_failed' if state=='failed' else '',expected_state='starting',summary_only=True):
@@ -960,7 +966,9 @@ class Worker:
         # Recheck readiness on the next attempt, while preserving ambiguous replays.
         self.store.transition(task_id,state,error_code=error,expected_state='starting',
                               clear_launch_payload=previous=='queued' and state=='queued')
-        if delay:self.next_dispatch_at=time.monotonic()+delay
+        if error=='missing_proxies' and state=='queued':
+            self.store.defer_launch(task_id,state,error,now()+math.ceil(delay),{})
+        elif delay:self.next_dispatch_at=time.monotonic()+delay
         if alert:await self.alert(alert,task_id)
 
     async def reject_account_pool(self,task_id:str,previous:str,exc:ApiError,*,health:dict[str,int]|None=None)->None:

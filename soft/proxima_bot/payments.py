@@ -383,7 +383,7 @@ class PaymentsMixin:
         pending=self.pending_invoice(uid,product)
         rows=[]
         if pending:
-            rich,plain=screen('Счёт xRocket',[('К оплате',pending['amount']+' USDT'),
+            rich,plain=screen('Счёт Proxima',[('К оплате',pending['amount']+' USDT'),
                 invoice_item(pending)],subtitle='У тебя уже есть открытый счёт.')
             invoice_ref=':'+pending['client_id']
             rows.append([('Открыть счёт',prefix+':invoice'+invoice_ref,'primary'),
@@ -405,7 +405,7 @@ class PaymentsMixin:
             else:
                 rich,plain=screen(FLASH_STORE_TITLE,subtitle=self.flash_checkout_problem(uid) or 'Новые покупки сейчас недоступны.')
         elif enabled and prices and self.payment_client():
-            rich,plain=screen('Оплата доступа',subtitle='Выбери срок подписки. Оплата в USDT через xRocket.')
+            rich,plain=screen('Оплата доступа',subtitle='Выбери срок подписки. Оплата в USDT.')
             rows=[[(f'{plan_term(days)} · {amount} USDT',f'pay:new:{days}',None)] for days,amount in prices.items()]
         else:
             rich,plain=screen('Оплата доступа',subtitle='Чтобы получить или продлить доступ, обратись к владельцу.')
@@ -790,7 +790,7 @@ class PaymentsMixin:
                             [('↶ Оплата',prefix,None),('Мои покупки','flash:mine:0',None)] if budget
                             else [('↶ Оплата',prefix,None)])
             if invoice and state=='active':
-                markup['inline_keyboard'].insert(0,[{'text':'Оплатить в xRocket','url':invoice_link(invoice,testnet=client.testnet),'style':'success'}])
+                markup['inline_keyboard'].insert(0,[{'text':'Оплатить в USDT','url':invoice_link(invoice,testnet=client.testnet),'style':'success'}])
                 caption={
                     'proxy':'Трафик зачислится после подтверждения оплаты.',
                     FLASH_STORE_PRODUCT:'После оплаты начнём подготовку прокси и сообщим, когда они будут готовы.',
@@ -798,7 +798,7 @@ class PaymentsMixin:
                 }[product]
             else:
                 caption='Обнови счёт через несколько секунд, чтобы проверить статус.'
-            rich,plain=screen('Счёт xRocket',[('К оплате',row['amount']+' USDT'),invoice_item(row)],caption=caption)
+            rich,plain=screen('Счёт Proxima',[('К оплате',row['amount']+' USDT'),invoice_item(row)],caption=caption)
             await self.tg.rich(uid,rich,plain,markup)
         except PaymentError:
             await self.say(uid,'Сейчас не удалось сверить счёт. Попробуй ещё раз через минуту.',

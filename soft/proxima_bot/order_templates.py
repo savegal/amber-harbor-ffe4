@@ -12,6 +12,7 @@ from .catalog import (
     video_search_terms, edit_video_search_terms,
 )
 from .brand import soft_notice
+from .message_privacy import neutral_text
 from .presentation import h, keyboard, pagination, table_html
 from .order_form import (order_fields, form_rows, parse_field, set_field, complete_order_form, edit_order_form, parse_volume_message)
 from .order_limits import FORM_LIMITS, fetch_quick_rows, volume_maximum
@@ -58,7 +59,8 @@ FIELD_LABELS={
     'hashtags':'Хештеги','per_account':'Публикаций на аккаунт','media_options':'Настройки публикации',
 }
 TRANSIENT_FIELDS={'wizard_token','fire_at','review_account_ids','review_account_folder','review_edit','template_steps','form_field','form_template','form_more','_return_draft','auto_name','approved_template','collected_targets_truncated',FORM_LIMITS,
-                  'confirmed_image_files','personal_photo_targets','personal_image_ids','order_image_files','images_only','order_photos','retry_order_id'}
+                  'confirmed_image_files','personal_photo_targets','personal_image_ids','order_image_files','images_only','order_photos','retry_order_id',
+                  'filtered_ids','target_cids','target_ids','target_links','source_task','collection_filter','like_links_input'}
 
 
 def template_fields(mode:str)->tuple[str,...]:
@@ -97,9 +99,10 @@ def template_values(item:dict)->dict:
             if source in assets:values[target]=assets[source]
         if mode=='keyword_reply':
             values['keywords']=options.pop('fetchKeywords',[])
-        if mode=='fetch' and 'fetchKeywords' in options:
-            values['fetch_keywords']=options.pop('fetchKeywords')
-        if job.get('usePhoto'):
+        if mode=='fetch':
+            values['fetch_keywords']=options.pop('fetchKeywords',[])
+            values['custom_fetch_count']=type(options.get('fetchCount')) is int and not options.get('collectAll')
+        if job.get('usePhoto') and not job.get('orderPhotos'):
             comments=not job.get('disableCommentPhotos',False)
             replies=not job.get('disableReplyPhotos',False)
             values['photo_mode']='both' if comments and replies else 'comments' if comments else 'replies'
@@ -340,6 +343,9 @@ class LocalTemplatesMixin:
             if preview and len(lines)>2:shown.append(f'Ещё {len(lines)-2} в файле')
             sections.append(FIELD_LABELS[field]+'\n'+('\n'.join(shown) or '—'))
         return '\n\n'.join(sections)+'\n'
+
+    def template_download(self,uid:int,text:str)->bytes:
+        return (text if self.owner(uid) else neutral_text(text,material=True)).encode('utf-8')
 
     @staticmethod
     def template_text_preview(rich:str,plain:str,values:dict,*,opened:bool=False)->tuple[str,str]:
@@ -652,6 +658,8 @@ class LocalTemplatesMixin:
                 values[field]=count
                 values['custom_fetch_count']=count not in (100,1000)
             elif field in ('likes','per_account'):
+                if not text.strip().isascii() or not text.strip().isdecimal() or len(text.strip())>3:
+                    raise ValueError('Укажи целое число от 1 до 100.')
                 amount=int(text.strip())
                 if not 1<=amount<=100:raise ValueError('Укажи целое число от 1 до 100.')
                 values[field]=amount
@@ -805,7 +813,8 @@ class LocalTemplatesMixin:
             if route=='tpl_text_pending' or not item['approved_revision']:
                 item=self.db.template_review(uid,tid)
             if item:
-                await self.tg.attachment(uid,self.template_text_document(template_values(item)).encode(),
+                content=self.template_download(uid,self.template_text_document(template_values(item)))
+                await self.tg.attachment(uid,content,
                                          'template-'+tid+'.txt','Тексты шаблона')
             return True
         if action.startswith('mtpl:'):
@@ -936,7 +945,7 @@ class LocalTemplatesMixin:
         elif verb=='keep' and step in values:
             await self.next_template_field(uid,data,step)
         elif verb=='download' and step in ('comments','replies') and values.get(step):
-            content=('\n'.join(values[step])+'\n').encode()
+            content=self.template_download(uid,'\n'.join(values[step])+'\n')
             await self.tg.attachment(uid,content,step+'.txt',FIELD_LABELS[step])
         elif verb in ('append','replace') and step in ('comments','replies') and values.get(step):
             data.update(append_texts=step if verb=='append' else None,token=token_hex(6))

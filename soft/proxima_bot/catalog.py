@@ -115,7 +115,15 @@ def validate_targets(items:list[str])->list[str]:
             not isinstance(x,str) or len(x)>450 or not (VALID_LONG_ID.fullmatch(x) or is_tiktok_url(x))
             for x in items):
         raise ValueError('Разрешены ссылки TikTok или числовые ID видео.')
+    for index,target in enumerate(items,1):
+        if not VALID_LONG_ID.fullmatch(target) and is_profile_or_home(target):
+            raise ValueError(f'Строка {index}. Нужна ссылка на конкретное видео или его ID.')
     return list(dict.fromkeys(items))
+
+
+def is_profile_or_home(link:str)->bool:
+    path=urlsplit(link).path.strip('/')
+    return not path or bool(re.fullmatch(r'@[^/]+',path))
 
 
 def parse_targets(text:str)->list[str]:
@@ -123,14 +131,7 @@ def parse_targets(text:str)->list[str]:
 
 
 def validate_username_targets(items: list[str]) -> list[str]:
-    targets = validate_targets(items)
-    for target in targets:
-        if VALID_LONG_ID.fullmatch(target):
-            continue
-        path = urlsplit(target).path.strip('/')
-        if not path or re.fullmatch(r'@[^/]+', path):
-            raise ValueError('Для сбора юзернеймов нужна ссылка на конкретное видео или его ID.')
-    return targets
+    return validate_targets(items)
 
 
 def parse_options(text:str)->dict:
@@ -217,9 +218,26 @@ def parse_comment_links(text:str,maximum:int=300)->list[str]:
     return validate_comment_links(limited_lines(text,maximum,700),maximum)
 
 
+def check_comment_url(link:str,index:int)->None:
+    if COMMENT_IDS.fullmatch(link):return
+    parts=link.rsplit(maxsplit=1)
+    url=urlsplit(parts[0])
+    if is_profile_or_home(parts[0]):
+        raise ValueError(f'Строка {index}. Нужна ссылка на комментарий, получена ссылка на профиль или главную страницу.')
+    if len(parts)==2:return
+    query=parse_qs(url.query,keep_blank_values=True)
+    ids=[value for key in ('comment_id','cid','reply_id') for value in query.get(key,())]
+    if ids and any(not VALID_LONG_ID.fullmatch(value) for value in ids):
+        raise ValueError(f'Строка {index}. Проверь ID комментария в ссылке.')
+    if not ids and re.search(r'/(?:video|photo)/[0-9]+/?$',url.path):
+        raise ValueError(f'Строка {index}. Нужна ссылка на комментарий или ссылка на видео с отдельным ID комментария.')
+
+
 def validate_like_links(items:list[str])->list[str]:
     targets=[]
-    for link in validate_comment_links(items):
+    validate_comment_links(items)
+    for index,link in enumerate(items,1):
+        check_comment_url(link,index)
         if COMMENT_IDS.fullmatch(link):
             targets.append(':'.join(re.findall(r'[0-9]+',link)))
             continue
@@ -229,11 +247,18 @@ def validate_like_links(items:list[str])->list[str]:
             video=VIDEO_ID.search(url.path)
             targets.append(f'{video.group(1)}:{parts[1]}' if video else link)
             continue
-        query=parse_qs(url.query)
-        if '/video/' in url.path and not any(query.get(key) for key in ('comment_id','cid','reply_id')):
-            raise ValueError('Нужна ссылка на комментарий или ссылка на видео с отдельным ID комментария.')
         targets.append(link)
     return list(dict.fromkeys(targets))
+
+
+def video_target(target:str)->str:
+    match=VIDEO_ID.search(urlsplit(target).path)
+    return match.group(1) if match else target
+
+
+def distinct_reply_links(links:list[str])->list[str]:
+    return list(dict.fromkeys(':'.join(re.findall(r'[0-9]+',link)) if COMMENT_IDS.fullmatch(link)
+                              else link for link in links))
 
 
 def validate_reply_links(lines:list[str])->list[str]:
@@ -250,6 +275,7 @@ def validate_reply_links(lines:list[str])->list[str]:
         if not (COMMENT_IDS.fullmatch(value) or is_tiktok_url(value)
                 or (len(parts)==2 and VALID_LONG_ID.fullmatch(parts[1]) and is_tiktok_url(parts[0]))):
             raise ValueError(f'Строка {index}: укажи ссылку TikTok или пару ID видео и комментария.')
+        check_comment_url(value,index)
         links.append(value)
     if not 1<=len(links)<=MAX_REPLY_LINKS:
         raise ValueError('Укажи от 1 до 300 непустых строк. Повторы тоже входят в лимит ввода.')
@@ -345,6 +371,8 @@ async def resolve_reply_targets(api,links:list[str])->list[str]:
                 message=diagnostic_value(item.get('message'),200)
                 if code or message:diagnostics.append({'line':line,'code':code,'message':message})
             continue
+        if 'duplicate' in item and type(item['duplicate']) is not bool:
+            raise ApiError('invalid_response')
         if item.get('duplicate') is True:
             continue
         value=item.get('value')
@@ -353,7 +381,7 @@ async def resolve_reply_targets(api,links:list[str])->list[str]:
         resolved.append(':'.join(re.findall(r'[0-9]+',value)))
     if errors:
         raise ReplyLinkResolutionError(errors,diagnostics)
-    if result.get('failed'):
+    if type(result.get('failed',0)) is not int or result.get('failed'):
         raise ApiError('invalid_response')
     if not resolved:
         raise ApiError('invalid_response')
@@ -393,7 +421,11 @@ async def read_collected_targets(api,source_id:str,view:str,sort:str)->tuple[lis
     items,total,truncated=result.get('items'),result.get('total'),result.get('truncated',False)
     if (not isinstance(items,list) or type(total) is not int or total<len(items) or type(truncated) is not bool):
         raise ApiError('invalid_response')
-    return validate_comment_targets(items),truncated or total>len(items)
+    targets=validate_comment_targets(items)
+    if (view=='comments' and any(item.get('parentId') for item in targets)
+            or view=='replies' and any(not item.get('parentId') for item in targets)):
+        raise ApiError('invalid_response')
+    return targets,truncated or total>len(items)
 
 
 async def collected_root_targets(api, source_id:str, count:int)->list[str]|None:
@@ -472,8 +504,8 @@ async def resolve_payload_targets(api,payload:dict)->dict:
     if payload.get('awemeIds'):
         ids=[]
         for target in validate_targets(payload['awemeIds']):
-            match=VIDEO_ID.search(urlsplit(target).path)
-            video_id=target if VALID_LONG_ID.fullmatch(target) else match.group(1) if match else await api.resolve(target)
+            value=video_target(target)
+            video_id=value if VALID_LONG_ID.fullmatch(value) else await api.resolve(value)
             if not isinstance(video_id,str) or not VALID_LONG_ID.fullmatch(video_id):
                 raise ValueError('Не удалось определить видео по ссылке.')
             if video_id not in ids:ids.append(video_id)
@@ -488,7 +520,7 @@ async def resolve_payload_targets(api,payload:dict)->dict:
     if 'replyLinks' in payload:
         links = validate_reply_links(payload['replyLinks'])
         if all(COMMENT_IDS.fullmatch(link) for link in links):
-            result['replyLinks'] = list(dict.fromkeys(':'.join(re.findall(r'[0-9]+',link)) for link in links))
+            result['replyLinks'] = distinct_reply_links(links)
         else:
             result['replyLinks'] = await resolve_reply_targets(api,links)
         # The API takes one ceiling for all videos. Count distinct, resolved
@@ -519,7 +551,7 @@ async def build_payload(api,mode:str,data:dict,account_ids:list[str],*,defer_res
     if mode in ('publish','reply_links','keyword_reply'):
         from .order_form import publication_blocks
         comments,replies=publication_blocks(mode,data)
-        assets['replyTexts']=(data.get('replies') or []) if replies else []
+        assets['replyTexts']=(data.get('replies') or []) if replies and options.get('repliesPerComment')!=0 else []
         if mode=='publish':
             assets['commentTexts']=(data.get('comments') or []) if comments else []
             if not assets['commentTexts'] and not assets['replyTexts'] and not data.get('order_photos'):
@@ -535,8 +567,8 @@ async def build_payload(api,mode:str,data:dict,account_ids:list[str],*,defer_res
         ids=[]
         targets = (validate_username_targets if mode=='usernames' else validate_targets)(data.get('videos'))
         for t in targets:
-            match=VIDEO_ID.search(urlsplit(t).path)
-            vid=t if VALID_LONG_ID.fullmatch(t) else (match.group(1) if match else t if defer_resolution else await api.resolve(t))
+            value=video_target(t)
+            vid=value if VALID_LONG_ID.fullmatch(value) or defer_resolution else await api.resolve(value)
             if vid not in ids:ids.append(vid)
         payload['awemeIds']=ids
         submitted_targets['awemeIds']=targets

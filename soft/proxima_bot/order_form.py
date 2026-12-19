@@ -61,6 +61,9 @@ def order_fields(mode:str,data:dict)->list[OrderField]:
 def field_value(field:OrderField,data:dict):
     values=data.get('warm_json' if field.warm else 'options') or {}
     current=values.get(field.key)
+    # A template can carry zero from a block that was disabled when saved.
+    if field.key=='commentsPerVideo' and current==0 and 'comments' in image_placements('publish',data):
+        return 1
     if field.key in data.get(FORM_LIMITS,{}) and type(current) is int:
         return min(current,field.maximum)
     return field.default if current is None else current
@@ -175,7 +178,7 @@ VOLUME_KEYS={'commentsPerVideo','repliesPerComment','likesPerComment','likesPerR
 
 def field_presets(field:OrderField)->tuple[int,...]:
     values={'commentsPerVideo':(25,50,75,100),'repliesPerComment':(0,2,3,5,15,20,30,40),
-            'likesPerComment':(5,10,15,20),'likesPerReply':(5,10,15,20),
+            'likesPerComment':(0,5,10,15,20),'likesPerReply':(0,5,10,15,20),
             'fetchCount':(10,25,50,100,1000)}.get(field.key,(1,10,100))
     result=tuple(n for n in values if field.minimum<=n<=field.maximum)
     rule=VOLUME_RULES.get(field.key)

@@ -50,14 +50,16 @@ async def pay_for_budget_proxies(app):
     await app.input_draft(99, '8,50')
     await app.callback(99, {'data':'flash:toggle:1'})
     await app.callback(7, {'data':'pay:budget'})
-    assert 'Недорогие прокси · Flash' in app.tg.out[-1][1]
+    assert 'Недорогие прокси · Proxima' in app.tg.out[-1][1]
+    assert 'Flash' not in app.tg.out[-1][1]
     await app.callback(7, {'data':button_callback(app, 'pay:budget:offer:')})
     assert not app.pending_invoice(7,FLASH_STORE_PRODUCT)
     await app.callback(7, {'data':button_callback(app, 'pay:budget:buy:')})
     invoice = app.pending_invoice(7, FLASH_STORE_PRODUCT)
     assert invoice['amount']=='8.5' and invoice['proxy_bytes']==5*GB
     assert app.proxy_store_controls(7)[0]==('Открыть счёт за прокси','pay:budget','primary')
-    assert 'Оплатить в xRocket' in str(app.tg.out[-1][2])
+    assert 'Оплатить в USDT' in str(app.tg.out[-1][2])
+    assert 'xRocket' not in app.tg.out[-1][1]
     rocket.paid = True
     check = 'pay:budget:check:'+invoice['client_id']
     assert check in str(app.tg.out[-1][2])

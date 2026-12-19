@@ -44,15 +44,15 @@ def test_workspace_proxy_summary_distinguishes_flash_activation_from_exhaustion(
 
             managed.balances[plan] = (now()+60, FlashUsage('plan', 'Flash', 0, 0, 0, 1_000_000_000))
             pending = await server._workspace_proxy_summary(cabinet, MEMBER)
-            assert pending == {'state': 'warning', 'text': 'Flash · 1 ГБ ждёт активации'}
+            assert pending == {'state': 'warning', 'text': 'Личные прокси · 1 ГБ ждёт активации'}
 
             managed.balances[plan] = (now()+60, FlashUsage('plan', 'Flash', 0, 340_000_000, 340_000_000, 1_000_000_000))
             partial = await server._workspace_proxy_summary(cabinet, MEMBER)
-            assert partial == {'state': 'warning', 'text': 'Flash · осталось 340 МБ · ждёт активации 1 ГБ'}
+            assert partial == {'state': 'warning', 'text': 'Личные прокси · осталось 340 МБ · ждёт активации 1 ГБ'}
 
             managed.balances[plan] = (now()+60, FlashUsage('plan', 'Flash', 1_000_000_000, 0, 1_000_000_000, 0))
             exhausted = await server._workspace_proxy_summary(cabinet, MEMBER)
-            assert exhausted == {'state': 'error', 'text': 'Flash · осталось 0 Б'}
+            assert exhausted == {'state': 'error', 'text': 'Личные прокси · осталось 0 Б'}
 
     asyncio.run(run())
 

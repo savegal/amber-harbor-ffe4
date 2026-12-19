@@ -1264,7 +1264,7 @@ class LikesStore:
             if not s['enabled']:
                 raise LikesStoreError('Новые пополнения Proxima Likes сейчас приостановлены.')
             if not s['cp_cred_rev']:
-                raise LikesStoreError('Оплата через Crypto Pay сейчас не настроена.')
+                raise LikesStoreError('Пополнение баланса Proxima Likes временно недоступно.')
             cred_rev = int(s['cp_cred_rev'])
             net = s['cp_network']
 

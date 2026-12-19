@@ -772,7 +772,7 @@ class LikesUI:
             rows.append(self._safe_expired_return(uid))
 
         subtitle = (
-            'Выбери, сколько рублей зачислить. Crypto Bot покажет сумму оплаты в USDT. '
+            'Выбери, сколько рублей зачислить. В счёте увидишь сумму к оплате в USDT. '
             'Если планируешь несколько заказов, удобнее пополнить баланс один раз.'
             if (active and can_pay) else 'Состояние твоего баланса Proxima Likes.'
         )
@@ -898,7 +898,7 @@ class LikesUI:
                     ('Сумма', rub),
                     ('Статус', TOPUP_STATE_LABELS.get(state, state)),
                 ], code_values=True)],
-                callouts=[_callout('Платёжный сервис ещё подтверждает счёт. Нажми «Проверить оплату» через несколько секунд.', prefix='ℹ️')],
+                callouts=[_callout('Готовим счёт. Нажми «Проверить оплату» через несколько секунд.', prefix='ℹ️')],
             )
             return await self.app.tg.rich(
                 uid, rich, plain,
@@ -913,16 +913,16 @@ class LikesUI:
         )
         if row['bot_invoice_url']:
             markup['inline_keyboard'].insert(
-                0, [{'text': '↗ Оплатить в Crypto Bot', 'url': row['bot_invoice_url'], 'style': 'success'}],
+                0, [{'text': '↗ Оплатить в USDT', 'url': row['bot_invoice_url'], 'style': 'success'}],
             )
         rich, plain = compose_screen(
             '💳 Счёт на пополнение',
             blocks=[_kv_section('Параметры оплаты', ('Поле', 'Значение'), [
                 ('К зачислению', rub),
-                ('Способ оплаты', 'USDT · Crypto Bot'),
+                ('Способ оплаты', 'USDT'),
                 ('Действует до', exp_local),
             ])],
-            callouts=[_callout(f'На баланс поступит {rub}. Оплата в USDT через Crypto Bot. Счёт действует до {exp_local}.', prefix='ℹ️')],
+            callouts=[_callout(f'На баланс поступит {rub}. Счёт действует до {exp_local}.', prefix='ℹ️')],
         )
         await self.app.tg.rich(uid, rich, plain, markup)
 
@@ -978,7 +978,7 @@ class LikesUI:
         ]
         pay_tbl = [
             ('Заказано', f'{number(int(order["quantity"]))} лайков'),
-            ('По данным сервиса', deliv_text),
+            ('Выполнено', deliv_text),
             ('Сумма заказа', rub_display(int(order['total_k']))),
             ('Возврат', refund_text),
         ]

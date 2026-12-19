@@ -387,11 +387,11 @@ class LikesService:
             raise
         except CryptoPayRejected as exc:
             self.store.mark_topup_creation_failed(int(row['id']), str(exc), self._resolve_tz_timestamp())
-            raise LikesStoreError('Платёжный сервис отклонил создание счёта. Попробуй другую сумму.') from None
+            raise LikesStoreError('Не удалось выставить счёт. Попробуй другую сумму.') from None
         except Exception as exc:
             self.store.mark_topup_creation_unknown(int(row['id']), redact_likes_text(str(exc)), self._resolve_tz_timestamp())
             self.wake()
-            raise LikesStoreError('Платёжный сервис не подтвердил создание счёта вовремя. Проверяем статус автоматически.') from None
+            raise LikesStoreError('Создание счёта ещё не подтверждено. Проверяем статус автоматически.') from None
         finally:
             self._active_topup_creations.discard(topup_id)
 
@@ -889,7 +889,8 @@ class LikesService:
             qty = int(p['quantity'])
             if st == 'completed':
                 deliv = p.get('delivered')
-                deliv_str = f'{deliv} (по данным сервиса)' if p.get('delivered_provenance') == 'reported' else f'{deliv} (оценка по статусу)'
+                deliv_str = ('—' if deliv is None else str(deliv) if p.get('delivered_provenance') in ('reported','owner_verified')
+                             else f'{deliv} (оценка по статусу)')
                 text = f'✅ <b>Заказ №{oid} завершён</b>\nProxima Likes · {user} · {qty} лайков. Доставлено: {h(deliv_str)}.'
             elif st == 'partial_settled':
                 deliv = p.get('delivered')

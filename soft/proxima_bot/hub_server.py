@@ -170,15 +170,15 @@ class HubHttpServer:
                 pass
             balances = [managed.balances.get(plan, (0, None)) for plan in plans]
             if any(expires <= now() or not usage or usage.remaining is None for expires, usage in balances):
-                return {'state': 'warning', 'text': 'Остаток Flash уточняется'}
+                return {'state': 'warning', 'text': 'Уточняем остаток личного трафика'}
             active = [usage for _, usage in balances if usage.status == 'active']
             if not active:
-                return {'state': 'warning', 'text': 'Нет активных пакетов Flash'}
+                return {'state': 'warning', 'text': 'Нет активных пакетов личного трафика'}
             remaining = sum(usage.remaining for usage in active)
-            label = 'Flash · осталось ' + format_proxy_bytes(remaining)
+            label = 'Личные прокси · осталось ' + format_proxy_bytes(remaining)
             queued = sum(usage.queued or 0 for usage in active)
             if queued and not remaining:
-                return {'state': 'warning', 'text': f'Flash · {format_proxy_bytes(queued)} ждёт активации'}
+                return {'state': 'warning', 'text': f'Личные прокси · {format_proxy_bytes(queued)} ждёт активации'}
             if queued:
                 label += f' · ждёт активации {format_proxy_bytes(queued)}'
         elif mode in ('shared', 'purchased'):

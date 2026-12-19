@@ -6,11 +6,17 @@ from urllib.parse import unquote, urlsplit
 
 
 ENGINE_REFERENCE = re.compile(
-    r"""(?:https?://)?(?:[\w-]+\.)*tokora\.(?:online|com|io|app|net)(?:[/?#][^\s<>"'\\]*)?"""
+    r"""(?:https?://)?(?:[\w-]+\.)*(?:tokora\.(?:online|com|io|app|net)|boost-project\.pro|flashproxy\.com|flash\.io|xrocket\.exchange|(?:testnet-)?pay\.crypt\.bot)(?:[/?#][^\s<>"'\\]*)?"""
     r"""|(?:https?://)?(?:t\.me|telegram\.me)/tokora[\w-]*(?:[/?#][^\s<>"'\\]*)?"""
     r'|(?:tg://resolve\?domain=|@|/)?tokor[au][\w-]*|т[оа]кор[\w-]*',
     re.IGNORECASE,
 )
+SERVICE_NAME = re.compile(
+    r'(?<!\w)@?(?:boost(?:[ -]likes)?|flash(?:[ -]?proxy)?|xrocket(?:[ -]pay)?|crypto[ -]?(?:pay|(?:testnet)?bot))(?!\w)',
+    re.I,
+)
+PAYMENT_HANDLE = re.compile(r'(?:t\.me/|telegram\.me/|tg://resolve\?domain=)(?:xrocket|crypto(?:testnet)?bot)\b',re.I)
+INVISIBLE = re.compile('[\u200b\u2060\ufeff\u00ad]')
 INTEGRATION_TERM = re.compile(r'(?<![^\W_])(?:open[\s_-]?api|api|апи|rest)(?![^\W_])', re.IGNORECASE)
 SERVICE_ROUTE = re.compile(r"""(?<![:/\w.])/(?:api/)?v\d+/[^\s<>"'\\]+""",re.IGNORECASE)
 SERVICE_COMMAND = re.compile(r'(?<![\w:/])/(?:api|op|tokora_[a-z_]+)(?![\w/])',re.IGNORECASE)
@@ -41,7 +47,7 @@ def _group_word(match: re.Match) -> str:
 
 
 def hidden_link(url: str) -> bool:
-    decoded = unquote(unescape(url))
+    decoded = INVISIBLE.sub('',unquote(unquote(unescape(url))))
     if ENGINE_REFERENCE.search(decoded) or CREDENTIAL.search(decoded):
         return True
     try:
@@ -52,10 +58,12 @@ def hidden_link(url: str) -> bool:
         return True
 
 
-def neutral_text(text: str) -> str:
+def neutral_text(text: str, *, material: bool=False) -> str:
     def plain(part):
         part=CREDENTIAL.sub('[ключ скрыт]',part)
         part=ENGINE_REFERENCE.sub('сервис',part)
+        part=SERVICE_NAME.sub('сервис',part)
+        if material:return part
         part=GROUP_WORD.sub(_group_word,part)
         part=INTERNAL_BOT.sub('Proxima Soft',part)
         part=INTERNAL_ERROR.sub('операция недоступна',part)
@@ -64,11 +72,13 @@ def neutral_text(text: str) -> str:
         part=SERVICE_CODE.sub('настройки доступа',part)
         return INTEGRATION_TERM.sub('подключение',part)
 
+    text=INVISIBLE.sub('',text)
     result=[]
     cursor=0
     for link in LINK_TEXT.finditer(text):
         result.append(plain(text[cursor:link.start()]))
-        result.append('[ссылка скрыта]' if hidden_link(link.group()) else link.group())
+        # Keep functional invoice buttons, hide service URLs quoted in visible text.
+        result.append('[ссылка скрыта]' if hidden_link(link.group()) or PAYMENT_HANDLE.search(link.group()) else link.group())
         cursor=link.end()
     result.append(plain(text[cursor:]))
     return ''.join(result)
@@ -115,7 +125,11 @@ class _NeutralHTML(HTMLParser):
 
     def handle_startendtag(self,tag,attrs):
         self.flush_text()
-        self.output.append(self.get_starttag_text())
+        if tag=='tg-button' and dict(attrs).get('type')=='copy_text':
+            self.handle_starttag(tag,attrs)
+            self.output[-1]=self.output[-1][:-1]+'/>'
+        elif not (tag=='a' and hidden_link(dict(attrs).get('href') or '')):
+            self.output.append(self.get_starttag_text())
 
     def handle_endtag(self,tag):
         self.flush_text()

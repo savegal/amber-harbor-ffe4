@@ -7,6 +7,7 @@ import time
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .api import ApiError, Telegram, TelegramError
+from .operations import VALID_ID
 from .presentation import h, keyboard, pagination
 from .rich_ui import HOME_BACK, screen
 
@@ -103,7 +104,7 @@ async def upload_order_images(api, tg, payload, *, db, task_id):
             photo = await api.upload('/v1/photos', content, image_type(content),
                                      params={'target': target, 'task': '1'})
             identifier = photo.get('id')
-            if not isinstance(identifier, str) or not identifier or len(identifier) > 128:
+            if not isinstance(identifier, str) or not VALID_ID.fullmatch(identifier):
                 raise ApiError('invalid_response')
             db.conn.execute('INSERT OR REPLACE INTO task_image_uploads VALUES (?,?,?,?,?)',
                             (task_id,target,file,identifier,int(time.time())))
@@ -250,8 +251,12 @@ class OrderImagesMixin:
                 notice = 'Заказу без текста нужно хотя бы одно изображение.'
             else:
                 if updated:
-                    if target not in placements and target == 'replies' and not (data.get('options') or {}).get('repliesPerComment'):
-                        data['options'] = {**(data.get('options') or {}), 'repliesPerComment':3}
+                    options = dict(data.get('options') or {})
+                    if target=='comments' and not data.get('comments') and target not in placements:
+                        options['commentsPerVideo']=min(len(updated),self.db.order_volume_caps().get('commentsPerVideo',100))
+                    if target=='replies' and target not in placements and not options.get('repliesPerComment'):
+                        options['repliesPerComment']=1 if not data.get('replies') else 3
+                    data['options']=options
                     placements.add(target)
                     data['photo_mode'] = 'off'
                 else:

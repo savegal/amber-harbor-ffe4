@@ -32,6 +32,7 @@ from .catalog import (
     collected_reply_targets, read_collected_targets, is_collection_reply, valid_collection_targets, validate_reply_links,
     DEFAULT_ACCOUNT_DELAY, MAX_REPLY_INPUT_LINES, MAX_REPLY_LINK_LENGTH, order_task_options,
     validate_username_targets, video_search_terms, edit_video_search_terms, video_search_settings,
+    distinct_reply_links, video_target,
 )
 from .api import ACCOUNT_FOLDER_ID, ApiError, Telegram, TelegramError, scan_active_tasks
 from .db import (ORDER_DRAFT_MODES, QUEUED_POOL_CHANGE, TERMINAL_STATES, ActiveOrderLimit, now, payload_account_ids,
@@ -171,8 +172,15 @@ def post_plan_expired(plan:dict)->bool:
 
 
 def post_plan_ready(plan:dict)->bool:
-    return (plan.get('state')=='ready' and not (plan.get('queued') or plan.get('error'))
+    return (plan.get('state')=='ready' and not plan.get('error')
+            and type(plan.get('queued',0)) is int and plan.get('queued',0)==0
+            and (plan.get('expiresAt') is None or type(plan['expiresAt']) is int and plan['expiresAt']>0)
             and type(plan.get('postsTotal')) is int and plan['postsTotal']>0 and not post_plan_expired(plan))
+
+
+def post_plan_selection(plan:dict)->str:
+    selected={key:plan.get(key) for key in ('id','postsTotal','accepted','accounts','drafts','settings')}
+    return blake2s(json.dumps(selected,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
 
 def select_items(data:dict,keys=('items','accounts','proxies','schedules','drafts','posts'))->list[dict]:
@@ -468,7 +476,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
     def media_order_buttons(self,uid:int)->list[tuple]:
         return [button for mode,button in (
             ('video_post',('↑ Загрузить видео','upload:video','success')),
-            ('photo_post',('＋ Фотоальбом','owner_edit:album',None)),
+            ('photo_post',('＋ Фотоальбом · карусель','owner_edit:album',None)),
         ) if not self.mode_restricted(uid,mode)]
 
     @staticmethod
@@ -843,7 +851,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             return await self.apply_order_template(uid,tid,draft)
         values=template_order_values(item,mode)
         if route=='tpltext':
-            return await self.tg.attachment(uid,self.template_text_document(values).encode(),
+            return await self.tg.attachment(uid,self.template_download(uid,self.template_text_document(values)),
                                             f'template-{tid}.txt','Тексты для этого вида заказа')
         rich,plain=self.order_template_preview(item,mode,values)
         if hint:=self.template_hint(uid,item,values.get('comments'),values.get('replies')):
@@ -1041,6 +1049,18 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if limits:return {**data,FORM_LIMITS:limits}
         return {key:value for key,value in data.items() if key!=FORM_LIMITS}
 
+    def parse_launch_time(self,text:str)->int:
+        try:
+            at=datetime.strptime(text.strip(),'%d.%m.%Y %H:%M').replace(tzinfo=self.schedule_zone)
+            ts=int(at.timestamp())
+        except (ValueError,OSError,OverflowError):
+            raise ValueError('Введи дату и время в формате ДД.ММ.ГГГГ ЧЧ:ММ.') from None
+        if at.utcoffset()!=at.replace(fold=1).utcoffset():
+            raise ValueError('Это местное время попадает на перевод часов. Выбери другой час.')
+        if not time.time()+60<=ts<=time.time()+365*86400:
+            raise ValueError('Выбери время от 1 минуты до 365 дней вперёд.')
+        return ts
+
     async def wizard_field(self,uid:int,mode:str,step:str,*,error:str='')->None:
         draft=self.db.draft(uid)
         if not draft:return
@@ -1048,7 +1068,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         data=self.volume_form_data(draft['data'])
         limits=data.get(FORM_LIMITS,{})
         if step=='options':return await self.order_form_field(uid,mode,data,token,error=error)
-        progress=('Материалы · 1 из 3 · '+STEP_LABELS[step] if step not in ('name','when') else STEP_LABELS[step])
+        route='source' if mode=='source_reply' else 'wiz'
         buttons=[]
         selected_template=None
         if step not in ('name','when'):
@@ -1065,7 +1085,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 buttons.append([(f'▧ Выбрать шаблон · {count}','wiz:templates:'+token,'primary')])
         if step=='name':buttons.append([('✓ Название автоматически','wiz:auto_name:'+token,'primary')])
         if step=='when':
-            buttons.append([(label,f'wiz:delay_{minutes}:{token}',None)
+            buttons.append([(label,f'{route}:delay_{minutes}:{token}',None)
                             for minutes,label in ((15,'Через 15 мин'),(60,'Через час'),(180,'Через 3 ч'))])
         if step=='fetch_count':
             presets=fetch_quick_rows(limits)
@@ -1084,18 +1104,18 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         key='fire_at' if step=='when' else step
         keep=data.get(key)
         if step not in ('fetch_count','fetch_replies') and keep and (step!='when' or keep>time.time()+60):
-            buttons.append([('✓ Оставить введённое','wiz:keep:'+token,'primary')])
+            buttons.append([('✓ Оставить введённое',route+':keep:'+token,'primary')])
         if self.wizard_optional(step) and step not in ('fetch_count','fetch_replies'):
             label={'when':'В ближайшую очередь','fetch_keywords':'Собирать без фильтра'}.get(step,'→ Пропустить')
-            buttons.append([(label,'wiz:skip:'+token,'success' if step=='when' else None)])
+            buttons.append([(label,route+':skip:'+token,'success' if step=='when' else None)])
         is_soft_intro = (mode == 'commentlike' and step == 'like_links')
         back_label = '↶ К проверке' if data.get('review_edit') else (
             '↶ Способ заказа' if data.get('from_likes_selector') and (step == 'name' or data.get('auto_name') and step == self.wizard_steps(mode)[1])
             else '↶ К видам заказов' if (step=='name' or data.get('auto_name') and step==self.wizard_steps(mode)[1])
             else '↶ Назад'
         )
-        buttons.append([(back_label,'wiz:back:'+token,None),
-                        ('× Отменить','wiz:cancel:'+token,None)])
+        buttons.append([(back_label,route+':back:'+token,None),
+                        ('× Отменить',route+':cancel:'+token,None)])
 
         info_rows=[]
         if is_soft_intro:
@@ -1127,8 +1147,9 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
 
         guide=PROMPTS[step]
         if is_soft_intro:
-            guide=('Пришли ссылки на главные комментарии или ответы (по одной на строку).\n'
-                   'Лайки поступают постепенно — начни с небольшого количества для экономии прокси-трафика.')
+            guide=('Пришли ссылки на комментарии или ответы либо пары «ID видео:ID комментария». '
+                   'По одной цели на строку, до 300 строк в сообщении или TXT в UTF-8.\n'
+                   'Лайки поступают постепенно. Начни с небольшого количества для экономии трафика.')
         elif step=='fetch_count':
             guide=f'Выбери количество кнопками или отправь число от 1 до {number(volume_maximum(limits,"fetchCount"))}.'
         elif step=='likes' and 'likesPerItem' in limits:
@@ -1159,7 +1180,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
 
         step_subtitle=STEP_LABELS[step]+(f' · Шаблон · {selected_template["name"]}' if selected_template else '')
         rich,plain=compose_screen(
-            f'{MODE_SYMBOLS[mode]} {MODES[mode][0]}',
+            '↪ Ответы на собранное' if mode=='source_reply' else f'{MODE_SYMBOLS[mode]} {MODES[mode][0]}',
             subtitle=step_subtitle,
             stage=1 if step not in ('name','when') else None,
             blocks=[kv_block('Параметры шага',('Параметр','Значение'),info_rows,code_values=(keep is not None and step not in ('when','fetch_replies')))] if info_rows else [],
@@ -1566,10 +1587,13 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 data[step]=validate_like_links(links)
                 data['like_links_input']=links
                 data.pop('collected_targets_truncated',None)
+                data.pop('collection_filter',None)
             elif step=='keywords':data[step]=limited_lines(text,100,100)
             elif step=='likes':
-                x=int(text.strip())
                 cap=volume_maximum(limits,'likesPerItem')
+                if not re.fullmatch(r'[0-9]{1,3}',text.strip()):
+                    raise ValueError(f'Введи целое число от 1 до {cap} лайков на комментарий.')
+                x=int(text.strip())
                 if not 1<=x<=cap:raise ValueError(f'Укажи 1–{cap} лайков')
                 data[step]=x
             elif step=='warm_json':
@@ -1587,13 +1611,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                     return await self.show_wizard(uid)
                 raise ValueError('Выбери количество кнопкой или введи числа с подписями. JSON больше не используется.')
             elif step=='when':
-                try:at=datetime.strptime(text.strip(),'%d.%m.%Y %H:%M').replace(tzinfo=self.schedule_zone)
-                except ValueError:raise ValueError('Формат даты: ДД.ММ.ГГГГ ЧЧ:ММ') from None
-                ts=int(at.timestamp())
-                if at.utcoffset() != at.replace(fold=1).utcoffset():
-                    raise ValueError('Это местное время попадает на перевод часов. Выбери другой час.')
-                if not time.time()+60<=ts<=time.time()+365*86400:raise ValueError('Время должно быть через 1 минуту – 365 дней')
-                data['fire_at']=ts
+                data['fire_at']=self.parse_launch_time(text)
             else:raise ValueError('Шаг не поддерживается')
             if step in TARGET_VOLUME_KEYS:
                 key=TARGET_VOLUME_KEYS[step]
@@ -1675,6 +1693,11 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if source:=PROXY_SOURCE_LABELS.get(self.db.order_proxy_mode(uid)):
             entries.append(('Источник прокси',source))
         if template:entries.insert(0,('Шаблон',template['name']))
+        videos=list(dict.fromkeys(map(video_target,data.get('videos') or [])))
+        links=distinct_reply_links(data.get('reply_links') or [])
+        video_count=len(videos)
+        link_count=len(links)
+        if data.get('collection_filter'):entries.append(('Фильтр',data['collection_filter']))
         material_fields=['videos','like_links','reply_links','keywords']
         if comments:material_fields.append('comments')
         if replies and reply_quantity(data)>0:material_fields.append('replies')
@@ -1683,7 +1706,9 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 label={'videos':'Видео','comments':'Тексты комментариев','replies':'Тексты ответов',
                        'like_links':'Ссылки на лайки','reply_links':'Ссылки на ответы','keywords':'Ключи'}[key]
                 if key=='like_links' and data[key] and isinstance(data[key][0],dict):label='Цели для лайков'
-                entries.append((label,len(data[key])))
+                total={'videos':video_count,'reply_links':link_count}.get(key,len(data[key]))
+                entries.append((label,total))
+                if total<len(data[key]):entries.append(('Повторов без учёта в плане',len(data[key])-total))
         if data.get('collected_targets_truncated'):
             entries.append(('Лимит сбора','Взяты первые доступные цели фильтра'))
         if data.get('likes'):entries.append(('Лайков на комментарий',data['likes']))
@@ -1696,13 +1721,13 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if mode=='commentlike' and data.get('likes'):
             entries.append(('Лайков по плану','до '+number(len(data.get('like_links',[]))*data['likes'])))
         if mode=='reply_links':
-            entries.append(('Ответов по плану','до '+number(len(data.get('reply_links',[]))*reply_quantity(data))))
+            entries.append(('Ответов по плану','до '+number(link_count*reply_quantity(data))))
         if replies and reply_quantity(data)>0 and not comments:
             entries.append((ORDER_LIMIT_LABELS['repliesPerVideo'],'до '+number(settings['repliesPerVideo'])))
         if mode=='keyword_reply':
             entries.append(('Кому отвечать','Только под комментариями с совпадением по фразам'))
         if mode=='fetch':
-            entries.append(('Лимит по всем видео','до '+number(len(data.get('videos',[]))*settings['fetchCount'])))
+            entries.append(('Лимит по всем видео','до '+number(video_count*settings['fetchCount'])))
             phrases=data.get('fetch_keywords') or []
             entries.append(('Фразы для сбора',f'{number(len(phrases))} · см. список ниже' if phrases else 'Без фильтра'))
             if phrases:material_fields.append('fetch_keywords')
@@ -1712,14 +1737,13 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if selected_photos:
             entries.extend(('Изображения · '+PLACEMENTS[target].lower(),len(files)) for target,files in selected_photos.items())
             if mode=='publish' and comments:
-                video_count=len(data.get('videos') or [])
                 self.add_image_volume_notes(entries,selected_photos,{
                     'comments':video_count*settings.get('commentsPerVideo',0),
                     'replies':video_count*settings.get('repliesPerVideo',0),
                 })
             elif mode=='reply_links':
                 self.add_image_volume_notes(entries,selected_photos,{
-                    'replies':len(data.get('reply_links') or [])*reply_quantity(data),
+                    'replies':link_count*reply_quantity(data),
                 })
         if 'replies' in photo_targets and 'replies' not in selected_photos:
             entries.append(('Изображения · ответы','Выбраны, объём ответов равен 0'))
@@ -1752,10 +1776,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                     forecast_notice='Прогноз трафика не удалось получить.'
             except ApiError:
                 forecast_notice='Прогноз трафика не удалось получить.'
-        secondary_labels={field.label for field in order_fields(mode,data) if field.key not in VOLUME_KEYS}
-        secondary=[item for item in entries if item[0] in secondary_labels]
-        entries=[item for item in entries if item[0] not in secondary_labels and item[0] not in ('Тексты комментариев','Тексты ответов','Ключи')]
-        limit_min=task_execution_limit_seconds({'awemeIds':data.get('videos') or [],'replyLinks':data.get('reply_links') or [],'likeLinks':data.get('like_links') or []})//60
+        limit_min=task_execution_limit_seconds({'awemeIds':videos,'replyLinks':links,
+                                                'likeLinks':data.get('like_links') or []})//60
         launch=order_launch(data.get('fire_at'),self.cfg.timezone_name,paused=not self.dispatch_active())
 
         secondary_labels={field.label for field in order_fields(mode,data) if field.key not in VOLUME_KEYS}
@@ -1785,7 +1807,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             template_actions.append(('Обновить тексты','tpl_edit:'+template['template_id'],None))
         footer_parts=[f'Лимит с запуска — {minutes_label(limit_min)}, включая подготовку аккаунтов.']
         if mode=='publish' and data.get('videos'):
-            count=len(data['videos'])
+            count=video_count
             plan=[]
             if comments:plan.append('Основных комментариев: до '+str(count*settings.get('commentsPerVideo',0)))
             if replies and reply_quantity(data)>0:
@@ -2835,19 +2857,25 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             raise ValueError('Этот вид публикации скрыт в настройках.')
         self._allowed_fields(body,'PostPlanRequest')
         result=await self.api.call('POST','/v1/posts/plan',payload=body,retries=0)
+        returned=result.get('drafts')
+        if returned is not None and (not isinstance(returned,list) or
+                any(not isinstance(item,dict) or item.get('kind')!=kind for item in returned) or
+                returned and [item.get('id') for item in returned]!=body['draftIds']):
+            raise ValueError('В плане другие черновики. Проверь выбранную публикацию перед повтором.')
         draft=self.db.draft(uid)
         if draft and draft['mode']=='owner_edit' and draft['step']=='post_plan':self.db.clear_draft(uid)
         self.db.log(uid,'owner_edit','post_plan')
-        pid=str(result.get('id') or '')
-        if SAFE_ID.fullmatch(pid):
+        pid=result.get('id')
+        if isinstance(pid,str) and SAFE_ID.fullmatch(pid):
             self.db.register_object('post_plan_'+kind,pid,uid)
             return await self.show_plan(uid,pid,result)
-        await self.say(uid,'План принят. Проверь его в разделе «Последний план».',
-                       keyboard([('◷ Последний план','owner_show:plan_latest','primary')]))
+        raise ValueError('Создание плана не подтверждено. Проверь последний план в разделе «Публикации» перед повтором.')
 
     async def draft_info(self,uid,oid:str):
         if not self.owner(uid):return
         d=await self.api.call('GET','/v1/posts/drafts/'+pth_id(oid))
+        if d.get('id')!=oid or d.get('kind') not in ('video','photo'):
+            raise ApiError('invalid_response')
         pending=self.db.draft(uid)
         if pending and pending['mode']=='upload' and pending['step']=='album_'+oid:
             self.db.clear_draft(uid)
@@ -2857,13 +2885,14 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         fields=[(label,('Да' if d[key] else 'Нет') if isinstance(d[key],bool) else str(d[key])[:160])
                 for key,label in labels.items() if key in d and d[key] not in (None,'')]
         album=d.get('kind')=='photo'
+        fields=[(label,('Карусель' if album else 'Видео') if label=='Тип' else value) for label,value in fields]
         photos=d.get('photos')
         if album and isinstance(photos,list):
             fields.append(('Фото в альбоме',len(photos)))
         rich,plain=table_html('▧ Черновик',fields)
-        visible=not self.mode_restricted(uid,str(d.get('kind'))+'_post')
+        visible=not d.get('activeTasks') and not self.mode_restricted(uid,d['kind']+'_post')
         add_photo=[('＋ Добавить фото','upload:album_'+oid,'primary')] if visible and album else []
-        plan=[('◷ Создать план для черновика','draft_plan:'+oid,'success')] if visible and not (album and photos==[]) else []
+        plan=[('◷ Создать план для черновика','draft_plan:'+oid,'success')] if visible and (not album or photos) else []
         await self.tg.rich(uid,rich,plain,self.owner_keyboard(
             [('✎ Изменить','owner_edit:draft_'+oid,'primary'),('▧ Применить шаблон подписи','caption_pick:'+oid+':0',None)] if visible else [],
             plan,
@@ -2914,11 +2943,11 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 name=text.strip()
                 if not 1<=len(name)<=80:raise ValueError('Название: до 80 символов')
                 result=await self.api.call('POST','/v1/posts/drafts',payload={'kind':'photo','name':name},retries=0)
-                oid=str(result.get('id',''))
-                if SAFE_ID.fullmatch(oid):
-                    self.db.log(uid,'owner_edit',step)
-                    return await self.upload_intro(uid,'album_'+oid,notice=f'<b>✓ Фотоальбом создан</b>\n{h(name)}')
-                message='Фотоальбом создан · '+h(oid)
+                oid=result.get('id')
+                if not isinstance(oid,str) or not SAFE_ID.fullmatch(oid) or result.get('kind')!='photo':
+                    raise ValueError('Создание альбома не подтверждено. Проверь список черновиков перед повтором.')
+                self.db.log(uid,'owner_edit',step)
+                return await self.upload_intro(uid,'album_'+oid,notice=f'<b>✓ Фотоальбом создан</b>\n{h(name)}')
             else:raise ValueError('Этот способ ввода больше не используется. Открой карточку заново.')
             self.db.log(uid,'owner_edit',step)
             self.db.clear_draft(uid)
@@ -3135,7 +3164,9 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                                        params={'view':view,'sort':sort,'offset':page*size,'limit':size})
             items,parents=result.get('items'),result.get('parents')
             if (not isinstance(items,list) or len(items)>size or any(not isinstance(item,dict) for item in items)
-                    or not isinstance(parents,dict) or type(result.get('more')) is not bool):
+                    or not isinstance(parents,dict) or type(result.get('more')) is not bool
+                    or type(result.get('total')) is not int or result['total']<len(items)
+                    or result.get('offset',page*size)!=page*size or (result['more'] and not items)):
                 raise ApiError('invalid_response')
         except ApiError as exc:
             return await self.say(uid,safe_api_error(exc.code),markup(back))
@@ -3164,24 +3195,40 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         filters=[(label,prefix+key+':'+sort+':0','primary' if key==view else None) for key,label in COLLECTED_VIEWS.items()]
         sorting=[(label,prefix+view+':'+key+':0','primary' if key==sort else None) for key,label in COLLECTED_SORTS.items()]
         nav=pagination(prefix+view+':'+sort+':',page,result['more'])
-        likes=[('Лайки по фильтру',prefix+view+':'+sort+':likes',None)] if self.is_reply_source(job) and not self.mode_restricted(uid,'commentlike') else []
-        await self.say(uid,'\n'.join(content),markup(filters,sorting,nav,likes,back))
+        actions=[]
+        if self.is_reply_source(job) and result['total']>0:
+            for mode,label,verb in (('commentlike','Лайки по фильтру','likes'),('source_reply','Ответы по фильтру','reply')):
+                if not self.mode_restricted(uid,mode):
+                    actions.append((label,prefix+view+':'+sort+':'+verb,None))
+        await self.say(uid,'\n'.join(content),markup(filters,sorting,nav,actions,back))
 
-    async def start_collected_likes(self,uid:int,tid:str,view:str,sort:str)->None:
+    async def start_collected_order(self,uid:int,tid:str,view:str,sort:str,*,reply:bool)->None:
         if not self.db.is_active(uid,self.cfg.owner_id):return await self.access(uid)
-        if self.mode_restricted(uid,'commentlike') or not self.has_order_pool(uid):return await self.create(uid)
+        mode='source_reply' if reply else 'commentlike'
+        if self.mode_restricted(uid,mode) or not self.has_order_pool(uid):return await self.create(uid)
         source=await self.reply_source(uid,tid)
         if not self.is_reply_source(source):return await self.say(uid,'Исходный сбор недоступен.')
         try:
             targets,truncated=await read_collected_targets(self.api,source['upstream_id'],view,sort)
         except ApiError as exc:
             return await self.say(uid,self.account_error_message(uid,exc))
-        if not targets:return await self.say(uid,'В выбранном фильтре нет целей для лайков.')
-        maximum=volume_maximum(self.db.order_volume_caps(),'collectedLikes')
+        if not targets:
+            markup=self.owner_keyboard if self.owner(uid) else keyboard
+            return await self.say(uid,'В выбранном фильтре нет доступных комментариев.',
+                                  markup([('↶ К сбору','threads:'+tid,None)]))
+        if not self.db.is_active(uid,self.cfg.owner_id) or self.mode_restricted(uid,mode):return
+        maximum=volume_maximum(self.db.order_volume_caps(),'sourceTargets' if reply else 'collectedLikes')
         truncated=truncated or len(targets)>maximum
+        selection={'collection_filter':COLLECTED_VIEWS[view]+' · '+COLLECTED_SORTS[sort],
+                   'collected_targets_truncated':truncated}
+        if reply:
+            selected=list(dict.fromkeys(item['commentId'] for item in targets))[:maximum]
+            value={**selection,'source_task':tid,'filtered_ids':selected}
+            self.save_wizard_step(uid,mode,'target_count',self.personal_defaults_for(uid,mode,value))
+            return await self.source_reply_field(uid)
         self.save_wizard_step(uid,'commentlike','likes',{
             'name':('Лайки · '+source['display_name'])[:60], 'like_links':targets[:maximum],
-            'collected_targets_truncated':truncated,
+            **selection,
         })
         await self.show_wizard(uid)
 
@@ -3350,7 +3397,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 [('▤ Комментарии','upload:photo_comments','primary'),('↪ Ответы','upload:photo_replies',None)],
                 [('↶ Материалы','materials',None)]))
         if kind=='video':hint='Отправь видео MP4 / MOV до 20 МиБ обычным видео или документом.'
-        elif kind.startswith('album_'):hint='Отправь JPEG, PNG или WebP до 15 МиБ. Можно отправить несколько фото подряд. Когда закончишь, открой черновик.'
+        elif kind.startswith('album_'):hint='Пришли фото для карусели в порядке показа. Подойдут JPEG, PNG или WebP до 15 МиБ каждый. Когда все фото добавятся, открой черновик.'
         else:hint='JPEG / PNG / WebP до 15 МиБ. Отправь как фото или документ.'
         self.db.save_draft(uid,'upload',kind,{})
         back=[('✓ К черновику','draft:'+kind[6:],'primary')] if kind.startswith('album_') else []
@@ -3384,6 +3431,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 # Valid UTF-8 links and blank lines fit under Telegram's download ceiling.
                 if d['mode']=='local_template' and d['step'] in ('comments','replies'):
                     limit=TEMPLATE_TEXT_LINES*(TEMPLATE_TEXT_LENGTH*4+2)+3
+                elif d['step']=='like_links':
+                    limit=300*(700*4+2)+3
                 else:
                     limit=MAX_REPLY_INPUT_LINES*(MAX_REPLY_LINK_LENGTH+2)*3+3 if reply_file else 100*1024
                 data,_=await self.tg.fetch_upload(doc['file_id'],limit)
@@ -3416,7 +3465,13 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         album_id=kind[6:] if kind.startswith('album_') else ''
         limit=20*1024*1024 if kind=='video' else 15*1024*1024
         try:
-            content,path=await self.tg.fetch_upload(f['file_id'],limit)
+            if type(f.get('file_size')) is int and f['file_size']>limit:
+                raise ValueError(f'Максимальный размер файла — {limit//1048576} МиБ.')
+            if not isinstance(f.get('file_id'),str):raise ValueError('Отправь файл ещё раз.')
+            try:
+                content,_=await self.tg.fetch_upload(f['file_id'],limit)
+            except ValueError as exc:
+                raise ValueError('Проверь размер и формат файла.') from exc
             if self.media_upload_hidden(uid,kind):raise ValueError('Этот вид публикации скрыт в настройках.')
             # Validate bytes; do not trust extension/content-type from Telegram.
             image_type=''
@@ -3434,7 +3489,14 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             else:
                 target='replies' if kind=='photo_replies' else 'comments'
                 result=await self.api.upload('/v1/photos',content,image_type,params={'target':target})
-            oid=album_id or result.get('id') or (result.get('draft') or {}).get('id') or ''
+            oid=result.get('id') if isinstance(result,dict) else None
+            if not isinstance(oid,str) or not SAFE_ID.fullmatch(oid):
+                raise ValueError('Загрузка не подтверждена. Проверь список файлов перед повтором.')
+            if kind=='video' and result.get('kind')!='video':
+                raise ValueError('Не удалось подтвердить загрузку видео. Проверь список черновиков.')
+            if album_id and (oid!=album_id or result.get('kind','photo')!='photo'
+                             or not isinstance(result.get('photos'),list) or not result['photos']):
+                raise ValueError('Добавление фото не подтверждено. Проверь состав альбома перед повтором.')
             if not album_id:
                 self.db.clear_draft(uid)
             self.db.log(uid,'upload_media',kind)
@@ -3450,12 +3512,16 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                     rows.insert(0,[('▧ Открыть черновик','draft:'+str(oid),'primary')])
             else:
                 rows=[[('↶ Материалы','materials',None)]]
-            await self.say(uid,'<b>✓ Файл принят</b>\n'+('ID: <code>'+h(oid)+'</code>' if oid else ''),
+            title='Это видео уже есть в черновиках' if kind=='video' and result.get('duplicate') is True else '✓ Файл принят'
+            await self.say(uid,'<b>'+title+'</b>\nID · <code>'+h(oid)+'</code>',
                             self.owner_keyboard(*rows))
         except (ValueError,ApiError,TelegramError) as exc:
             detail=(safe_api_error(exc.code) if isinstance(exc,ApiError) else
-                    'Telegram не смог передать файл.' if isinstance(exc,TelegramError) else h(exc))
-            await self.say(uid,'Ошибка: '+detail)
+                    'Не удалось получить файл. Отправь его ещё раз.' if isinstance(exc,TelegramError) else
+                    h(exc))
+            back=('↶ Проверить альбом','draft:'+album_id,None) if album_id else (
+                ('↶ Черновики','owner_show:drafts',None) if kind=='video' else ('↶ Материалы','materials',None))
+            await self.say(uid,'Ошибка: '+detail,self.owner_keyboard([back]))
         return True
 
     async def owner_go(self,uid:int,key:str,nonce:str|None=None,*,origin:str|None=None):
@@ -3519,7 +3585,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         self.db.clear_draft(uid)
         return data
 
-    async def owner_action(self,uid:int,action:str,oid:str):
+    async def owner_action(self,uid:int,action:str,oid:str,*,confirmed_plan:str|None=None):
         if not self.owner(uid):return
         q=pth_id(oid)
         if action in ('acc_check','acc_profile'):
@@ -3558,6 +3624,9 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                                       self.owner_keyboard([('↻ Обновить план','plan:'+oid,None)]))
             if not post_plan_ready(plan) or not self.media_plan_visible(oid,plan=plan):
                 return await self.show_plan(uid,oid,plan)
+            if confirmed_plan!=post_plan_selection(plan):
+                return await self.say(uid,'План изменился после проверки. Проверь публикации и подтверди новый план.',
+                                      self.owner_keyboard([('↻ Открыть план','plan:'+oid,'primary')]))
         try:
             result=await self.api.call(method,path,payload=payload,retries=0)
         except ApiError as exc:
@@ -3917,8 +3986,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 return await self.collected_comments(uid,fields[1])
             if (len(fields)==5 and SAFE_ID.fullmatch(fields[1]) and fields[2] in COLLECTED_VIEWS
                     and fields[3] in COLLECTED_SORTS):
-                if fields[4]=='likes':
-                    return await self.start_collected_likes(uid,fields[1],fields[2],fields[3])
+                if fields[4] in ('likes','reply'):
+                    return await self.start_collected_order(uid,fields[1],fields[2],fields[3],reply=fields[4]=='reply')
                 if re.fullmatch(r'[0-9]{1,7}',fields[4]):
                     return await self.collected_comments(uid,fields[1],fields[2],fields[3],int(fields[4]))
             return
@@ -3978,9 +4047,20 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                         return await self.show_plan(uid,oid,plan)
                     label='Поставить публикации в очередь'
                     detail='Будет поставлено в очередь · <b>'+number(plan['postsTotal'])+'</b> публикаций.'
+                    drafts=plan.get('drafts')
+                    if isinstance(drafts,list) and drafts:
+                        names=[h(str(item.get('name') or item.get('id'))[:65]) for item in drafts[:4] if isinstance(item,dict)]
+                        detail+='\nЧерновики · '+', '.join(names)+('…' if len(drafts)>4 else '')
+                    if type(plan.get('accepted')) is int:
+                        detail+='\nПодходящих аккаунтов · '+number(plan['accepted'])
+                    settings=plan.get('settings')
+                    if isinstance(settings,dict):
+                        detail+='\nПубликаций на аккаунт · '+number(settings.get('perAccount'))
+                        detail+='\nПодпись · '+h(str(settings.get('description') or 'Без подписи')[:220])
                 elif internal=='post_retry':
                     detail+='\nПри повторной публикации существует риск дубля.'
-                nonce = self.save_owner_confirmation(uid,internal,oid)
+                details={'selection':post_plan_selection(plan)} if internal=='plan_launch' else {}
+                nonce = self.save_owner_confirmation(uid,internal,oid,**details)
                 return await self.say(uid,'<b>'+h(label)+'</b>\n\n'+detail,self.owner_keyboard(
                     [('✓ Подтверждаю',f'owner_do:{internal}:{nonce}','danger' if internal!='plan_launch' else 'success')],
                     [('↶ Отмена','owner_cancel:'+nonce,None)]))
@@ -3996,7 +4076,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 await self.api.call('DELETE','/v1/photos/'+pth_id(oid),params={'target':'replies' if target=='r:' else 'comments'},retries=0)
                 self.db.log(uid,'photo_delete',oid)
                 return await self.say(uid,'✓ Фото удалено.')
-            return await self.owner_action(uid,key,oid)
+            return await self.owner_action(uid,key,oid,confirmed_plan=confirmation.get('selection'))
         return await super().callback(uid,query)
 
     async def handle(self,update:dict)->None:
@@ -4247,15 +4327,24 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             if not self.db.is_active(uid,self.cfg.owner_id):return await self.access(uid)
             data=self.volume_form_data(d['data'])
             try:
+                if d['step']=='when':
+                    data['fire_at']=self.parse_launch_time(text)
+                    data.pop('review_edit',None)
+                    self.save_wizard_step(uid,'source_reply','review',data)
+                    return await self.source_reply_field(uid)
                 if d['step']=='target_count':
-                    count=int(text.strip())
                     maximum=volume_maximum(data.get(FORM_LIMITS,{}),'sourceTargets')
+                    if data.get('filtered_ids'):maximum=min(maximum,len(data['filtered_ids']))
+                    if not re.fullmatch(r'[0-9]{1,6}',text.strip()):
+                        raise ValueError(f'Введи целое число от 1 до {number(maximum)}.')
+                    count=int(text.strip())
                     if not 1<=count<=maximum:
                         raise ValueError(f'Укажи количество от 1 до {number(maximum)}.')
                     data['target_count']=count
                     data.pop('target_links',None)
                     data.pop('target_ids',None)
                     data.pop('target_cids',None)
+                    if data.get('filtered_ids'):data['target_cids']=data['filtered_ids'][:count]
                     data['options']={key:value for key,value in (data.get('options') or {}).items() if key!='targetCount'}
                     ready=self.images_only(data) or self.approved_order_template(uid,'source_reply',data)
                     editing=data.pop('review_edit',False)
@@ -4317,6 +4406,17 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if verb=='cancel':
             self.db.clear_draft(uid)
             return await self.open_reply_source(uid,data['source_task'])
+        if step=='review' and verb=='edit_when':
+            self.save_wizard_step(uid,'source_reply','when',{**data,'review_edit':True})
+            return await self.source_reply_field(uid)
+        if step=='when':
+            if verb in ('delay_15','delay_60','delay_180'):
+                data['fire_at']=now()+int(verb[6:])*60
+            elif verb=='skip':data.pop('fire_at',None)
+            elif verb not in ('back','keep'):return
+            data.pop('review_edit',None)
+            self.save_wizard_step(uid,'source_reply','review',data)
+            return await self.source_reply_field(uid)
         if verb=='back':
             previous={'replies':'target_count','options':'replies','review':'options'}.get(step)
             if step=='target_count' and data.pop('review_edit',False):previous='review'
@@ -4449,6 +4549,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if self.mode_restricted(uid,'source_reply'):return
         step=draft['step']
         if step=='review':return await self.source_reply_preview(uid)
+        if step=='when':return await self.wizard_field(uid,'source_reply','when',error=error)
         token=self.wizard_token(draft)
         data=draft['data']
         if step=='options':
@@ -4458,6 +4559,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             return await self.order_form_field(uid,'source_reply',data,token,error=error,prefix='source')
         if step=='target_count':
             cap=volume_maximum(self.db.order_volume_caps(),'sourceTargets')
+            if data.get('filtered_ids'):cap=min(cap,len(data['filtered_ids']))
             maximum=number(cap)
             choices=sorted({min(n,cap) for n in (10,25,50,100)})
             rows=[[(str(n),f'source:target_{n}:{token}',None) for n in choices],
@@ -4467,7 +4569,13 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             info=[('Допустимо',f'1 – {maximum} комментариев')]
             if data.get('target_count'):
                 info.append(('Текущее количество',number(data['target_count'])))
-            callouts=[callout_block('На сколько комментариев ответить? Введи число — учитываются только комментарии верхнего уровня.',label='Количество комментариев')]
+            guide='На сколько комментариев ответить? Введи число — учитываются только комментарии верхнего уровня.'
+            if data.get('filtered_ids'):
+                info.insert(0,('Фильтр',data['collection_filter']))
+                guide='Выбери количество или введи число. Возьмём первые записи по фильтру со всех страниц в выбранном порядке.'
+                if data.get('collected_targets_truncated'):guide+=f' Доступны первые {maximum}.'
+                if cap not in choices:rows.insert(1,[(f'Все доступные · {maximum}',f'source:target_{cap}:{token}',None)])
+            callouts=[callout_block(guide,label='Количество комментариев')]
             if error:
                 callouts.append(callout_block(error,prefix='⚠️',label='Проверь ввод'))
             rich,text=compose_screen(
@@ -4517,6 +4625,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         rows=[('Материалы',template['name'] if template else 'Только изображения'),('Сбор',src.get('display_name') or src['task_id']),
               ('Текстов',len(d['data'].get('replies',[]))),(pool_label,len(ids)),
               *form_rows('source_reply',d['data'])]
+        if d['data'].get('collection_filter'):rows.insert(2,('Фильтр',d['data']['collection_filter']))
         personal=bool(image_placements('source_reply',d['data']))
         try:
             selected_photos=self.selected_order_images(uid,'source_reply',d['data'])
@@ -4531,6 +4640,10 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             rows.append(('Фото из материалов','В ответы' if with_photo else 'Без фото'))
         target_count=int(d['data'].get('target_count') or 100)
         selected=d['data'].get('target_cids')
+        if 'filtered_ids' in d['data'] and not valid_collection_targets(selected):
+            # A filtered selection can contain replies. Never replace it with root comments.
+            return await self.say(uid,'Обнови выбор комментариев по фильтру.',
+                                  keyboard([('↶ К фильтрам','threads:'+src['task_id'],None)]))
         try:
             if not valid_collection_targets(selected):
                 previous=d['data'].get('target_ids') or d['data'].get('target_links') or None
@@ -4556,18 +4669,21 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                                      payload={'targetIds':selected,'withPhotos':with_photo},retries=0)
         except ApiError as exc:
             plan_rejected=exc.code in ('invalid_source','missing_source','invalid_target','empty_job')
-            if not plan_rejected:rows.append(('План сервиса','Временно недоступен'))
+            if not plan_rejected:rows.append(('Проверка плана','Временно недоступна'))
         else:
-            plan_rejected=type(plan.get('selected')) is int and plan['selected']!=len(selected)
-            if type(plan.get('videos')) is int and plan['videos']>0:
+            plan_rejected=not isinstance(plan,dict) or ('selected' in plan and
+                          (type(plan['selected']) is not int or plan['selected']!=len(selected)))
+            if not plan_rejected and 'videos' in plan:
                 video_count=plan['videos']
-                rows.append(('Видео в плане',video_count))
+                if type(video_count) is not int or not 1<=video_count<=len(selected):plan_rejected=True
+                else:rows.append(('Видео в плане',video_count))
         if plan_rejected:
             d['data'].pop('target_cids',None)
             d['data']['target_ids']=selected
             self.save_wizard_step(uid,'source_reply','review',d['data'])
             token=self.wizard_token(self.db.draft(uid))
             return await self.say(uid,'Не удалось подтвердить выбранные комментарии из сбора.',keyboard(
+                [('↶ К фильтрам','threads:'+src['task_id'],None)] if d['data'].get('filtered_ids') else [],
                 [('✎ Выбрать заново','source:edit_targets:'+token,None)],
                 [('↶ К сбору','task:'+src['task_id'],None)]))
         limit_min=task_execution_limit_seconds({'sourceJob':src['upstream_id'],'targetIds':selected})//60
@@ -4579,7 +4695,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         self.add_image_volume_notes(rows,selected_photos,{'replies':planned})
         if requested>per_video_cap:
             rows.append(('Лимит ответов на видео',number(per_video_cap)))
-        launch=order_launch(None,self.cfg.timezone_name,paused=not self.dispatch_active())
+        launch=order_launch(d['data'].get('fire_at'),self.cfg.timezone_name,paused=not self.dispatch_active())
         callouts=[]
         hint=self.template_hint(uid,template,(),d['data'].get('replies'))
         if hint:
@@ -4599,6 +4715,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             [('✓ Поставить в очередь','source:submit:'+token,'success')],
             [('✎ Количество комментариев','source:edit_targets:'+token,None),
              ('✎ Объём ответов','source:edit_options:'+token,None)],
+            [('◷ Время запуска','source:edit_when:'+token,None)],
             [self.image_order_button(d)],
             [('▧ Убрать фото' if with_photo else '▧ Фото в ответы','source:photo:'+token,None)] if self.owner(uid) and not personal else [],
             [('Сменить шаблон','source:template:'+token,None),
@@ -4642,6 +4759,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             payload['settings']=validate_task_options(options)
             tid=self.db.queue_task(uid,'Ответы · '+src['display_name'][:45],'publish',payload,
                 max_daily=self.cfg.max_tasks_per_day,max_open=self.cfg.max_open_tasks,draft_token=self.wizard_token(d),
+                fire_at=int(data.get('fire_at') or 0),
                 ask_if_saturated=not allow_queue,
                 template_allowed=(lambda:bool(self.approved_order_template(uid,'source_reply',data))) if template else None)
             return await self.task(uid,tid)
@@ -4679,7 +4797,11 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 self.db.clear_draft(uid)
                 return await self.say(uid,'Подтверждение истекло. Выбери шаблон заново.')
             data=draft['data']
-            await self.api.call('PATCH','/v1/posts/drafts/'+pth_id(data['id']),payload={**data['body'],'ownText':True},retries=0)
+            current=await self.media_draft_for_plan(data['id'])
+            if self.mode_restricted(uid,current['kind']+'_post'):
+                return await self.say(uid,'Этот вид публикации скрыт в настройках.')
+            saved=await self.api.call('PATCH','/v1/posts/drafts/'+pth_id(data['id']),payload={**data['body'],'ownText':True},retries=0)
+            if saved.get('id')!=data['id']:raise ApiError('invalid_response')
             self.db.clear_draft(uid)
             self.db.log(uid,'post_caption_apply',data['id'])
             return await self.draft_info(uid,data['id'])
