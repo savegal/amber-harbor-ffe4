@@ -701,7 +701,9 @@ class BotApp:
         prefix='bot_tasks:' if owner else 'tasks_page:'
         if view!='all':
             prefix=f'local_orders:{view}:'
-        action=('＋ Новый заказ','create','success') if self.db.is_active(uid,self.cfg.owner_id) else ('Подписка','access',None)
+        likes_available=getattr(self,'likes_available_for_user',None)
+        can_create=self.db.is_active(uid,self.cfg.owner_id) or bool(likes_available and likes_available(uid))
+        action=('＋ Новый заказ','create','success') if can_create else ('Подписка','access',None)
         controls=[
             [*pagination(prefix,page,has_more),('Обновить',prefix+str(page),None)],
             [action],
@@ -1377,7 +1379,9 @@ class BotApp:
             body_error:BaseException|None=None
             try:
                 if not self.db.is_active(uid,self.cfg.owner_id) and (cb_data in ('create','submit') or cb_data.startswith('new:')):
-                    return await self.access(uid)
+                    likes_available = getattr(self,'likes_available_for_user',None)
+                    if not (cb_data in ('create','new:commentlike') and likes_available and likes_available(uid)):
+                        return await self.access(uid)
                 return await self.callback(uid,callback)
             except BaseException as exc:
                 body_error=exc

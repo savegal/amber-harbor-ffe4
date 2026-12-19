@@ -78,7 +78,7 @@ class HubHttpServer:
             'is_active': bool(is_active),
             'is_blocked': bool(member.get('blocked')),
             'has_draft': has_pool and bool(cab.resumable_order(tg_id)),
-            'can_create_order': is_active and (has_pool or cab.likes_available_for_user(tg_id)),
+            'can_create_order': (is_active and has_pool) or cab.likes_available_for_user(tg_id),
             'queued_orders': counts.get('queued', 0),
             'account_count': len(cab.db.account_ids(tg_id)),
             'available_accounts': cached[1].get('available_accounts') if cached else None,

@@ -15,6 +15,7 @@ import pytest
 from proxima_bot.advanced_db import ExtendedStore
 from proxima_bot.config import Config
 from proxima_bot.extended import ProximaApp
+from proxima_bot.hub_server import HubHttpServer
 from proxima_bot.likes_api import (
     BoostAddResult,
     BoostClient,
@@ -816,26 +817,44 @@ def test_crash_recovery_concurrency_and_bypass_paths():
         await app.begin(U1, 'commentlike')
         assert app.db.draft(U1)['mode'] == 'commentlike' and not app.db.draft(U1)['data'].get('from_likes_selector')
 
-        # Expired user can view owned history/wallet, but blocked from new invoice/order actions
+        # Expired user can still use the separately paid Likes wallet.
         app.db.modify_access(U1, OWNER, 'revoke')
         await app.callback(U1, {'data': 'pl:wallet'})
         assert '197,50 ₽' in app.tg.out[-1][1]
         await app.callback(U1, {'data': 'pl:buy:100'})
-        assert 'Подписк' in app.tg.out[-1][1] or 'доступ' in app.tg.out[-1][1].lower()
+        assert 'Счёт на пополнение' in app.tg.out[-1][1]
+        assert not app.db.is_active(U1, OWNER)
 
     asyncio.run(run())
 
 
 # 10. Full Worker Interactive Click-Through + Privacy / No-Third-Party-Branding Audit
-def test_full_worker_clickthrough_no_leaks_and_leave_for_home():
+@pytest.mark.parametrize('subscription', ['active', 'expired', 'never_purchased'])
+def test_full_worker_clickthrough_no_leaks_and_leave_for_home(subscription):
     FORBIDDEN_WORKER_TERMS = ('boost', 'поставщик', 'внешн', 'каталог', 'поставщ')
 
     async def run():
         app, boost, cp = await setup_configured_app(boost_balance='500.00', pool_for_member=False)
+        worker = 33 if subscription == 'never_purchased' else U1
+        if subscription == 'expired':
+            app.db.modify_access(worker, OWNER, 'revoke')
+        if subscription == 'never_purchased':
+            assert app.db.user(worker) is None
+
+        async def ack(*args):
+            pass
+
+        app.tg.answer_callback = ack
+
+        async def click(data):
+            await app.handle({'callback_query': {'id': 'press', 'data': data,
+                'from': {'id': worker}, 'message': {'message_id': 1,
+                'chat': {'id': worker, 'type': 'private'}}}})
+
         worker_out_start = len(app.tg.out)
 
         # Home without pool keeps main TikTok menu clean (no Proxima Likes · NEW shortcut button)
-        await app.show_home(U1)
+        await app.show_home(worker)
         assert 'pl:intro' not in {cb for _, cb in buttons_of(app)}
         assert 'Proxima Likes · NEW' not in ' '.join(lbl for lbl, _ in buttons_of(app))
 
@@ -847,69 +866,99 @@ def test_full_worker_clickthrough_no_leaks_and_leave_for_home():
         await app.likes_service.refresh_catalog_and_balance()
 
         # Click through Create -> method selector -> NEW intro -> new order -> 3 steps -> top-up -> invoice -> paid -> confirm!
-        await app.create(U1)
-        assert any('NEW' in lbl and cb == 'new:commentlike' for lbl, cb in buttons_of(app))
-        await app.callback(U1, {'data': 'new:commentlike'})
+        await click('create')
+        if subscription == 'active':
+            assert any('NEW' in lbl and cb == 'new:commentlike' for lbl, cb in buttons_of(app))
+            await click('new:commentlike')
+        else:
+            assert 'Подписка неактивна' in app.tg.out[-1][1]
+            assert {cb for _, cb in buttons_of(app)} == {'pl:intro', 'access', 'home'}
+            for gated in ('new:publish', 'pl:soft', 'submit'):
+                await click(gated)
+                assert 'pl:new' not in {cb for _, cb in buttons_of(app)}
+                assert not app.db.draft(worker)
+            await click('new:commentlike')
+            assert 'Подписка неактивна' in app.tg.out[-1][1]
         assert any('NEW' in lbl and cb == 'pl:intro' for lbl, cb in buttons_of(app))
-        await app.callback(U1, {'data': 'pl:intro'})
+        await app.callback(worker, {'data': 'pl:intro'})
         assert 'Proxima Likes · NEW' in app.tg.out[-1][1]
-        await app.callback(U1, {'data': 'pl:new'})
-        await app.handle({'update_id': 1, 'message': {'message_id': 1, 'chat': {'id': U1, 'type': 'private'}, 'from': {'id': U1}, 'text': VIDEO}})
-        await app.handle({'update_id': 2, 'message': {'message_id': 2, 'chat': {'id': U1, 'type': 'private'}, 'from': {'id': U1}, 'text': '@comment_author'}})
+        await app.callback(worker, {'data': 'pl:new'})
+        await app.handle({'update_id': 1, 'message': {'message_id': 1, 'chat': {'id': worker, 'type': 'private'}, 'from': {'id': worker}, 'text': VIDEO}})
+        await app.handle({'update_id': 2, 'message': {'message_id': 2, 'chat': {'id': worker, 'type': 'private'}, 'from': {'id': worker}, 'text': '@comment_author'}})
         # Keep/back preservation check: go back to username, keep it, pick qty 50
-        await app.callback(U1, {'data': 'pl:step:username'})
-        await app.callback(U1, {'data': 'pl:keep:username'})
-        await app.callback(U1, {'data': 'pl:pickq:50'})
+        await app.callback(worker, {'data': 'pl:step:username'})
+        await app.callback(worker, {'data': 'pl:keep:username'})
+        await app.callback(worker, {'data': 'pl:pickq:50'})
         assert 'Не хватает' in app.tg.out[-1][1] and '2,50 ₽' in app.tg.out[-1][1]
 
         # Open custom top-up, test invalid & valid amount, create invoice, then check & pay
-        await app.callback(U1, {'data': 'pl:topup:quote'})
-        await app.callback(U1, {'data': 'pl:buy:custom'})
-        await app.handle({'update_id': 3, 'message': {'message_id': 3, 'chat': {'id': U1, 'type': 'private'}, 'from': {'id': U1}, 'text': '5'}})
+        await app.callback(worker, {'data': 'pl:topup:quote'})
+        await app.callback(worker, {'data': 'pl:buy:custom'})
+        await app.handle({'update_id': 3, 'message': {'message_id': 3, 'chat': {'id': worker, 'type': 'private'}, 'from': {'id': worker}, 'text': '5'}})
         assert 'От 10 до' in app.tg.out[-1][1] or 'от 10 до' in app.tg.out[-1][1].lower()
-        await app.callback(U1, {'data': 'pl:buy:100'})
+        await app.callback(worker, {'data': 'pl:buy:100'})
         assert 'Crypto Bot' in app.tg.out[-1][1] and any(cb.startswith('https://t.me/CryptoBot') for _, cb in buttons_of(app))
         inv_id = int(cb_matching(app, 'pl:invchk:').split(':')[-1])
         cp.invoices[app.likes_store.get_topup(inv_id)['external_invoice_id']].update({
             'status': 'paid', 'paid_asset': 'USDT', 'paid_amount': '1.05',
         })
-        await app.callback(U1, {'data': f'pl:invchk:{inv_id}'})
+        await app.callback(worker, {'data': f'pl:invchk:{inv_id}'})
         assert 'Баланс пополнен' in app.tg.out[-1][1]
         assert any(cb == 'pl:quote' for _, cb in buttons_of(app))
-        await app.callback(U1, {'data': 'pl:quote'})
+        await app.callback(worker, {'data': 'pl:quote'})
         confirm_cb = cb_matching(app, 'pl:ok:')
+
+        # Saved confirmation and top-up buttons must not bypass admin restrictions.
+        if subscription != 'active':
+            calls = cp.create_calls
+            app.db.set_order_mode_access(OWNER, 'commentlike', True)
+            await click(confirm_cb)
+            await click('pl:buy:200')
+            assert cp.create_calls == calls
+            assert not app.likes_store.list_orders(user_id=worker)[0]
+            app.db.set_order_mode_access(OWNER, 'commentlike', False)
+            app.db.block(worker)
+            await click(confirm_cb)
+            await click('pl:buy:200')
+            assert cp.create_calls == calls
+            assert not app.likes_store.list_orders(user_id=worker)[0]
+            assert app.likes_store.wallet_balance_k(worker) == 10000
+            app.db.modify_access(worker, OWNER, 'unblock')
 
         # Concurrent double-click confirm -> strictly 1 order & 1 hold!
         await asyncio.gather(
-            app.callback(U1, {'data': confirm_cb}),
-            app.callback(U1, {'data': confirm_cb}),
+            app.callback(worker, {'data': confirm_cb}),
+            app.callback(worker, {'data': confirm_cb}),
         )
-        assert app.likes_store.wallet_balance_k(U1) == 9750
-        assert len(app.likes_store.list_orders(user_id=U1)[0]) == 1
+        assert app.likes_store.wallet_balance_k(worker) == 9750
+        assert len(app.likes_store.list_orders(user_id=worker)[0]) == 1
+        assert app.db.is_active(worker, OWNER) == (subscription == 'active')
+        assert app.db.conn.execute('SELECT COUNT(*) FROM tasks WHERE user_id=?', (worker,)).fetchone()[0] == 0
 
         # Open from Мои заказы, cancel pre-submit order -> full 2.50 RUB refunded!
-        await app.tasks(U1, page=0)
+        await app.tasks(worker, page=0)
+        assert 'create' in {cb for _, cb in buttons_of(app)}
         order_cb = cb_matching(app, 'pl:o:')
-        await app.callback(U1, {'data': order_cb})
+        await app.callback(worker, {'data': order_cb})
         cxl_cb = cb_matching(app, 'pl:ocxl:')
-        await app.callback(U1, {'data': cxl_cb})
-        assert app.likes_store.wallet_balance_k(U1) == 10000
+        await app.callback(worker, {'data': cxl_cb})
+        assert app.likes_store.wallet_balance_k(worker) == 10000
         assert 'Отменён · сумма возвращена' in app.tg.out[-1][1]
 
         # Open ledger screen
-        await app.callback(U1, {'data': 'pl:ledger:0'})
+        await app.callback(worker, {'data': 'pl:ledger:0'})
         assert 'Пополнение' in app.tg.out[-1][1] and 'Возврат' in app.tg.out[-1][1]
 
         # Wallet stays reachable through Subscription even after access expires.
-        app.db.modify_access(U1, OWNER, 'revoke')
-        await app.show_home(U1)
+        app.db.modify_access(worker, OWNER, 'revoke')
+        await app.show_home(worker)
         assert 'pl:wallet' not in {cb for _, cb in buttons_of(app)}
-        await app.callback(U1, {'data': cb_matching(app, 'access')})
+        await app.callback(worker, {'data': cb_matching(app, 'access')})
         assert 'pl:wallet' in {cb for _, cb in buttons_of(app)}
-        await app.callback(U1, {'data': cb_matching(app, 'pl:wallet')})
+        await app.callback(worker, {'data': cb_matching(app, 'pl:wallet')})
         assert '100,00 ₽' in app.tg.out[-1][1]
-        app.db.block(U1)
-        await app.callback(U1, {'data': 'pl:wallet'})
+        app.db.block(worker)
+        await app.callback(worker, {'data': 'pl:wallet'})
         assert 'Обратись' in app.tg.out[-1][1] or 'ограничен' in app.tg.out[-1][1].lower()
 
         # Verify duplicate leave_for_home fix: '🏠 Главное меню' clears likes_form.awaiting_step while keeping suspended Tokora draft!
@@ -920,9 +969,9 @@ def test_full_worker_clickthrough_no_leaks_and_leave_for_home():
         assert app.likes_store.get_form(U2, 'main')['awaiting_step'] == ''
         assert app.db.draft(U2)['mode'] == 'suspended_order'
 
-        # Audit ALL worker messages produced in U1 & U2 screens: ZERO third-party wording!
+        # Audit ALL worker messages produced in worker & U2 screens: ZERO third-party wording!
         for chat, text, kb in app.tg.out[worker_out_start:]:
-            if chat in (U1, U2):
+            if chat in (worker, U2):
                 blob = (str(text) + ' ' + json.dumps(kb or {}, ensure_ascii=False)).lower()
                 for forbidden in FORBIDDEN_WORKER_TERMS:
                     assert forbidden not in blob, f'Worker output leaked term "{forbidden}": {text}'
@@ -1143,6 +1192,23 @@ def test_every_screen_route_and_volume_bridge_with_real_cabinet_telegram():
                 quantity=50, expected_quote_revision=ws.likes_store.settings()['quote_revision'],
                 expected_rate_k=5000, expected_total_k=250, expected_service_id=5, now_ts=1000,
             )
+
+            # Hub entry entitlement is separate from a paid Soft subscription.
+            # A new, approved member may create a prepaid Likes order, but a denied
+            # member must not reach the balance wizard.
+            from test_workspaces import query
+            access = {'tg_id': U2, 'allowed': True, 'soft_access': False,
+                      'is_approved': True, 'is_blocked': False}
+            press = query(U2, 123, 'create')
+            await ws._handle_chat_update({**press, '_hub_access': access})
+            assert db.user(U2) is None
+            assert 'закрыт' in str(tg.calls[-1][1])
+            await ws._handle_chat_update({**press, '_hub_access': {**access, 'soft_access': True}})
+            assert 'Подписка неактивна' in str(tg.calls[-1][1])
+            summary = HubHttpServer(ws, '')._member_summary(U2)
+            assert not summary['is_active'] and summary['can_create_order']
+            db.block(U2)
+            assert not HubHttpServer(ws, '')._member_summary(U2)['can_create_order']
 
             # Walk every worker route through real CabinetTelegram.scope_buttons
             worker_routes = [

@@ -134,10 +134,13 @@ class LikesUI:
         row = self.app.db.user(uid)
         return bool(row and row['blocked'])
 
-    def _is_active_for_new_work(self, uid: int) -> bool:
-        if self._is_blocked(uid):
-            return False
-        return bool(self.app.db.is_active(uid, self.app.cfg.owner_id))
+    def can_use_balance(self, uid: int) -> bool:
+        # Proxima Likes is paid separately. Entry to the cabinet is still
+        # enforced by the workspace/admission router, and blocks remain valid.
+        if self._owner(uid):
+            return True
+        member = self.app.db.user(uid)
+        return bool(member and not member['blocked'])
 
     def _new_orders_restricted(self, uid: int) -> bool:
         if self._owner(uid):
@@ -167,7 +170,7 @@ class LikesUI:
         return 'pl:wallet'
 
     def _safe_expired_return(self, uid: int) -> tuple:
-        if self._is_active_for_new_work(uid):
+        if self.can_use_balance(uid):
             return [('↶ Главное меню', 'home', None)]
         return [('↶ Мои заказы', 'tasks', None)]
 
@@ -306,8 +309,10 @@ class LikesUI:
     # ---- Worker Method Selector & Wizard ----
 
     async def method_menu(self, uid: int) -> None:
-        if not self._is_active_for_new_work(uid):
+        if not self.can_use_balance(uid):
             return await self.app.access(uid)
+        if not self.app.db.is_active(uid, self.app.cfg.owner_id):
+            return await self.app.create(uid)
         self.clear_ephemeral_inputs(uid)
         likes_ok = self.store.likes_available_for_workers() and not self._new_orders_restricted(uid)
         soft_ok = (not self.app.mode_restricted(uid, 'commentlike')) and self.app.has_order_pool(uid)
@@ -360,7 +365,7 @@ class LikesUI:
         await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
     async def soft_unavailable(self, uid: int) -> None:
-        if not self._is_active_for_new_work(uid):
+        if not self.app.db.is_active(uid, self.app.cfg.owner_id):
             return await self.app.access(uid)
         if self.app.mode_restricted(uid, 'commentlike'):
             rich, plain = screen('♡ Proxima Soft', subtitle='Этот вид заказа сейчас ограничен владельцем.')
@@ -376,7 +381,7 @@ class LikesUI:
         await self.app.tg.rich(uid, rich, plain, keyboard(*buttons))
 
     async def provider_intro(self, uid: int, *, notice: str = '') -> None:
-        if not self._is_active_for_new_work(uid):
+        if not self.can_use_balance(uid):
             return await self.app.access(uid)
         if self._new_orders_restricted(uid):
             return await self.soft_unavailable(uid)
@@ -426,7 +431,7 @@ class LikesUI:
         await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
     async def start_new_form(self, uid: int) -> None:
-        if not self._is_active_for_new_work(uid):
+        if not self.can_use_balance(uid):
             return await self.app.access(uid)
         ok, err_msg = self.store.can_accept_new_orders()
         if not ok or self._new_orders_restricted(uid):
@@ -452,7 +457,7 @@ class LikesUI:
         await self.show_step(uid, 'video')
 
     async def show_step(self, uid: int, step: str, *, error: str = '') -> None:
-        if not self._is_active_for_new_work(uid):
+        if not self.can_use_balance(uid):
             return await self.app.access(uid)
         ok, err_msg = self.store.can_accept_new_orders()
         if not ok or self._new_orders_restricted(uid):
@@ -531,7 +536,7 @@ class LikesUI:
             return await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
     async def show_quote(self, uid: int, *, notice: str = '', reuse_nonce: bool = False) -> None:
-        if not self._is_active_for_new_work(uid):
+        if not self.can_use_balance(uid):
             return await self.app.access(uid)
         ws = self._ws()
         form = self.store.get_form(uid, ws)
@@ -631,7 +636,7 @@ class LikesUI:
         await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
     async def confirm_quote(self, uid: int, nonce: str) -> None:
-        if not self._is_active_for_new_work(uid):
+        if not self.can_use_balance(uid):
             return await self.app.access(uid)
         ws = self._ws()
         now_ts = int(time.time())
@@ -642,6 +647,8 @@ class LikesUI:
                 return
             return await self.render_post_confirm(uid, dict(existing))
 
+        if self._new_orders_restricted(uid):
+            return await self.soft_unavailable(uid)
         form = self.store.get_form(uid, ws)
         if not form or not form['quote_nonce'] or form['quote_nonce'] != nonce:
             if form and form['canonical_video_id'] and form['normalized_username'] and form['quantity']:
@@ -729,7 +736,7 @@ class LikesUI:
         ws = self._ws()
         form = self.store.get_form(uid, ws)
         if topup_mode:
-            if not self._is_active_for_new_work(uid):
+            if not self.can_use_balance(uid):
                 return await self.app.access(uid)
             ok, err = self.store.can_create_invoices()
             if not ok:
@@ -745,7 +752,7 @@ class LikesUI:
             ('Оплачено и ждёт зачисления', rub_display(summary['pending_topup_k'])),
         ]
         rows = []
-        active = self._is_active_for_new_work(uid) and not self._new_orders_restricted(uid)
+        active = self.can_use_balance(uid) and not self._new_orders_restricted(uid)
         can_pay, _ = self.store.can_create_invoices()
         if active and can_pay:
             preset_btns = [(f'{n} ₽', f'pl:buy:{n}', 'primary' if n == 300 else None) for n in TOPUP_PRESETS_RUB]
@@ -774,7 +781,7 @@ class LikesUI:
         await self.app.tg.rich(uid, rich, plain, keyboard(*rows))
 
     async def prompt_custom_topup(self, uid: int) -> None:
-        if not self._is_active_for_new_work(uid):
+        if not self.can_use_balance(uid):
             return await self.app.access(uid)
         ok, err = self.store.can_create_invoices()
         if not ok or self._new_orders_restricted(uid):
@@ -787,7 +794,7 @@ class LikesUI:
         await self.app.tg.rich(uid, rich, plain, keyboard([('↶ Назад', 'pl:topup:wallet', None)]))
 
     async def create_and_show_invoice(self, uid: int, amount_k: int) -> None:
-        if not self._is_active_for_new_work(uid):
+        if not self.can_use_balance(uid):
             return await self.app.access(uid)
         if self._new_orders_restricted(uid):
             return await self.show_wallet(uid, notice='Новые пополнения для этой функции ограничены.')
@@ -837,7 +844,7 @@ class LikesUI:
         if state == 'credited':
             bal_k = self.store.wallet_balance_k(uid)
             btns = []
-            if self._is_active_for_new_work(uid) and form and form['canonical_video_id'] and form['normalized_username'] and form['quantity']:
+            if self.can_use_balance(uid) and form and form['canonical_video_id'] and form['normalized_username'] and form['quantity']:
                 btns.append([('▶ Вернуться к заказу', 'pl:quote', 'success')])
             btns.append([('💳 Баланс', 'pl:wallet', None)])
             rich, plain = compose_screen(
@@ -854,7 +861,7 @@ class LikesUI:
             title = '⌛ Счёт истёк' if state == 'expired' else '× Не удалось создать счёт'
             safe_sub = 'Срок оплаты счёта истёк. Создай новый счёт, если пополнение ещё актуально.' if state == 'expired' else 'Платёжный запрос не подтвердился. Попробуй выставить счёт ещё раз.'
             btns = []
-            if self._is_active_for_new_work(uid):
+            if self.can_use_balance(uid):
                 btns.append([('＋ Создать новый счёт', 'pl:topup:quote' if (form and form['return_target'] == 'quote') else 'pl:topup:wallet', 'primary')])
             btns.append([('↶ Баланс', 'pl:wallet', None)])
             rich, plain = compose_screen(
@@ -998,7 +1005,7 @@ class LikesUI:
         step = (form or {}).get('awaiting_step') or ''
         if not step:
             return False
-        if not self._is_active_for_new_work(uid):
+        if not self.can_use_balance(uid):
             self.store.clear_form_awaiting(uid, ws)
             await self.app.access(uid)
             return True
@@ -1832,7 +1839,7 @@ class LikesUI:
             tid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
             return await self.render_invoice(uid, tid, refresh=True)
         if action == 'backtop':
-            if not self._is_active_for_new_work(uid):
+            if not self.can_use_balance(uid):
                 return await self.show_wallet(uid)
             ws = self._ws()
             form = self.store.get_form(uid, ws)
@@ -1857,14 +1864,17 @@ class LikesUI:
                 return await self.render_user_order(uid, oid, view=view, page=page)
             return await self.render_user_order(uid, oid, view=view, page=page, refresh=(action == 'oref'))
 
-        # Mutating / new order / new invoice worker routes require active access
-        if not self._is_active_for_new_work(uid):
+        # New balance operations require an admitted, unblocked member.
+        # Only the Soft method below requires an active subscription.
+        if not self.can_use_balance(uid):
             return await self.app.access(uid)
 
         if action == 'menu':
             return await self.method_menu(uid)
         if action == 'soft':
             self.clear_ephemeral_inputs(uid)
+            if not self.app.db.is_active(uid, self.app.cfg.owner_id):
+                return await self.app.access(uid)
             if self.app.mode_restricted(uid, 'commentlike') or not self.app.has_order_pool(uid):
                 return await self.soft_unavailable(uid)
             return await self.app.begin(uid, 'commentlike', auto_name=True, from_likes_selector=True)

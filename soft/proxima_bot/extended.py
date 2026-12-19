@@ -373,7 +373,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         self.likes_ui = LikesUI(self, store, service)
 
     def likes_available_for_user(self, uid: int) -> bool:
-        return bool(self.likes_store.likes_available_for_workers() and not self.mode_restricted(uid, 'commentlike'))
+        return bool(self.likes_ui.can_use_balance(uid) and self.likes_store.likes_available_for_workers()
+                    and not self.mode_restricted(uid, 'commentlike'))
 
     def is_likes_key_message(self, uid: int, message: dict) -> bool:
         return bool(hasattr(self, 'likes_ui') and self.likes_ui.is_pending_key_message(uid, message))
@@ -625,7 +626,20 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             [(back,'tools',None)]))
 
     async def create(self,uid:int)->None:
-        if not self.db.is_active(uid,self.cfg.owner_id):return await self.access(uid)
+        if not self.db.is_active(uid,self.cfg.owner_id):
+            if not self.likes_available_for_user(uid):return await self.access(uid)
+            self.likes_ui.clear_ephemeral_inputs(uid)
+            rich,plain=compose_screen(
+                '＋ Новый заказ',
+                callouts=[callout_block(
+                    'Подписка неактивна. Пока доступны только лайки комментариев через Proxima Likes '
+                    'с оплатой с твоего баланса. Для остальных заказов нужна подписка.',
+                    prefix='ℹ️',
+                )],
+            )
+            return await self.tg.rich(uid,rich,plain,keyboard(
+                [('♡ Proxima Likes · NEW','pl:intro','primary')],
+                [('◇ Подписка','access',None)], [HOME_BACK]))
         if not self.has_order_pool(uid):
             if self.likes_available_for_user(uid):
                 rich,plain=compose_screen(
@@ -3788,8 +3802,11 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             return
         if action=='noop':return
         if action.startswith('new:'):
-            if not self.db.is_active(uid,self.cfg.owner_id):return await self.access(uid)
             mode=action[4:]
+            if not self.db.is_active(uid,self.cfg.owner_id):
+                if mode=='commentlike' and self.likes_available_for_user(uid):
+                    return await self.create(uid)
+                return await self.access(uid)
             if mode=='commentlike':
                 if self.likes_available_for_user(uid):
                     return await self.likes_ui.method_menu(uid)
