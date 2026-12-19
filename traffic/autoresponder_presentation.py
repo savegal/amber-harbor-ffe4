@@ -61,6 +61,8 @@ def responder_state(data):
         return "setup", "Добавьте свою рабочую ссылку для ответа."
     if data.get("link_invalid"):
         return "attention", "Ссылка оффера недоступна. Смените ссылку, чтобы продолжить отправку."
+    if data.get("reply_links_invalid"):
+        return "attention", "Автоответы приостановлены. В тексте ответа или подписи кнопки осталась недействительная ссылка оффера."
     if data.get("enabled"):
         return "running", "Ответы отправляются по новым входящим сообщениям."
     return "paused", "Настройки сохранены. Автоответы начнутся после вашего включения."
@@ -70,6 +72,8 @@ def worker_home(data):
     state, reason = responder_state(data)
     heading = "◎ <b>Автоответчик</b>"
     status = f"{STATE_ICONS[state]} <b>{STATE_LABELS[state]}</b>"
+    if state == "attention" and data.get("enabled") and (data.get("link_invalid") or data.get("reply_links_invalid")):
+        status = "🔴 <b>Автоответчик приостановлен</b>"
     rows = []
     if not data.get("active_account_id"):
         text = "\n\n".join([
@@ -98,7 +102,7 @@ def worker_home(data):
             text += f"\n\n! Нет подтверждения отправки: <b>{num(data['unknown'])}</b> сообщений. Они могли дойти. Сначала проверьте историю."
         if data.get("enabled"):
             rows += [[("Ⅱ Приостановить автоответ", f"ar:run:0:{int(data.get('revision') or 0)}")]]
-        if state == "attention":
+        if state == "attention" and not (data.get("link_invalid") or data.get("reply_links_invalid")):
             repair = (
                 ("Заменить рабочий аккаунт", "ar:connect") if not data.get("binding_valid", True) else
                 ("↻ Проверить подключение", "ar:refresh") if data.get("connection_id") else

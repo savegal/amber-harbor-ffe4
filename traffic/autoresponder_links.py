@@ -37,10 +37,9 @@ from autoresponder_service import (
     _notice,
     _primary,
     _worker,
-    allowed,
     now,
+    reply_link_automation_allowed,
     run_db,
-    traffer_autoresponder_feature_enabled_tx,
 )
 from invite_link_rules import OFFER_TOTAL_LINKS_LIMIT, build_invite_link_name
 from offer_tool_links import REPLY, active_links, assigned_link, known_offer_link, link_permissions, reply_manual_key, reply_offer, valid_link
@@ -118,7 +117,7 @@ def queue_replacement_jobs(s, offer_id=None):
     total = 0
     for a in rows:
         worker = s.get(Worker, a.worker_id)
-        if not allowed(worker) or not traffer_autoresponder_feature_enabled_tx(s, worker.tg_id):
+        if not reply_link_automation_allowed(s, worker):
             continue
         profile = s.get(ReplyProfile, a.worker_id)
         target = reply_offer(s, profile)
@@ -236,7 +235,7 @@ def manual_link_tx(s, worker_id, url):
 def response_link_tx(s, j, p):
     """Refresh only links in delayed replies, keeping their captured wording."""
     w = s.get(Worker, j.worker_id)
-    if not w or not traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
+    if not reply_link_automation_allowed(s, w):
         j.status = "cancelled"
         return False
     a = s.get(Auto, j.worker_id)
@@ -273,7 +272,7 @@ def response_link_tx(s, j, p):
                 "Ожидающий текст после замены ссылки длиннее 4096 знаков.",
             )
             w = s.get(Worker, j.worker_id)
-            if w and traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
+            if reply_link_automation_allowed(s, w):
                 _notice(
                     s,
                     w.tg_id,
@@ -310,6 +309,16 @@ def _cleanup(s, j):
     j.remote_state = "cleanup"
 
 
+def cancel_worker_link_jobs_tx(s, worker_id):
+    auto = s.get(Auto, worker_id)
+    if auto:
+        auto.version += 1
+    for job in s.scalars(select(Job).where(Job.worker_id == worker_id,
+                         Job.status.in_(["queued", "processing", "retry"]))):
+        _cleanup(s, job)
+        job.status, job.error = "cancelled", "Доступ к автоответчику отозван."
+
+
 class LinkStore:
     def reconcile(self, restart=False):
         if restart:
@@ -338,7 +347,7 @@ class LinkStore:
             for a in active:
                 p = s.get(ReplyProfile, a.worker_id)
                 w = s.get(Worker, a.worker_id)
-                if not (p and allowed(w) and traffer_autoresponder_feature_enabled_tx(s, w.tg_id)):
+                if not p or not reply_link_automation_allowed(s, w):
                     continue
                 known, _, source_offer = known_offer_link(s, a.worker_id, p.button_url)
                 if known and source_offer is not None and not reply_offer(s, p) and a.status != "choose_offer":
@@ -353,8 +362,7 @@ class LinkStore:
                 if (
                     not a
                     or not a.enabled
-                    or not allowed(w)
-                    or not traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
+                    or not reply_link_automation_allowed(s, w)
                     or not offer
                     or offer.id != j.offer_id
                     or a.version != j.version
@@ -388,8 +396,7 @@ class LinkStore:
             p = s.get(ReplyProfile, j.worker_id)
             offer = reply_offer(s, p) if p else None
             if not (
-                allowed(w)
-                and traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
+                reply_link_automation_allowed(s, w)
                 and a
                 and a.enabled
                 and a.version == j.version
@@ -510,8 +517,7 @@ class LinkStore:
                 and offer
                 and target
                 and target.id == j.offer_id
-                and allowed(w)
-                and traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
+                and reply_link_automation_allowed(s, w)
                 and a
                 and a.enabled
                 and a.version == j.version
@@ -630,7 +636,7 @@ class LinkStore:
             )
             if (
                 normalize_url(old) != normalize_url(link.invite_link)
-                and traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
+                and reply_link_automation_allowed(s, w)
             ):
                 _notice(
                     s,
@@ -663,7 +669,7 @@ class LinkStore:
             if a and a.version == j.version and a.enabled:
                 a.status, a.reason = "error", j.error
                 w = s.get(Worker, j.worker_id)
-                if w and traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
+                if reply_link_automation_allowed(s, w):
                     _notice(
                         s,
                         w.tg_id,

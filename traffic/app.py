@@ -1080,7 +1080,7 @@ async def _dispatch_with_navigation(handler, event, data, chat_id):
     if current.message_id:
         try:
             if restored and (trail.current.startswith("wc:r:") or trail.current.startswith("hub:soft")) and not (
-                route.startswith(("wc:r:", "hub:soft", "hub:traffic", "hub:main", "hub:owner"))
+                route.startswith(("wc:r:", "hub:soft", "hub:traffic", "hub:main", "hub:owner", "hub:workspace"))
             ):
                 worker = await asyncio.to_thread(_load_hub_worker, chat_id)
                 if worker is not None:
@@ -1124,7 +1124,7 @@ async def _dispatch_hub_private(handler, event, data, chat_id):
                 await _remember_owner_origin(key, group)
                 query = query.model_copy(update={"data": route})
                 event = event.model_copy(update={"callback_query": query})
-            elif route in {"menu", "hub:main", "hub:main:notice", "hub:owner", "admin"} or route.startswith("hub:owner:"):
+            elif route in {"menu", "hub:main", "hub:main:notice", "hub:owner", "hub:workspace", "admin"} or route.startswith("hub:owner:"):
                 group = None
                 await _remember_owner_origin(key, None)
             else:
@@ -8935,6 +8935,16 @@ async def _deliver_worker_notification(
                 reply_markup = reply_markup or InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(text="Открыть бота-воронку", callback_data="fb:home")
                 ]])
+            if category_parts[0] == "transition_select_offer":
+                from transition_runtime import transition_choice_tx
+
+                channel = transition_choice_tx(s, notification.worker_id)
+                worker = s.get(Worker, notification.worker_id)
+                if not channel or list(map(str, (channel.id, channel.version))) != category_parts[1:]:
+                    notification.status = "superseded"
+                    s.commit()
+                    return False
+                reply_markup = _transition_choice_markup(s, worker, channel)
             broadcast_retry = category_parts[0] == "broadcast_retry"
             if category_name == _HUB_HOME_FALLBACK_CATEGORY:
                 worker = s.get(Worker, int(notification.worker_id))
@@ -9621,7 +9631,8 @@ async def _open_hub_main_menu(target: Message | CallbackQuery, worker: Worker, s
     rows.extend([
         [InlineKeyboardButton(text="▤ Моя статистика", callback_data="my_stats:overview:pg:0:h"),
          InlineKeyboardButton(text="₽ Выплаты", callback_data="hub:funds")],
-        [InlineKeyboardButton(text="◎ Профиль", callback_data="profile")],
+        [InlineKeyboardButton(text="◈ Мой рабочий кабинет", callback_data="hub:workspace"),
+         InlineKeyboardButton(text="◎ Профиль", callback_data="profile")],
     ])
     if is_owner(worker.tg_id):
         rows.append([InlineKeyboardButton(text="◈ Панель владельца", callback_data="hub:owner")])
@@ -11969,6 +11980,7 @@ async def cmd_menu(m: Message, state: FSMContext, *, new_message: bool = False):
 @dp.callback_query(F.data.in_({
     "hub:soft", "hub:soft_admin", "hub:traffic", "hub:traffic_admin",
     "hub:soft:create", "hub:soft:resume", "hub:soft:accounts", "hub:soft:subscription", "hub:soft:attention", "hub:soft:billing", "hub:soft:analytics",
+    "hub:soft:account_list", "hub:soft:proxies",
 }))
 async def cb_hub_switch(c: CallbackQuery, state: FSMContext):
     data = str(c.data or "")
@@ -11977,6 +11989,7 @@ async def cb_hub_switch(c: CallbackQuery, state: FSMContext):
         "hub:soft:accounts": "open_accounts", "hub:soft:subscription": "open_subscription",
         "hub:soft:attention": "open_attention", "hub:soft:billing": "open_billing",
         "hub:soft:analytics": "open_analytics",
+        "hub:soft:account_list": "open_account_list", "hub:soft:proxies": "open_proxies",
     }
     if data.startswith("hub:soft"):
         await _hub_open_soft(
@@ -12216,6 +12229,37 @@ async def cb_menu(c: CallbackQuery, state: FSMContext):
     if not _worker_can_enter(worker, "traffic"):
         return await c.answer(ACCESS_DENIED if worker.is_blocked else PENDING, show_alert=True)
     await _open_hub_main_menu(c, worker, state, preserve_source=_preserve_notice_message(c, "Открыть Proxima Hub"))
+
+
+@dp.callback_query(F.data == "hub:workspace")
+async def cb_hub_workspace(c: CallbackQuery, state: FSMContext):
+    from hub_workspace import tool_statuses, workspace_panel
+
+    uid = int(c.from_user.id)
+    worker = await asyncio.to_thread(_load_hub_worker, uid)
+    if not worker or not _worker_can_enter(worker, "traffic"):
+        return await c.answer(ACCESS_DENIED, show_alert=True)
+    await _notify_callback_query(c)
+    async with _hub_user_lock(uid):
+        await _leave_hub_soft(uid, worker)
+        await _pause_hub_form(uid, state)
+        if _resolve_hub_worker_section(worker, owner_ids=CFG.ADMIN_IDS) == "soft":
+            await asyncio.to_thread(_set_worker_last_section_sync, uid, "traffic")
+            await asyncio.to_thread(set_setting, f"hub_last:{uid}", "traffic")
+        has_soft = _worker_can_enter(worker, "soft")
+        data = await asyncio.gather(
+            asyncio.to_thread(tool_statuses, worker), asyncio.to_thread(_hub_home_snapshot, worker.id),
+            *([_fetch_soft_member_summary(uid, timeout_seconds=3.4, workspace_status=True)] if has_soft else []),
+            return_exceptions=True,
+        )
+        tools, snapshot, *soft = data
+        if isinstance(tools, Exception):
+            logging.warning("Could not load workspace tools for worker %s", worker.id, exc_info=tools)
+            tools = [("Инструменты", "warning", "сводка недоступна", "profile")]
+        panel, markup = workspace_panel(tools, soft[0] if soft and isinstance(soft[0], dict) else None,
+                                       snapshot[2] if isinstance(snapshot, tuple) else None, has_soft=has_soft,
+                                       owner_view=is_owner(uid))
+        await edit_panel(c.bot, worker, panel, markup, parse_mode="HTML", message=c.message)
 
 
 def _hub_notice_label(item: dict) -> str:
@@ -45286,6 +45330,80 @@ def _transition_setup_text() -> str:
     )
 
 
+def _transition_choice_markup(s, worker, channel, *, offer=None, page=0):
+    from offer_tool_links import active_links, valid_link
+
+    key = f"{channel.id}:{channel.version}"
+    size = 8
+    if offer is None:
+        rows = list(s.scalars(select(Offer).where(Offer.is_open.is_(True), Offer.channel_id.is_not(None))
+                              .order_by(Offer.id.desc()).offset(page * size).limit(size + 1)))
+        buttons = [[InlineKeyboardButton(
+            text=f"{row.title[:36]} · {fmt_price(price_from_cents(_worker_offer_rate_cents(worker, row)))} ₽ за "
+                 + ("подписчика" if row.billing_basis == BILLING_SUBSCRIBER else "заявку"),
+            callback_data=f"ts:offer:{key}:{row.id}", style="success",
+        )] for row in rows[:size]]
+        page_route = f"ts:list:{key}:"
+        back = InlineKeyboardButton(text="Ⅱ Приостановить автозамену", callback_data=f"transition:toggle:{key}:0")
+    else:
+        rows = [row for row in active_links(s, worker.id, offer) if valid_link(row, worker.id, offer)]
+        rows = rows[page * size:(page + 1) * size + 1]
+        buttons = [[InlineKeyboardButton(text=row.link_name[:56], callback_data=f"ts:pick:{key}:{row.id}")]
+                   for row in rows[:size]]
+        page_route = f"ts:page:{key}:{offer.id}:"
+        back = InlineKeyboardButton(text="‹ К офферам", callback_data=f"ts:list:{key}:0")
+    paging = []
+    if page:
+        paging.append(InlineKeyboardButton(text="‹ Ранее", callback_data=f"{page_route}{page - 1}"))
+    if len(rows) > size:
+        paging.append(InlineKeyboardButton(text="Далее ›", callback_data=f"{page_route}{page + 1}"))
+    if paging:
+        buttons.append(paging)
+    return InlineKeyboardMarkup(inline_keyboard=[*buttons, [back]])
+
+
+@dp.callback_query(F.data.regexp(r"^ts:(?:list|offer|pick|page):[0-9:]+$"))
+async def transition_select_offer(c: CallbackQuery):
+    from offer_tool_links import active_links, valid_link
+    from transition_runtime import choose_transition_destination, transition_choice_tx
+
+    if not await _transition_worker_feature_allowed(c):
+        return
+    parts = c.data.split(":")
+    action = parts[1]
+    if len(parts) != (6 if action == "page" else 5) or not all(p.isascii() and p.isdecimal() for p in parts[2:]):
+        return await c.answer("Экран устарел. Откройте переходник заново.", show_alert=True)
+    transition_id, version, target, *rest = map(int, parts[2:])
+    worker = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
+    if not _is_worker_active_for_actions(worker):
+        return await c.answer(ACCESS_DENIED, show_alert=True)
+    if action != "pick":
+        with session() as s:
+            channel = transition_choice_tx(s, worker.id)
+            if not channel or (channel.id, channel.version) != (transition_id, version):
+                return await c.answer("Настройка уже изменилась. Откройте переходник заново.", show_alert=True)
+            offer = s.get(Offer, target) if action != "list" else None
+            if action != "list" and (not offer or not offer.is_open or not offer.channel_id):
+                return await c.answer("Оффер уже недоступен.", show_alert=True)
+            usable = [link for link in active_links(s, worker.id, offer) if valid_link(link, worker.id, offer)] if offer else []
+            if action == "list" or len(usable) > 1:
+                title = f"<b>Выберите ссылку · {html.escape(offer.title)}</b>" if offer else "<b>↻ Переходник ожидает выбора</b>"
+                markup = _transition_choice_markup(s, worker, channel, offer=offer,
+                                                    page=min(target if offer is None else (rest[0] if rest else 0), 10000))
+            else:
+                markup = None
+        if markup is not None:
+            await edit_panel(c.bot, worker, title + "\n\nБот обновит ссылку в привязанной публикации.",
+                             markup, parse_mode="HTML", message=c.message)
+            return await c.answer()
+    applied = await asyncio.to_thread(choose_transition_destination, worker.id, transition_id, version,
+                                      **({"link_id": target} if action == "pick" else {"offer_id": target}))
+    if not applied:
+        return await c.answer("Ссылка или оффер изменились. Откройте выбор заново.", show_alert=True)
+    await _render_transition_menu(c, notice="Обновление публикации в очереди. Бот сообщит, когда заменит ссылку.")
+    await c.answer()
+
+
 def _transition_menu_markup(
     summary: dict | None,
     candidate: dict | None = None,
@@ -45303,6 +45421,11 @@ def _transition_menu_markup(
         transition_version = int(summary.get("version") or 1)
         kb.button(text="→ Открыть привязанную публикацию", url=str(summary["post_url"]))
         if automation_enabled:
+            from transition_runtime import OFFER_SELECTION_REQUIRED
+
+            if summary.get("auto_enabled") and summary.get("status_reason") == OFFER_SELECTION_REQUIRED:
+                kb.button(text="Выбрать новый оффер", callback_data=f"ts:list:{transition_id}:{transition_version}:0",
+                          style="primary")
             kb.button(
                 text=(
                     "Ⅱ Отключить автозамену"

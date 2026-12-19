@@ -123,6 +123,17 @@ def test_hub_http_auth_single_poller_replay_and_sensitive_input_redaction(tmp_pa
                     assert summary['is_active'] is True
                     assert summary['subscription_label'].startswith('до ')
                     assert summary['workspace_label']
+                cab.db.set_proxy_limit(MEMBER, 340_000_000)
+                async with http.get(f'{base}/internal/hub/member/{MEMBER}?view=workspace',
+                                    headers={'X-Hub-Token': TOKEN}) as r:
+                    assert r.status == 200
+                    workspace = await r.json()
+                    assert workspace['running_orders'] == workspace['paused_orders'] == 0
+                    assert workspace['workspace_proxy']['state'] == 'warning'
+                    assert workspace['workspace_proxy']['text'] == 'Кабинет · осталось 340 МБ'
+                async with http.get(f'{base}/internal/hub/member/{MEMBER + 2}?view=workspace',
+                                    headers={'X-Hub-Token': TOKEN}) as r:
+                    assert 'workspace_proxy' not in await r.json()
 
                 # 3. Spoofed / unauthorized update fails closed with 403
                 bad_upd = message(100, MEMBER, '/start')

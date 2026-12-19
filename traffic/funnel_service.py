@@ -115,14 +115,25 @@ def viewer_route(s, funnel, viewer):
     from offer_tool_links import active_links
 
     source = viewer_offer_id(s, viewer)
-    current, link = route(s, funnel)
-    if source is None or current and current.id == source and link:
-        return current, link
+    if source is None:
+        return route(s, funnel)
     offer = s.get(Offer, source)
-    previous = s.get(WorkerOfferLink, viewer.reminder_link_id) if viewer.reminder_link_id else None
+    previous_id = viewer.assigned_link_id or viewer.reminder_link_id
+    previous = s.get(WorkerOfferLink, previous_id) if previous_id else None
     if valid_link(previous, funnel.worker_id, offer):
         return offer, previous
     if offer and offer.is_open:
+        if viewer.assigned_link_id is None:
+            exposed = s.scalars(select(WorkerOfferLink).join(FunnelExposure).where(
+                FunnelExposure.bot_id == viewer.bot_id, FunnelExposure.user_id == viewer.user_id,
+                WorkerOfferLink.offer_id == source, WorkerOfferLink.worker_id == funnel.worker_id,
+            ).order_by(FunnelExposure.shown_at.desc(), WorkerOfferLink.id.desc()))
+            recovered = next((row for row in exposed if valid_link(row, funnel.worker_id, offer)), None)
+            if recovered:
+                return offer, recovered
+        current, link = route(s, funnel)
+        if current and current.id == source and link:
+            return current, link
         return offer, next((row for row in active_links(s, funnel.worker_id, offer)
                             if valid_link(row, funnel.worker_id, offer)), None)
     return offer, None

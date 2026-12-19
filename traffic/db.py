@@ -4850,6 +4850,8 @@ def _migrate_funnel_columns() -> None:
     specifications = {
         "funnel_viewers": {
             "offer_id": "BIGINT",
+            "assigned_link_id": "BIGINT",
+            "switch_gate_pending": "BOOLEAN NOT NULL DEFAULT FALSE",
             "reminder_kind": "VARCHAR(24) NOT NULL DEFAULT ''",
             "reminder_stage": "INTEGER NOT NULL DEFAULT -1",
             "reminder_media_sent": "BOOLEAN NOT NULL DEFAULT FALSE",

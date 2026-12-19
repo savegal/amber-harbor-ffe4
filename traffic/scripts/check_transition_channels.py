@@ -2133,6 +2133,41 @@ def _test_job_preserves_extra_links() -> None:
                     s.get(TransitionJob, unknown_job_id).remote_invite_state
                     == "uncertain"
                 )
+            with Session.begin() as s:
+                for old in s.scalars(select(Offer)):
+                    old.is_open = False
+                a = Offer(title="Выбранный", channel_id=-100822091, price_uah=300, description="", is_open=True)
+                b = Offer(title="Другой", channel_id=-100822092, price_uah=500, description="", is_open=True)
+                s.add_all([a, b])
+                s.flush()
+                choices = [WorkerOfferLink(worker_id=owner.id, offer_id=a.id, invite_link=f"https://t.me/+Selected{index}",
+                                          invite_code=f"Selected{index}", link_name=f"Ссылка {index}") for index in (1, 2)]
+                s.add_all(choices)
+                current = s.scalar(select(TransitionChannel))
+                before = {"kind": "text", "text": f"{NEW_LINK}\n{FOREIGN_LINK}", "entities": []}
+                current.status, current.status_reason = "active", ""
+                current.auto_replace_enabled, current.binding_pending = True, False
+                current.disabled_reason = ""
+                current.snapshot_json = runtime.snapshot_json(before)
+                current.content_fingerprint = snapshot_fingerprint(before)
+                current.current_link_id, current.current_offer_id = stored_created_link.id, new_offer.id
+                current.current_source_url = NEW_LINK
+                current.version += 1
+                s.flush()
+                transition_id, revision, picked, other_offer = current.id, current.version, choices[1].id, b.id
+            runtime.recover_current_offer_jobs()
+            with Session() as s:
+                assert runtime.transition_choice_tx(s, owner.id).id == transition_id
+            assert runtime.choose_transition_destination(owner.id, transition_id, revision, link_id=picked)
+            assert not runtime.choose_transition_destination(owner.id, transition_id, revision, offer_id=other_offer)
+            processed = asyncio.run(runtime.process_due_jobs(
+                bot=fake_bot, total_link_limit=50, build_link_name=lambda *_args: "unused",
+                revoke_orphan=revoke_orphan, deliver_worker_notification=deliver_notice, limit=1,
+            ))
+            assert processed == 1
+            assert fake_bot.edits[-1]["text"] == f"https://t.me/+Selected2\n{FOREIGN_LINK}"
+            with Session() as s:
+                assert s.get(TransitionChannel, transition_id).current_link_id == picked
         finally:
             runtime.session = original_session
             runtime.link_control_enabled = original_control

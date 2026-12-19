@@ -212,13 +212,13 @@ async def fetch_soft_member_summary(
     tg_id: int,
     *,
     timeout_seconds: float = 1.5,
+    workspace_status: bool = False,
 ) -> dict[str, Any] | None:
     """Query Soft's read-only member summary for ``adm_worker_card``."""
     if int(tg_id) <= 0:
         return None
-    status, payload, _err = await _request_json(
-        "GET", f"/internal/hub/member/{int(tg_id)}", timeout_seconds=timeout_seconds
-    )
+    route = f"/internal/hub/member/{int(tg_id)}" + ("?view=workspace" if workspace_status else "")
+    status, payload, _err = await _request_json("GET", route, timeout_seconds=timeout_seconds)
     return payload if status == 200 else None
 
 

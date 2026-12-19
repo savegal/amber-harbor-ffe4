@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, JSON, LargeBinary, String, Text, event, inspect, select, update
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, JSON, LargeBinary, String, Text, event, false, inspect, select, update
 from sqlalchemy.orm import Mapped, mapped_column
 
 from db import Base, Worker
@@ -50,6 +50,8 @@ class FunnelViewer(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     test: Mapped[bool] = mapped_column(Boolean, primary_key=True)
     offer_id: Mapped[int | None] = mapped_column(BigInteger)
+    assigned_link_id: Mapped[int | None] = mapped_column(BigInteger)
+    switch_gate_pending: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     entered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

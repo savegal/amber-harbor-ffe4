@@ -647,7 +647,7 @@ async def deliver_broadcast(bot, bot_id, generation, db, limit=5, *, claim_ttl=C
 
 
 def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
-    from funnel_dialog import Screen, _viewer_config, offer_screen, render_offer, transition_url
+    from funnel_dialog import Screen, _viewer_config, offer_screen, render_offer, switch_gate_screen, transition_url
 
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
@@ -691,6 +691,8 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
         viewer = s.get(FunnelViewer, (bot_id, entry.user_id, entry.test))
         stale = (
             not viewer
+            or (viewer.switch_gate_pending and entry.screen_kind in {"stage", "final"})
+            or (entry.screen_kind == "switch_gate" and not viewer.switch_gate_pending)
             or (entry.screen_kind == "intro" and (viewer.stage >= 0 or viewer.finished_at is not None))
             or (entry.screen_kind == "stage" and (viewer.finished_at is not None or viewer.stage != entry.stage))
             or (entry.screen_kind == "final" and viewer.finished_at is None)
@@ -710,7 +712,7 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
         markup_json = entry.markup_json
         link_id = entry.link_id
         offer = link = None
-        if entry.screen_kind in {"intro", "final"} and link_id is not None:
+        if entry.screen_kind in {"intro", "final", "switch_gate"} and link_id is not None:
             original = s.get(WorkerOfferLink, link_id)
             if original and viewer.offer_id is None:
                 viewer.offer_id = original.offer_id
@@ -726,7 +728,9 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
                 return None
             if link.id != link_id:
                 transit = transition_url(cfg)
-                if entry.screen_kind == "final":
+                if entry.screen_kind == "switch_gate":
+                    rebuilt = switch_gate_screen(offer, link)
+                elif entry.screen_kind == "final":
                     rebuilt = offer_screen(
                         render_offer(cfg["final"], offer, link, transit),
                         offer,
@@ -751,6 +755,7 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
                 text = rebuilt.text
                 markup_json = serialize_markup(rebuilt.markup)
                 link_id = link.id
+                viewer.assigned_link_id = link_id
                 entry.link_id = link_id
                 entry.media_id = rebuilt.media_id
                 entry.media_sent = False

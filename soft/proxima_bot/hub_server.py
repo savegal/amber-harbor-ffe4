@@ -12,6 +12,7 @@ from aiohttp import web
 from .api import ApiError, TelegramError, hub_screen
 from .db import ACTIVE_STATES, MAX_USER_ID, now
 from .message_privacy import neutral_text
+from .proxy_traffic import GB, format_proxy_bytes, free_proxy_allowance
 from .updates import HubUnavailable, UpdateInbox
 
 log = logging.getLogger(__name__)
@@ -124,7 +125,69 @@ class HubHttpServer:
         tg_id = int(raw_id)
         if not 0 < tg_id <= MAX_USER_ID:
             return web.json_response({'ok': False, 'error': 'invalid_tg_id'}, status=400)
-        return web.json_response(self._member_summary(tg_id))
+        summary = self._member_summary(tg_id)
+        if request.query.get('view') == 'workspace' and summary['is_active']:
+            cabinet = self.workspace_app.cabinets[summary['workspace_id']].app
+            async def account_metrics():
+                try:
+                    return await asyncio.wait_for(cabinet.get_main_menu_data(tg_id), timeout=2.6)
+                except (ApiError, TimeoutError):
+                    return {}
+
+            metrics, proxy = await asyncio.gather(account_metrics(), self._workspace_proxy_summary(cabinet, tg_id))
+            if metrics.get('total_accounts') is not None and not metrics.get('accounts_unavailable'):
+                summary['account_count'] = metrics['total_accounts']
+                summary['available_accounts'] = metrics.get('available_accounts')
+            counts = cabinet.db.task_counts(tg_id)
+            summary['running_orders'] = sum(counts.get(state, 0) for state in ('running', 'starting'))
+            summary['paused_orders'] = counts.get('paused', 0)
+            summary['workspace_proxy'] = proxy
+        return web.json_response(summary)
+
+    async def _workspace_proxy_summary(self, cabinet, uid):
+        mode = cabinet.db.order_proxy_mode(uid)
+        if mode == 'personal':
+            managed = getattr(cabinet, 'flash_lite', None)
+            plans = [(row['source'], row['plan_id']) for row in cabinet.db.conn.execute('''
+                SELECT DISTINCT i.source,i.plan_id FROM flash_lite_imports i
+                JOIN flash_lite_lines l USING(client_id) WHERE i.user_id=? AND i.registered=1''', (uid,))] if managed else []
+            if not plans:
+                return {'state': 'neutral', 'text': 'Личные прокси · остаток не измеряется'}
+
+            async def refresh_balances():
+                await managed.warm_usage(plans)
+                slots = asyncio.Semaphore(4)
+
+                async def read(plan):
+                    async with slots:
+                        await managed.usage(*plan)
+
+                await asyncio.gather(*(read(plan) for plan in plans))
+
+            try:
+                await asyncio.wait_for(refresh_balances(), timeout=1.8)
+            except (ApiError, TimeoutError):
+                pass
+            balances = [managed.balances.get(plan, (0, None)) for plan in plans]
+            if any(expires <= now() or not usage or usage.remaining is None for expires, usage in balances):
+                return {'state': 'warning', 'text': 'Остаток Flash уточняется'}
+            active = [usage for _, usage in balances if usage.status == 'active']
+            if not active:
+                return {'state': 'warning', 'text': 'Нет активных пакетов Flash'}
+            remaining = sum(usage.remaining for usage in active)
+            label = 'Flash · осталось ' + format_proxy_bytes(remaining)
+        elif mode in ('shared', 'purchased'):
+            if cabinet.owner(uid):
+                return {'state': 'neutral', 'text': 'Прокси кабинета'}
+            stats = cabinet.db.proxy_overview(uid)
+            allowance = free_proxy_allowance(stats, mode)
+            if allowance is None:
+                return {'state': 'neutral', 'text': 'Прокси кабинета · без месячного лимита'}
+            remaining = max(0, allowance - (stats['used'] - stats['personal'])) + stats['credit']
+            label = 'Кабинет · осталось ' + format_proxy_bytes(remaining)
+        else:
+            return {'state': 'warning', 'text': 'Нужно выбрать источник прокси'}
+        return {'state': 'error' if not remaining else 'warning' if remaining < GB // 2 else 'ready', 'text': label}
 
     async def handle_traffic_link_subscriptions(self, request: web.Request) -> web.Response:
         if (denied := self._check_auth(request)) is not None:
@@ -219,7 +282,8 @@ class HubHttpServer:
         action = body.get('action')
         if action not in ('open_home', 'open_admin', 'open_member_profile', 'open_member_access', 'suspend_draft', 'grant_subscription',
                           'open_create', 'resume_order', 'open_accounts', 'open_subscription', 'open_attention',
-                          'open_billing', 'open_analytics', 'prepare_home_refresh', 'apply_home_refresh'):
+                          'open_billing', 'open_analytics', 'open_account_list', 'open_proxies',
+                          'prepare_home_refresh', 'apply_home_refresh'):
             return web.json_response({'ok': False, 'error': 'unknown_action'}, status=400)
         actor = body.get('owner_tg_id' if action in ('open_member_profile', 'open_member_access') else 'tg_id')
         if type(actor) is not int or not 0 < actor <= MAX_USER_ID:
@@ -289,7 +353,8 @@ class HubHttpServer:
             except (ValueError, PermissionError):
                 return web.json_response({'ok': False, 'error': 'subscription_conflict'}, status=409)
             return web.json_response({'ok': True, 'until': cabinet.format_date(until)})
-        if action in ('open_home', 'open_create', 'resume_order', 'open_accounts', 'open_subscription'):
+        if action in ('open_home', 'open_create', 'resume_order', 'open_accounts', 'open_subscription',
+                      'open_account_list', 'open_proxies'):
             claim = body.get('hub_access')
             if not app.can_user_enter_soft(tg_id, {'_hub_access': claim}) or not await app.hub_entitled(tg_id):
                 return web.json_response({'ok': False, 'error': 'forbidden'}, status=403)
@@ -314,6 +379,8 @@ class HubHttpServer:
                 'open_accounts': lambda: cab.account_imports.start(tg_id, tg_id)
                 if cab.db.is_active(tg_id, app.cfg.owner_id) else cab.access(tg_id),
                 'open_subscription': lambda: cab.access(tg_id),
+                'open_account_list': lambda: cab.accounts(tg_id),
+                'open_proxies': lambda: cab.proxies(tg_id),
             }.get(action, lambda: cab.show_home(tg_id, quick=quick))
             if body.get('install_bottom_keyboard'):
                 await cab.say(tg_id, '🎬 Кабинет TikTok', cab.bottom_keyboard())

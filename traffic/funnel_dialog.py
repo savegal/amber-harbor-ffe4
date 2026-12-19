@@ -112,6 +112,17 @@ def offer_screen(text, offer, link, *, extra=(), check=True, custom_url="", medi
                   invitation=(link.id, utcnow()), media_id=media_id)
 
 
+def switch_gate_screen(offer, link):
+    action = "Подпишитесь на новый канал" if offer.billing_basis == "subscriber" else "Подайте заявку в новый канал"
+    return offer_screen(f"Ваш прогресс сохранён. {action} и нажмите «Продолжить».", offer, link,
+                        extra=((("Продолжить", f"fv:resume:{link.id}"),),), check=False)
+
+
+def offer_switch_screen():
+    return Screen("Предыдущий канал завершил работу или его ссылка недоступна. Ваш прогресс сохранён.",
+                  keyboard((("Продолжить с новым оффером", "fv:switch"),)))
+
+
 def _plan_reminder(viewer, link, minutes, current, *, kind="", stage=-1):
     viewer.reminder_at = current + timedelta(minutes=minutes) if minutes and not viewer.test else None
     viewer.reminder_link_id = link.id if viewer.reminder_at else None
@@ -155,28 +166,30 @@ def viewer_action(bot_id, generation, user_id, update_id, action, *, photo="", a
             return None
         if viewer:
             viewer.offer_id = viewer_offer_id(s, viewer)
+        offer, link = viewer_route(s, funnel, viewer) if viewer else route(s, funnel)
         if viewer and action == "switch":
-            offer, link = route(s, funnel)
-            if link:
-                viewer.offer_id = offer.id
-                _plan_reminder(viewer, link, 0, current)
-                action = "start"
-        else:
-            offer, link = viewer_route(s, funnel, viewer) if viewer else route(s, funnel)
-        if viewer and action.startswith("verify:"):
+            if not link:
+                replacement, replacement_link = route(s, funnel)
+                if replacement_link and replacement.id != viewer.offer_id:
+                    offer, link = replacement, replacement_link
+                    viewer.offer_id = offer.id
+                    viewer.switch_gate_pending = not test and viewer.stage >= 0 and viewer.config.get("gate") == "offer"
+                    _plan_reminder(viewer, link, 0, current)
+            action = "start"
+        if viewer and not viewer.switch_gate_pending and action.startswith("verify:"):
             raw = action.partition(":")[2]
             exposed = s.get(WorkerOfferLink, int(raw)) if raw.isascii() and raw.isdecimal() and len(raw) <= 18 else None
             if exposed and exposed.worker_id == funnel.worker_id and (viewer.offer_id is None or viewer.offer_id == exposed.offer_id):
                 offer, link = s.get(Offer, exposed.offer_id), exposed
         if not link or not offer:
-            if viewer and action == "start" and route(s, funnel)[1]:
-                return Screen("Ссылка прежнего оффера недоступна. Можно продолжить с новым оффером.",
-                              keyboard((("Продолжить с новым оффером", "fv:switch"),)))
+            if viewer and route(s, funnel)[1]:
+                return offer_switch_screen()
             return Screen("Выдача временно приостановлена. Попробуйте зайти позже.")
         if not viewer:
             if action != "start":
                 return Screen("Откройте /start, чтобы начать.")
             viewer = FunnelViewer(bot_id=bot_id, user_id=user_id, test=test, offer_id=offer.id,
+                                  assigned_link_id=link.id,
                                   started_at=current, stage=-1, config=settings(funnel), photos={}, last_update=-1,
                                   last_album="")
             s.add(viewer)
@@ -184,6 +197,8 @@ def viewer_action(bot_id, generation, user_id, update_id, action, *, photo="", a
                 _plan_reminder(viewer, link, viewer.config["start_delay"], current, kind="start", stage=-1)
         elif viewer.offer_id is None:
             viewer.offer_id = offer.id
+        if viewer.switch_gate_pending or not action.startswith("verify:"):
+            viewer.assigned_link_id = link.id
         permission = link_access(s, s.get(Worker, funnel.worker_id).tg_id)
         cfg = _viewer_config(s, funnel, viewer, permission)
         transit = transition_url(cfg)
@@ -226,11 +241,27 @@ def viewer_action(bot_id, generation, user_id, update_id, action, *, photo="", a
                 screen.outbox_id = entry.id
             return screen
 
+        if viewer.switch_gate_pending:
+            if (action != "resume" or parts[1:] != [str(link.id)]
+                    or not offer_action_done(s, bot_id, user_id, offer)):
+                if action == "resume" and parts[1:] == [str(link.id)]:
+                    return Screen("Действие пока не найдено. Откройте канал и попробуйте ещё раз.", alert=True)
+                viewer.last_update = update_id
+                return persist(switch_gate_screen(offer, link), "switch_gate", viewer.stage)
+            viewer.switch_gate_pending = False
+            action = "start"
+            if viewer.finished_at:
+                _plan_reminder(viewer, link, cfg["delay"], current, kind="final")
+            elif viewer.stage < len(cfg["stages"]) and cfg["stages"][viewer.stage]["photos"]:
+                _plan_reminder(viewer, link, cfg.get("screenshots_delay", 30), current,
+                               kind="screenshots", stage=viewer.stage)
         if action == "verify":
             if len(parts) != 2 or parts[1] != str(link.id):
                 return Screen("Ссылка обновилась. Откройте /start, чтобы получить актуальную.", alert=True)
             exposure = s.get(FunnelExposure, (*key[:2], link.id)) if not test else None
             if not test and (not exposure or not present(s, user_id, offer, link, exposure.shown_at)):
+                if not offer.is_open and route(s, funnel)[1]:
+                    return offer_switch_screen()
                 missing = "подайте заявку" if offer.billing_basis == "join_request" else "подпишитесь"
                 return Screen(f"Действие пока не найдено. Откройте канал по кнопке, {missing} и проверьте ещё раз.", alert=True)
             if exposure:
@@ -387,11 +418,12 @@ def due_reminders(bot_id, generation, *, limit=1):
             viewer.reminder_media_sent = False
             viewer.offer_id = viewer_offer_id(s, viewer)
             offer, link = viewer_route(s, funnel, viewer) if viewer.offer_id is not None else (None, None)
-            if not link:
+            if not link or viewer.switch_gate_pending:
                 viewer.reminder_kind = ""
                 viewer.reminder_stage = -1
                 s.flush()
                 continue
+            viewer.assigned_link_id = link.id
             cfg = _viewer_config(s, funnel, viewer, permission, known)
             media = cfg.get("media", {})
             transit = transition_url(cfg)

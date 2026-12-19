@@ -198,6 +198,33 @@ def _access_denied(s, worker_id):
     return bool(access and access.denied)
 
 
+def reply_link_automation_allowed(s, worker):
+    return (allowed(worker) and traffer_autoresponder_feature_enabled_tx(s, worker.tg_id)
+            and not _access_denied(s, worker.id))
+
+
+def _set_manual_reply_link(s, worker, profile, url):
+    from autoresponder_links import manual_link_tx
+    from traffic_link_policy import RESTRICTED, allows_input, remember_reply_offer_url, reply_links_current
+    from transition_posts import replace_snapshot_link, utf16_length
+
+    old = profile.button_url
+    texts = (profile.reply_text, profile.button_text)
+    updated = tuple(replace_snapshot_link(dict(kind="text", text=text, entities=[]), old, url).snapshot["text"]
+                    for text in texts) if old and old != url else texts
+    if utf16_length(updated[0]) > 4096 or utf16_length(updated[1]) > 64:
+        raise ReplyError("После замены ссылки текст или подпись кнопки слишком длинные. Сократите их и повторите.")
+    if not allows_input(s, worker, updated, (url,), previous_texts=texts, previous_urls=(old,)):
+        raise ReplyError(RESTRICTED)
+    if not reply_links_current(s, worker.id, dict(reply_text=updated[0], button_text=updated[1],
+                                button_url=url, use_button=profile.use_button), include_text=True):
+        raise ReplyError("В ответе есть недействительная ссылка оффера. Обновите её в тексте или на кнопке.")
+    if old != url:
+        remember_reply_offer_url(s, worker.id, old)
+    profile.reply_text, profile.button_text, profile.button_url = *updated, url
+    manual_link_tx(s, worker.id, url)
+
+
 def _pairing_allowed(s, worker):
     access = s.get(ReplyWorkerAccess, worker.id)
     return is_owner(worker.tg_id) or bool(access and access.pairing_allowed)
@@ -440,6 +467,12 @@ class Repository:
                 p.revision += 1
             _cancel(s, w.id)
             if denied:
+                from autoresponder_links import cancel_worker_link_jobs_tx
+
+                cancel_worker_link_jobs_tx(s, w.id)
+                s.execute(update(ReplyNotice).where(ReplyNotice.chat_id == w.tg_id,
+                          ReplyNotice.callback.like("ar:%"), ReplyNotice.status.in_(["queued", "queued_urgent"]))
+                          .values(status="cancelled"))
                 s.execute(
                     update(ReplyPairing)
                     .where(
@@ -582,10 +615,7 @@ class Repository:
                     "Ссылка недоступна или оффер уже остановлен. Выберите другую."
                 )
             p = _profile(s, w.id)
-            p.button_url = link.invite_link
-            from autoresponder_links import manual_link_tx
-
-            manual_link_tx(s, w.id, p.button_url)
+            _set_manual_reply_link(s, w, p, link.invite_link)
 
     def snapshot(self, tg_id, stats=True):
         with session() as s, s.begin():
@@ -627,12 +657,14 @@ class Repository:
             )
             from autoresponder_links import snapshot_tx
             from offer_tool_links import known_offer_link, valid_link
+            from traffic_link_policy import reply_links_current
 
             data.update(snapshot_tx(s, w.id))
             known, link, offer_id = known_offer_link(s, w.id, p.button_url)
             offer = s.get(Offer, offer_id) if offer_id else None
             data.update(offer_title=offer.title if offer else "", link_name=link.link_name if link else "",
-                        link_invalid=known and not valid_link(link, w.id, offer))
+                        link_invalid=known and not valid_link(link, w.id, offer),
+                        reply_links_invalid=not reply_links_current(s, w.id, data, include_text=True))
             if stats:
                 from autoresponder_policy import answered_people
                 from autoresponder_analytics import Exposure, metrics
@@ -1295,18 +1327,15 @@ class Repository:
         with session() as s, s.begin():
             w = _worker(s, tg_id=tg_id)
             p = _profile(s, w.id)
-            if field in {"reply_text", "button_text", "button_url"}:
-                from traffic_link_policy import RESTRICTED, allows_input, remember_reply_offer_url
+            if field == "button_url":
+                _set_manual_reply_link(s, w, p, value)
+                return
+            if field in {"reply_text", "button_text"}:
+                from traffic_link_policy import RESTRICTED, allows_input
 
                 previous = getattr(p, field)
-                if field == "button_url":
-                    permitted = allows_input(s, w, urls=(value,), previous_urls=(previous,))
-                else:
-                    permitted = allows_input(s, w, (value,), previous_texts=(previous,))
-                if not permitted:
+                if not allows_input(s, w, (value,), previous_texts=(previous,)):
                     raise ReplyError(RESTRICTED)
-                if field == "button_url" and previous != value:
-                    remember_reply_offer_url(s, w.id, previous)
             if field == "enabled" and expected_revision is not None:
                 # Explicit run/pause buttons are idempotent. Repeated clicks
                 # cannot undo the first one or invalidate its fresh queue.
@@ -1354,10 +1383,6 @@ class Repository:
                     record_tool_tx(s, w.tg_id, "auto_at")
                 return
             setattr(p, field, value)
-            if field == "button_url":
-                from autoresponder_links import manual_link_tx
-
-                manual_link_tx(s, w.id, value)
             if field == "enabled":
                 p.revision += 1
                 _cancel(s, w.id)
@@ -1997,6 +2022,12 @@ class Repository:
                 now() + timedelta(seconds=max(1, retry_after)),
             )
 
+    def notice_allowed(self, tg_id):
+        with session() as s:
+            worker_id = s.scalar(select(Worker.id).where(Worker.tg_id == tg_id))
+            return (traffer_autoresponder_feature_enabled_tx(s, tg_id)
+                    and (worker_id is None or not _access_denied(s, worker_id)))
+
     def recover(self):
         with session() as s, s.begin():
             for r in s.scalars(
@@ -2288,14 +2319,14 @@ class Automation:
             )
 
     async def process_notice(self, bot, row):
+        await self.notice_pacer.wait()
         if (
             row["callback"]
             and row["callback"].startswith("ar:")
-            and not await run_db(traffer_autoresponder_feature_enabled, row["chat_id"])
+            and not await run_db(self.repo.notice_allowed, row["chat_id"])
         ):
             await run_db(self.repo.notice_result, row["id"], "cancelled")
             return
-        await self.notice_pacer.wait()
         keyboard = (
             InlineKeyboardMarkup(
                 inline_keyboard=[

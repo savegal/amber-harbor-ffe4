@@ -1058,6 +1058,14 @@ def main() -> int:
                     await app._hub_notice_view(reader, "read:traffic", return_route="hub:n:traffic:0")
                     soft_notices.assert_not_awaited()
 
+                calls.clear()
+                with patch.object(app.bot.session, "make_request", AsyncMock(side_effect=record_telegram)):
+                    await app.dp.feed_update(app.bot, callback(8895, "hub:workspace", u_5001))
+                workspace = next(method for method in calls if getattr(method, "rich_message", None))
+                assert "Мой рабочий кабинет" in workspace.rich_message["html"]
+                assert workspace.rich_message["html"].count("<table ") == 2
+                assert ("↻ Обновить", "hub:workspace") in current_keyboard()
+
             asyncio.run(run())
         finally:
             if soft_proc is not None and soft_proc.poll() is None:

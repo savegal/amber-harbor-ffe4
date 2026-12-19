@@ -261,9 +261,26 @@ def main() -> int:
                         (BTN_HUB_OFFERS, "hub:traffic"),
                         ("▤ Моя статистика", "my_stats:overview:pg:0:h"),
                         ("₽ Выплаты", "hub:funds"),
+                        ("◈ Мой рабочий кабинет", "hub:workspace"),
                         ("◎ Профиль", "profile"),
                         ("◈ Панель владельца", "hub:owner"),
                     ]
+
+                from hub_workspace import workspace_panel
+
+                panel, actions = workspace_panel(
+                    [("Автоответчик", "ready", "работает", "ar:home"),
+                     ("Переходник", "error", "нужно обновить ссылку", "transition:menu")],
+                    {"is_active": True, "account_count": 143, "available_accounts": 127,
+                     "running_orders": 3, "paused_orders": 1,
+                     "workspace_proxy": {"state": "warning", "text": "Flash · осталось 340 МБ"}},
+                    {"lead_count": 384, "total_earned_cents": 115200}, has_soft=True,
+                )
+                assert panel.rich_html.count("<table ") == 2
+                assert panel.rich_html.index("Переходник") < panel.rich_html.index("Автоответчик")
+                assert "127 из 143 активны" in str(panel) and "340 МБ" in str(panel)
+                assert "1 152" in str(panel).replace("\u202f", " ").replace("\u00a0", " ")
+                assert _flat_cbs(actions)[:2] == [("🔴 Переходник", "transition:menu"), ("🟡 Прокси", "hub:soft:proxies")]
 
                 # Traffic-only worker menu & unavailable summary fallbacks
                 tr_panel = app._hub_main_menu_panel(

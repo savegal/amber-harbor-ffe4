@@ -99,9 +99,26 @@ def reply_offer(s, profile):
     return replacement_offer(s, offer_id) if known and offer_id is not None else None
 
 
+def transition_selection_key(channel_id):
+    return f"traffic_transition_manual:{channel_id}"
+
+
+def transition_selection(s, channel):
+    value = s.scalar(select(Setting.value).where(Setting.key == transition_selection_key(channel.id)))
+    parts = (value or "").split(":")
+    if len(parts) == 3 and all(part.isdecimal() for part in parts) and int(parts[0]) == channel.version:
+        offer = s.get(Offer, int(parts[1]))
+        if offer and offer.is_open and offer.channel_id:
+            return offer, int(parts[2])
+    return None, None
+
+
 def transition_offer(s, channel):
     if not channel:
         return None
+    selected, _ = transition_selection(s, channel)
+    if selected:
+        return selected
     if channel.current_source_url:
         known, _link, offer_id = known_offer_link(s, channel.worker_id, channel.current_source_url)
         return replacement_offer(s, offer_id) if known and offer_id is not None else None
@@ -166,7 +183,7 @@ def active_links(s, worker_id, offer):
 
 
 def active_slots(s, worker_id):
-    from autoresponder_service import traffer_autoresponder_feature_enabled_tx
+    from autoresponder_service import reply_link_automation_allowed
     from transition_runtime import automation_enabled_tx, worker_transition_tx
 
     worker = s.get(Worker, worker_id)
@@ -182,7 +199,7 @@ def active_slots(s, worker_id):
     auto = s.get(ReplyLinkAutomation, worker_id)
     account = s.get(ReplyAccount, profile.active_account_id) if profile and profile.active_account_id else None
     if (auto and auto.enabled and account and account.worker_id == worker_id
-            and traffer_autoresponder_feature_enabled_tx(s, worker.tg_id)):
+            and reply_link_automation_allowed(s, worker)):
         slots[REPLY] = (auto, profile)
     transition = worker_transition_tx(s, worker_id)
     if (transition and transition.status == "active" and not transition.binding_pending
@@ -217,10 +234,12 @@ def assignment(s, worker_id, offer, slots=None):
             pinned[REPLY] = installed[REPLY]
     if TRANSITION in slots:
         channel = slots[TRANSITION]
+        _, selected_link_id = transition_selection(s, channel)
+        pinned[TRANSITION] = by_id.get(selected_link_id)
         _, current, _ = known_offer_link(s, worker_id, channel.current_source_url)
         installed[TRANSITION] = by_id.get(current.id if current else channel.current_link_id)
     pool = list(dict.fromkeys(row for row in [*pinned.values(), *installed.values(), *usable] if row))[:limit]
-    assigned = {slot: row for slot, row in pinned.items() if row in pool}
+    assigned = {slot: row for slot, row in pinned.items() if row is not None}
     for slot, row in installed.items():
         if slot not in assigned and row in pool and row not in assigned.values():
             assigned[slot] = row

@@ -849,6 +849,7 @@ async def check_reliability_and_delivery_edge_cases():
     assert mutate_worker(rel_tg, f"use:{l2_id}")  # Switch offer link to l2 while paused
     assert mutate_worker(rel_tg, "pause:0")
     with db.session() as s, s.begin():
+        s.get(db.WorkerOfferLink, l1_id).is_active = False
         s.get(FunnelViewer, (rel_bot, 77002, False)).reminder_at = datetime.now(timezone.utc) - timedelta(seconds=1)
 
     due_after_resume = due_reminders(rel_bot, 1, limit=5)
@@ -1508,7 +1509,7 @@ def check_pinned_funnel_and_frozen_requests():
     assert viewer_action(bot_id, 1, visitor, 2, f"verify:{one}").text == "✓ Готово! Спасибо."
     assert mutate_worker(worker_tg, f"use:{three}")
     assert viewer_action(bot_id, 1, visitor + 1, 1, "start").invitation[0] == three
-    assert viewer_action(bot_id, 1, visitor, 3, "start").invitation[0] in (one, two)
+    assert viewer_action(bot_id, 1, visitor, 3, "start").invitation[0] == one
     with db.session() as s, s.begin():
         viewer = s.get(FunnelViewer, (bot_id, visitor, False))
         viewer.finished_at = datetime.now(timezone.utc)
@@ -1528,6 +1529,24 @@ def check_pinned_funnel_and_frozen_requests():
     unavailable = viewer_action(bot_id, 1, visitor, 4, "start")
     assert unavailable.markup.inline_keyboard[0][0].callback_data == "fv:switch"
     assert viewer_action(bot_id, 1, visitor, 5, "switch").invitation[0] == three
+    gated = visitor + 2
+    cfg = {**default_config(), "gate": "offer", "stages": [{"text": "Скриншоты", "photos": 2, "phrases": []}]}
+    with db.session() as s, s.begin():
+        s.add(FunnelViewer(bot_id=bot_id, user_id=gated, test=False, offer_id=aid, assigned_link_id=one,
+                           stage=0, config=cfg, photos={"saved-photo": 0}, last_update=1,
+                           started_at=shown, entered_at=shown))
+    switch = viewer_action(bot_id, 1, gated, 2, "done:0:1")
+    assert switch.markup.inline_keyboard[0][0].callback_data == "fv:switch"
+    gate = viewer_action(bot_id, 1, gated, 3, "switch")
+    assert gate.screen_kind == "switch_gate" and gate.invitation[0] == three
+    record_exposure(bot_id, gated, *gate.invitation)
+    assert viewer_action(bot_id, 1, gated, 4, f"resume:{three}").alert
+    assert viewer_action(bot_id, 1, gated, 5, "photo", photo="ignored").screen_kind == "switch_gate"
+    with db.session() as s, s.begin():
+        s.add(db.Lead(offer_id=bid, worker_id=wid, user_tg_id=gated, invited_by_link=urls[2],
+                      invited_by_code="PinnedB1", created_at=gate.invitation[1]))
+    stage = viewer_action(bot_id, 1, gated, 6, f"resume:{three}")
+    assert stage.screen_kind == "stage" and "1/2" in stage.text
     print("PASS: pinned offer, archived verification, and stable Kyiv conversion day after finalization")
 
 

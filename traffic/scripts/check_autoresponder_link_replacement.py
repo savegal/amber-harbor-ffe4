@@ -26,6 +26,7 @@ from autoresponder_models import (
     ReplyLinkAutomation as Auto,
     ReplyLinkJob as Job,
     ReplyOutgoing,
+    ReplyProfile,
 )
 from autoresponder_service import Automation, ReplyError, now
 from telegram_mutations import TelegramMutationGate
@@ -126,7 +127,8 @@ def setup(api):
     old_offer = offer(opened=False)
     old = f"https://t.me/+Old{tg}"
     personal(wid, old_offer, old)
-    repo.change(tg, "button_url", old)
+    with db.session() as s, s.begin():
+        s.get(ReplyProfile, wid).button_url = old  # Settings saved before this offer closed.
     repo.change(
         tg,
         "reply_text",
@@ -511,7 +513,11 @@ async def checks():
                         db.InviteLinkRevocation.invite_link == result["remote_url"]
                     )
                 )
-                assert s.get(links.ReplyProfile, c["wid"]).reply_text == original
+                saved_text = s.get(ReplyProfile, c["wid"]).reply_text
+                if race == "manual":
+                    assert saved_text.count("https://example.net/manual") == 2 and c["old"] + "Extra" in saved_text
+                else:
+                    assert saved_text == original
                 assert not s.scalar(
                     select(db.WorkerOfferLink.id).where(
                         db.WorkerOfferLink.worker_id == c["wid"],
@@ -638,6 +644,8 @@ async def checks():
     c = setup(api)
     repo.change(c["tg"], "button_url", "https://t.me/+OtherWorkersLink")
     rejected(lambda: enable(c))
+    with db.session() as s, s.begin():
+        s.get(db.Offer, c["old_offer"]).is_open = True
     repo.change(c["tg"], "button_url", c["old"])
     await fixture.feed(bot, c["tg"], "ar:autolink")
     assert any(
@@ -654,6 +662,27 @@ async def checks():
     with db.session() as s:
         assert not s.get(Auto, c["wid"]).enabled
     rejected(lambda: enable(c))
+
+    c = setup(api)
+    assert repo.snapshot(c["tg"])["reply_links_invalid"]
+    target = "https://t.me/+ManualRepair"
+    target_id = personal(c["wid"], offer(), target)
+    enable(c)
+    engine.store.reconcile()
+    assert repo.set_worker_access(999, c["wid"], True, 0)
+    engine.store.reconcile()
+    assert engine.store.claim() is None
+    from offer_tool_links import active_slots, REPLY
+    with db.session() as s:
+        assert REPLY not in active_slots(s, c["wid"])[0]
+        assert s.get(ReplyProfile, c["wid"]).button_url == c["old"]
+    assert repo.set_worker_access(999, c["wid"], False, 1)
+    assert not repo.snapshot(c["tg"])["enabled"]
+    await fixture.feed(bot, c["tg"], f"ar:link:{target_id}")
+    repaired = repo.snapshot(c["tg"])
+    assert repaired["button_url"] == target
+    assert repaired["reply_text"].count(target) == 2 and c["old"] + "Extra" in repaired["reply_text"]
+    assert "https://example.org/" in repaired["reply_text"] and not repaired["reply_links_invalid"]
     db.ensure_schema()  # No destructive migration and preserves existing data.
     print(
         "PASS own-link validation; real UI; blacklist invalidation; schema replay",
