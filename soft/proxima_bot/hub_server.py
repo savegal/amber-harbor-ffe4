@@ -176,6 +176,11 @@ class HubHttpServer:
                 return {'state': 'warning', 'text': 'Нет активных пакетов Flash'}
             remaining = sum(usage.remaining for usage in active)
             label = 'Flash · осталось ' + format_proxy_bytes(remaining)
+            queued = sum(usage.queued or 0 for usage in active)
+            if queued and not remaining:
+                return {'state': 'warning', 'text': f'Flash · {format_proxy_bytes(queued)} ждёт активации'}
+            if queued:
+                label += f' · ждёт активации {format_proxy_bytes(queued)}'
         elif mode in ('shared', 'purchased'):
             if cabinet.owner(uid):
                 return {'state': 'neutral', 'text': 'Прокси кабинета'}

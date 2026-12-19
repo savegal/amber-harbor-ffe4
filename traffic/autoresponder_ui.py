@@ -42,7 +42,7 @@ from db import session
 from utils import edit_panel, fmt_price, price_from_cents
 from rich_ui import RichPanel, details, disabled_button
 from help_posts import post as help_post, structured_html_post
-from autoresponder_presentation import worker_home, responder_state, rich_article
+from autoresponder_presentation import autolink_label, worker_home, responder_state, rich_article
 from recruitment_service import RECRUITMENT
 
 router = Router(name="profile_autoresponder")
@@ -113,7 +113,7 @@ def settings_panel(data):
         "⚙ <b>Настройки автоответа</b>", "",
         "<b>Формат:</b> " + ("текст и кнопка со ссылкой" if data["use_button"] else "текст, затем ссылка отдельным сообщением"),
         f"<b>Задержка:</b> {data['delay_seconds']} сек. после входящего",
-        "<b>Автозамена ссылки:</b> " + ("включена" if data.get("auto_link_enabled") else "выключена"),
+        "<b>Автозамена ссылки:</b> " + autolink_label(data),
         "", "Текст и ссылку собеседник получает от рабочего аккаунта. Предпросмотр отправляется только вам.",
         "Изменения действуют для новых ответов. Чтобы остановить текущую очередь, приостановите автоответ.",
     ]
@@ -457,7 +457,8 @@ async def action(c: CallbackQuery, state: FSMContext):
                 c.message,
                 c.from_user.id,
                 "↻ <b>Автозамена личной ссылки</b>\n\n"
-                + ("● Включена" if profile["auto_link_enabled"] else "○ Выключена")
+                + ("Ⅱ " if profile.get("auto_link_status") == "access_paused"
+                   else "● " if profile["auto_link_enabled"] else "○ ") + autolink_label(profile).capitalize()
                 + "\n\n"
                 "Ручной выбор сохраняется, пока ссылка действует. Если ссылка перестанет работать, "
                 "бот проверит другие ссылки того же оффера и при необходимости создаст ссылку в пределах лимита.\n\n"

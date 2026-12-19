@@ -199,8 +199,19 @@ def _access_denied(s, worker_id):
 
 
 def reply_link_automation_allowed(s, worker):
-    return (allowed(worker) and traffer_autoresponder_feature_enabled_tx(s, worker.tg_id)
-            and not _access_denied(s, worker.id))
+    if not allowed(worker) or not traffer_autoresponder_feature_enabled_tx(s, worker.tg_id):
+        return False
+    access = s.get(ReplyWorkerAccess, worker.id)
+    return not (access and (access.denied or access.link_resume_required))
+
+
+def _record_reply_start_tx(s, worker):
+    from recruitment_funnel import record_tool_tx
+
+    access = s.get(ReplyWorkerAccess, worker.id)
+    if access and access.link_resume_required:
+        access.link_resume_required = False
+    record_tool_tx(s, worker.tg_id, "auto_at")
 
 
 def _set_manual_reply_link(s, worker, profile, url):
@@ -459,6 +470,7 @@ class Repository:
                 s.add(access)
             access.denied = bool(denied)
             access.revision = revision + 1
+            access.link_resume_required = True
             # Restoring permission also leaves the responder paused. This
             # invalidates any late settings write from before the restriction.
             p = s.get(ReplyProfile, w.id)
@@ -1325,6 +1337,8 @@ class Repository:
         }:
             raise ReplyError("Неизвестная настройка.")
         with session() as s, s.begin():
+            if field == "enabled":
+                _begin_pairing_write(s)
             w = _worker(s, tg_id=tg_id)
             p = _profile(s, w.id)
             if field == "button_url":
@@ -1378,18 +1392,14 @@ class Repository:
                     raise ReplyError("Состояние автоответчика изменилось. Обновите экран и повторите действие.")
                 _cancel(s, w.id)
                 if value:
-                    from recruitment_funnel import record_tool_tx
-
-                    record_tool_tx(s, w.tg_id, "auto_at")
+                    _record_reply_start_tx(s, w)
                 return
             setattr(p, field, value)
             if field == "enabled":
                 p.revision += 1
                 _cancel(s, w.id)
                 if value:
-                    from recruitment_funnel import record_tool_tx
-
-                    record_tool_tx(s, w.tg_id, "auto_at")
+                    _record_reply_start_tx(s, w)
             # Existing jobs retain the captured answer, as in Startup. Template
             # edits apply to new jobs and must not silently lose queued leads.
 

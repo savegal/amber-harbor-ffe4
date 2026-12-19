@@ -1066,6 +1066,26 @@ def main() -> int:
                 assert workspace.rich_message["html"].count("<table ") == 2
                 assert ("↻ Обновить", "hub:workspace") in current_keyboard()
 
+                async def press_workspace_panel(update_id, route):
+                    trail = app._navigation.load(u_5001.id)
+                    incoming = callback(update_id, route, u_5001)
+                    query = incoming.callback_query
+                    message = query.message.model_copy(update={"message_id": trail.message_id})
+                    await app.dp.feed_update(app.bot, incoming.model_copy(update={
+                        "callback_query": query.model_copy(update={"message": message}),
+                    }))
+
+                with patch.object(app.bot.session, "make_request", AsyncMock(side_effect=record_telegram)):
+                    assert app._navigation.load(u_5001.id).current == "hub:workspace"
+                    await press_workspace_panel(8896, "hub:soft:account_list")
+                    account_panel = app._navigation.load(u_5001.id)
+                    assert account_panel.current == "hub:soft:account_list" and account_panel.previous[-1] == "hub:workspace"
+                    calls.clear()
+                    await press_workspace_panel(8897, "hub:back")
+                    assert app._navigation.load(u_5001.id).current == "hub:workspace"
+                    assert any("Мой рабочий кабинет" in method.rich_message["html"]
+                               for method in calls if getattr(method, "rich_message", None))
+
             asyncio.run(run())
         finally:
             if soft_proc is not None and soft_proc.poll() is None:

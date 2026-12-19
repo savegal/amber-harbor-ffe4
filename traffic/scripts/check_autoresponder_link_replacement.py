@@ -677,12 +677,32 @@ async def checks():
         assert REPLY not in active_slots(s, c["wid"])[0]
         assert s.get(ReplyProfile, c["wid"]).button_url == c["old"]
     assert repo.set_worker_access(999, c["wid"], False, 1)
-    assert not repo.snapshot(c["tg"])["enabled"]
+    restored = repo.snapshot(c["tg"])
+    assert not restored["enabled"] and restored["auto_link_status"] == "access_paused"
+    enable(c, False)
+    enable(c, True)
+    engine.store.reconcile()
+    assert engine.store.claim() is None
+    with db.session() as s:
+        assert REPLY not in active_slots(s, c["wid"])[0]
+        assert s.get(ReplyProfile, c["wid"]).button_url == c["old"]
     await fixture.feed(bot, c["tg"], f"ar:link:{target_id}")
     repaired = repo.snapshot(c["tg"])
     assert repaired["button_url"] == target
+    assert repaired["auto_link_status"] == "access_paused"
     assert repaired["reply_text"].count(target) == 2 and c["old"] + "Extra" in repaired["reply_text"]
     assert "https://example.org/" in repaired["reply_text"] and not repaired["reply_links_invalid"]
+    repo.change(c["tg"], "enabled", True, expected_revision=repaired["revision"])
+    started = repo.snapshot(c["tg"])
+    assert started["enabled"] and started["auto_link_status"] == "ready"
+    repo.change(c["tg"], "enabled", False, expected_revision=started["revision"])
+    next_offer = offer()
+    next_url = "https://t.me/+AfterVoluntaryPause"
+    personal(c["wid"], next_offer, next_url)
+    engine.store.reconcile()
+    assert await run_link(bot, engine)
+    after_pause = repo.snapshot(c["tg"])
+    assert after_pause["button_url"] == next_url and not after_pause["enabled"]
     db.ensure_schema()  # No destructive migration and preserves existing data.
     print(
         "PASS own-link validation; real UI; blacklist invalidation; schema replay",

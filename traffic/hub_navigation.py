@@ -10,7 +10,7 @@ from db import get_setting, set_setting
 
 _ROOTS = {"menu": "hub:main", "hub:main:notice": "hub:main", "admin": "hub:owner"}
 _VIEWS = re.compile(
-    r"(?:hub:(?:main|traffic(?:_admin)?|soft(?:_admin|:(?:attention|billing|analytics|subscription))?"
+    r"(?:hub:(?:main|workspace|traffic(?:_admin)?|soft(?:_admin|:(?:attention|billing|analytics|subscription|account_list|proxies))?"
     r"|owner(?::[a-z_]+)?|profile|funds|preferences|access|worker(?:-access)?:[0-9]+(?::(?:pg|team):[0-9]+)?)"
     r"|hub:n:(?:settings|(?:all|traffic|soft|mix|traffic-item|soft-item):[0-9:a-f]+)"
     r"|(?:adm_soft_controls|adm_soft_profile|offers|adm_offers|adm_workers|adm_w|adm_wr|adm_worker_profile|adm_worker_offers"
@@ -22,6 +22,7 @@ _VIEWS = re.compile(
     r"|transition|help)(?::[a-z0-9_]+)*"
     r"|fb:(?:home|stats|days:(?:7|30)|breakdown:[0-9]+|offers(?::[0-9]+)?|links:[0-9]+(?::[0-9]+)?)"
     r"|afb:(?:home(?::[0-9]+)?|worker:[0-9]+)"
+    r"|ar:home|ts:list:[0-9]+:[0-9]+:[0-9]+"
     r"|wc:r:[0-9a-f]{32})\Z"
 )
 _INELIGIBLE = re.compile(r":(?:confirm|apply|save|toggle|delete|cancel|reset|set|grant|revoke|approve|reject|pay|block|unblock)(?::|$)")

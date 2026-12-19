@@ -495,6 +495,7 @@ def missing_schema_items(target_engine=None) -> list[str]:
         funnel_models.ToolInviteAttempt.__tablename__,
         autoresponder_models.ReplyAccount.__tablename__,
         autoresponder_models.ReplyProfile.__tablename__,
+        autoresponder_models.ReplyWorkerAccess.__tablename__,
         autoresponder_models.ReplyLinkAutomation.__tablename__,
         autoresponder_models.ReplyLinkJob.__tablename__,
         _db.Worker.__tablename__,

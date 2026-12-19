@@ -4670,7 +4670,7 @@ def ensure_schema():
                 )
 
             init_db()  # also enables WAL for the sync engine
-            _migrate_pairing_owner_approval()
+            _migrate_autoresponder_access_columns()
             _migrate_recruitment_funnel_columns()
             _migrate_funnel_columns()
             _migrate_team_group_leave_reason_text()
@@ -4776,11 +4776,14 @@ def ensure_schema():
             raise
         _SCHEMA_READY = True
 
-def _migrate_pairing_owner_approval() -> None:
+def _migrate_autoresponder_access_columns() -> None:
     with engine.begin() as connection:
-        for table, field in (("ar_pairings", "owner_approved"), ("ar_worker_access", "pairing_allowed")):
-            if field not in {column["name"] for column in inspect(connection).get_columns(table)}:
-                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {field} BOOLEAN NOT NULL DEFAULT FALSE")
+        for table, fields in (("ar_pairings", ("owner_approved",)),
+                              ("ar_worker_access", ("pairing_allowed", "link_resume_required"))):
+            columns = {column["name"] for column in inspect(connection).get_columns(table)}
+            for field in fields:
+                if field not in columns:
+                    connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {field} BOOLEAN NOT NULL DEFAULT FALSE")
 
 
 def _migrate_admin_notification_buttons() -> None:

@@ -35,6 +35,14 @@ def main() -> int:
     assert switched.previous == ("hub:main", "offers:page:3")
     assert switched.next(switched.previous[-1], 43, back=True, reset=False).previous == ("hub:main",)
     assert switched.next("hub:main", 43, back=False, reset=True).previous == ()
+    workspace = root.next(readable("hub:workspace"), 42, back=False, reset=False)
+    for route in ("hub:soft:account_list", "hub:soft:proxies", "ar:home", "fb:home", "ts:list:7:3:0"):
+        section = workspace.next(readable(route), 42, back=False, reset=False)
+        assert section.previous[-1] == "hub:workspace"
+        assert section.next("hub:workspace", 42, back=True, reset=False) == workspace
+    assert readable("hub:soft:accounts") is None  # Starts an import draft.
+    assert readable("ts:offer:7:3:5") is None  # May schedule a replacement immediately.
+    assert readable("ts:pick:7:3:5") is None
     assert readable("adm_payments:pending:3") == "adm_payments:pending:3"
     assert readable("payout:confirm:3") is None
     assert readable("adm_payments:approve:3") is None

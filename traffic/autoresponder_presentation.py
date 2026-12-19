@@ -68,6 +68,12 @@ def responder_state(data):
     return "paused", "Настройки сохранены. Автоответы начнутся после вашего включения."
 
 
+def autolink_label(data):
+    if data.get("auto_link_status") == "access_paused":
+        return "на паузе до включения автоответчика"
+    return "включена" if data.get("auto_link_enabled") else "выключена"
+
+
 def worker_home(data):
     state, reason = responder_state(data)
     heading = "◎ <b>Автоответчик</b>"
@@ -92,7 +98,7 @@ def worker_home(data):
         text = "\n\n".join([
             heading, status + "\n" + reason,
             f"Рабочий аккаунт · <b>{html.escape(account)}</b>\nОффер · <b>{offer}</b>\n"
-            f"Ссылка · <b>{link}</b>\nАвтозамена · {'включена' if data.get('auto_link_enabled') else 'выключена'}",
+            f"Ссылка · <b>{link}</b>\nАвтозамена · {autolink_label(data)}",
             "<b>Текущий ответ</b>\n<blockquote>" + html.escape(clip(data.get("reply_text") or "Текст не добавлен", 160)) + "</blockquote>",
             "<b>Результаты · всё время</b>\n"
             f"Написали · <b>{num(data.get('people'))}</b>\nПолучили ответ · <b>{num(data.get('answered'))}</b>\n"

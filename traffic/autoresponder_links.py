@@ -31,6 +31,7 @@ from autoresponder_models import (
     ReplyLinkAutomation as Auto,
     ReplyLinkJob as Job,
     ReplyProfile,
+    ReplyWorkerAccess,
 )
 from autoresponder_service import (
     ReplyError,
@@ -139,7 +140,10 @@ def queue_activation_tx(s, offer):
 def snapshot_tx(s, worker_id):
     a = s.get(Auto, worker_id)
     status, reason = (a.status, a.reason) if a else ("off", "")
-    if a and a.enabled:
+    access = s.get(ReplyWorkerAccess, worker_id)
+    if a and a.enabled and access and access.link_resume_required:
+        status, reason = "access_paused", "Включите автоответчик, чтобы возобновить автозамену."
+    elif a and a.enabled:
         p = s.get(ReplyProfile, worker_id)
         offer = reply_offer(s, p) if p else None
         known, link, _ = known_offer_link(s, worker_id, p.button_url) if p else (False, None, None)
@@ -202,7 +206,7 @@ def set_enabled(tg_id, enabled, expected_version):
             )
             .values(status="cancelled", error="Настройка автозамены изменена.")
         )
-        offer = reply_offer(s, p) if enabled else None
+        offer = reply_offer(s, p) if enabled and reply_link_automation_allowed(s, w) else None
         if offer:
             a.status, a.reason = "pending", "Обновление ссылки в очереди."
             queue(s, a, offer)

@@ -86,7 +86,7 @@ def workspace_panel(tools, summary, today, *, has_soft, owner_view=False):
         total = summary.get("account_count")
         ready = summary.get("available_accounts")
         if not total:
-            accounts = ("warning", "пул пуст", "hub:soft:accounts") if total == 0 else (
+            accounts = ("warning", "пул пуст", "hub:soft:account_list") if total == 0 else (
                 "warning", "сводка недоступна", "hub:soft:account_list")
         elif ready is None:
             accounts = ("warning", f"{fmt_count(total)} в пуле · статус уточняется", "hub:soft:account_list")

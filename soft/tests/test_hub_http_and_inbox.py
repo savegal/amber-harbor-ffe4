@@ -7,12 +7,17 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiohttp
 
 from proxima_bot.advanced_db import ExtendedStore
 from proxima_bot.config import Config
+from proxima_bot.db import now
+from proxima_bot.flash import FlashUsage
 from proxima_bot.hub_server import HubHttpServer
 from proxima_bot.updates import UpdateInbox
 from proxima_bot.workspace_app import WorkspaceApp
@@ -22,6 +27,34 @@ from test_workspaces import Transport, message, query
 TOKEN = "synthetic-hub-secret-for-tests-123456"
 OWNER = 99
 MEMBER = 5001
+
+
+def test_workspace_proxy_summary_distinguishes_flash_activation_from_exhaustion(tmp_path):
+    async def run():
+        with closing(ExtendedStore(str(tmp_path / 'workspace.sqlite3'))) as store:
+            store.register(MEMBER)
+            store.conn.execute('UPDATE personal_proxy_config SET member_id=?', (MEMBER,))
+            store.conn.execute('''INSERT INTO flash_lite_imports(client_id,source,plan_id,user_id,registered)
+                VALUES ('purchase','main','plan',?,1)''', (MEMBER,))
+            store.conn.execute("INSERT INTO flash_lite_lines(proxy_id,client_id) VALUES ('proxy','purchase')")
+            managed = SimpleNamespace(balances={}, warm_usage=AsyncMock(), usage=AsyncMock())
+            cabinet = SimpleNamespace(db=store, flash_lite=managed)
+            server = HubHttpServer(None, TOKEN)
+            plan = ('main', 'plan')
+
+            managed.balances[plan] = (now()+60, FlashUsage('plan', 'Flash', 0, 0, 0, 1_000_000_000))
+            pending = await server._workspace_proxy_summary(cabinet, MEMBER)
+            assert pending == {'state': 'warning', 'text': 'Flash · 1 ГБ ждёт активации'}
+
+            managed.balances[plan] = (now()+60, FlashUsage('plan', 'Flash', 0, 340_000_000, 340_000_000, 1_000_000_000))
+            partial = await server._workspace_proxy_summary(cabinet, MEMBER)
+            assert partial == {'state': 'warning', 'text': 'Flash · осталось 340 МБ · ждёт активации 1 ГБ'}
+
+            managed.balances[plan] = (now()+60, FlashUsage('plan', 'Flash', 1_000_000_000, 0, 1_000_000_000, 0))
+            exhausted = await server._workspace_proxy_summary(cabinet, MEMBER)
+            assert exhausted == {'state': 'error', 'text': 'Flash · осталось 0 Б'}
+
+    asyncio.run(run())
 
 
 def test_parent_dotenv_is_never_loaded(tmp_path):
