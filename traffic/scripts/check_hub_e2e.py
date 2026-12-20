@@ -859,7 +859,7 @@ def main() -> int:
                     calls.clear()
                     reject_rich = True
                     await app.dp.feed_update(app.bot, callback(8865, "my_stats:overview:pg:0:h", fresh))
-                    assert any("Моя статистика" in (getattr(method, "text", None) or "") for method in calls)
+                    assert any("Общая статистика" in (getattr(method, "text", None) or "") for method in calls)
                     assert ("‹ Назад", "hub:main") in current_keyboard()
                     reject_rich = False
 

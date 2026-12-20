@@ -34,6 +34,7 @@ from stats_service import (
     get_worker_effective_total_leads as _stats_get_worker_effective_total_leads,
     get_best_offer_id_for_worker as _stats_get_best_offer_id_for_worker,
 )
+from worker_link_stats import offer_day_totals as _worker_offer_day_totals
 
 # --- injected: _BaseMiddleware alias for aiogram v2/v3 ---
 try:
@@ -978,7 +979,7 @@ if bot is not None:
     bot.session.middleware(_retry_bot_connection)
 dp = Dispatcher()
 import autoresponder_ui as _autoresponder
-from rich_ui import RichPanel, markdown_card, disabled_button, panel_text
+from rich_ui import RichPanel, legacy_html, markdown_card, disabled_button, panel_text
 from help_posts import post as help_post, post_actions as help_post_actions
 from autoresponder_models import ReplyWorkerAccess
 import autoresponder_admin as _autoresponder_admin
@@ -5899,13 +5900,124 @@ def _extract_offer_links_total_from_text(text: str | None) -> int | None:
         return None
 
 
+_LINKS_FROM_MAIN = -2
+_LINKS_LISTS = ("work", "archive", "available")
+_LINKS_LIST_PAGE_SIZE = 6
+
+
+def _worker_links_back(offer_page: int) -> str:
+    if offer_page == _LINKS_FROM_MAIN:
+        return "hub:main"
+    page, tab = divmod(-offer_page - 3, len(_LINKS_LISTS))
+    return f"hub:links:{_LINKS_LISTS[tab]}:{page}"
+
+
+def _worker_links_source(tab: str, page: int) -> int:
+    return -3 - page * len(_LINKS_LISTS) - _LINKS_LISTS.index(tab)
+
+
+def _worker_link_history_exists(worker_id: int, offer_id):
+    return or_(
+        select(WorkerOfferLink.id).where(WorkerOfferLink.worker_id == worker_id,
+                                         WorkerOfferLink.offer_id == offer_id).exists(),
+        select(Lead.id).where(Lead.worker_id == worker_id, Lead.offer_id == offer_id).exists(),
+        select(OfferWorkerFinal.id).where(OfferWorkerFinal.worker_id == worker_id,
+                                          OfferWorkerFinal.offer_id == offer_id).exists(),
+    )
+
+
+def _worker_links_landing(worker_id: int, tab: str | None, page: int, *, owner_view: bool = False):
+    with session() as s:
+        _channel_admins.begin_report_snapshot(s)
+        stats = {row["offer_id"]: row for row in _stats_build_worker_offer_stats_rows(s, worker_id)}
+        issued = dict(s.execute(
+            select(WorkerOfferLink.offer_id, func.max(case((WorkerOfferLink.is_active.is_(True), 1), else_=0)))
+            .where(WorkerOfferLink.worker_id == worker_id).group_by(WorkerOfferLink.offer_id)
+        ).all())
+        offers = s.scalars(select(Offer).where(
+            or_(Offer.is_open.is_(True), Offer.id.in_(stats))
+        ).order_by(Offer.id.desc())).all()
+        open_offers = [ofr for ofr in offers if ofr.is_open]
+        working = [ofr for ofr in open_offers if issued.get(ofr.id)
+                   or stats.get(ofr.id, {}).get("lead_count") or stats.get(ofr.id, {}).get("subscriber_count")]
+        archive = [ofr for ofr in offers if not ofr.is_open and (
+            ofr.id in issued or stats.get(ofr.id, {}).get("lead_count") or stats.get(ofr.id, {}).get("subscriber_count")
+        )]
+        if tab is None and len(working) == 1:
+            return int(working[0].id), None, None
+        tab = tab or ("work" if working else "available" if open_offers else "archive")
+        groups = {"work": working, "archive": archive, "available": open_offers}
+        group = groups[tab]
+        pages = max(1, (len(group) + _LINKS_LIST_PAGE_SIZE - 1) // _LINKS_LIST_PAGE_SIZE)
+        page = min(max(page, 0), pages - 1)
+        offset = page * _LINKS_LIST_PAGE_SIZE
+        visible = group[offset:offset+_LINKS_LIST_PAGE_SIZE]
+        now_utc = datetime.now(timezone.utc)
+        today = _worker_offer_day_totals(
+            s, worker_id, [ofr.id for ofr in (group if tab == "work" else visible)], now_utc, get_ukraine_tz(),
+        )
+        titles = {"work": "Рабочие офферы", "archive": "Закрытые офферы", "available": "Доступные офферы"}
+        rows, buttons = [], []
+        fallback = [f"<b>{html.escape(BTN_WORKER_LINKS)}</b>", f"<b>{titles[tab]}</b>"]
+        rich = f"<h2>{html.escape(BTN_WORKER_LINKS)}</h2>"
+        if tab == "work" and group and len(today) == len(group):
+            count = sum(item["count"] for item in today.values())
+            summary = f"Сегодня · <b>{_fmt_count_with_word(count, 'заявка', 'заявки', 'заявок')}</b>"
+            if all(_billing_basis_of(ofr) != BILLING_SUBSCRIBER for ofr in group):
+                if owner_view and all(ofr.customer_rate_cents is not None for ofr in group):
+                    earned = sum(today[ofr.id]["count"] * int(ofr.customer_rate_cents) for ofr in group)
+                    summary += f" · <b>{_hub_money(earned)}</b>"
+                elif not owner_view:
+                    summary += f" · <b>{_hub_money(sum(item['earned_cents'] for item in today.values()))}</b>"
+            fallback.append(summary)
+            rich += f"<p>{summary}</p>"
+        for offer in visible:
+            name = " ".join(str(offer.title or f"Оффер №{offer.id}").split())[:59]
+            all_count = fmt_count(stats.get(offer.id, {}).get("lead_count", 0))
+            daily = fmt_count(today[offer.id]["count"]) if offer.id in today else "—"
+            rows.append([html.escape(name), daily, all_count])
+            fallback.append(f"{html.escape(name)} · Сегодня <b>{daily}</b> · Всего <b>{all_count}</b>")
+            buttons.append([InlineKeyboardButton(
+                text=_telegram_button_text(f"→ {name}"), callback_data=_offer_links_callback(
+                    offer.id, offer_page=_worker_links_source(tab, page),
+                ),
+            )])
+        if rows:
+            rich += _global_stats_table(titles[tab], [("Оффер", "left"), ("Сегодня", "right"), ("Всего", "right")], rows)
+            rich += "<footer>Заявки по каждому офферу · сегодня по Киеву</footer>"
+            fallback.append("Заявки по каждому офферу · сегодня по Киеву")
+        else:
+            notice = {
+                "work": "Пока нет рабочих офферов. Выбери доступный оффер, чтобы получить ссылку.",
+                "available": "Сейчас нет доступных офферов.",
+                "archive": "Пока нет результатов по закрытым офферам.",
+            }[tab]
+            rich += f"<p>{notice}</p>"
+            fallback.append(notice)
+        if pages > 1:
+            navigation = []
+            if page:
+                navigation.append(InlineKeyboardButton(text="‹ Ранее", callback_data=f"hub:links:{tab}:{page-1}"))
+            if page + 1 < pages:
+                navigation.append(InlineKeyboardButton(text="Далее ›", callback_data=f"hub:links:{tab}:{page+1}"))
+            buttons.append(navigation)
+        tabs = [InlineKeyboardButton(text=titles[key], callback_data=f"hub:links:{key}:0")
+                for key in _LINKS_LISTS if key != tab and groups[key]]
+        if tabs:
+            buttons.append(tabs)
+        buttons.append([InlineKeyboardButton(text=BTN_MY_STATS, callback_data=f"my_stats:overview:pg:0:l:0:{page}:{_worker_links_source(tab, page)}"),
+                        InlineKeyboardButton(text="≡ История", callback_data="history")])
+        buttons.append([InlineKeyboardButton(text="⌂ Главная", callback_data="hub:main")])
+        return None, RichPanel("\n".join(fallback), rich), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
 def _callback_page_after_marker(parts: list[str], marker: str, *, default: int = 0) -> int:
     """Read a non-negative page number from an optional callback-data marker."""
     try:
         marker_index = parts.index(marker)
         value = int(parts[marker_index + 1])
-        if marker == "op" and value == -1:
-            return -1  # Entered the offer from the section home.
+        if marker == "op":
+            return max(value, -99999)  # Negative values preserve the entry screen.
         return max(value, 0)
     except (ValueError, IndexError):
         return max(int(default or 0), 0)
@@ -5915,14 +6027,14 @@ def _offer_links_callback(offer_id: int, *, page: int = 0, offer_page: int = 0) 
     """Build a links callback while retaining the source page of the offers list."""
     return (
         f"offer_links:{int(offer_id)}:page:{max(int(page or 0), 0)}"
-        f":op:{max(int(offer_page or 0), -1)}"
+        f":op:{int(offer_page or 0)}"
     )
 
 
 def _offer_links_refresh_callback(offer_id: int, *, page: int = 0, offer_page: int = 0) -> str:
     return (
         f"offer_links_refresh:{int(offer_id)}:page:{max(int(page or 0), 0)}"
-        f":op:{max(int(offer_page or 0), -1)}"
+        f":op:{int(offer_page or 0)}"
     )
 
 
@@ -6015,6 +6127,7 @@ def _build_offer_link_attribution_snapshot(
     authoritative_total_earnings_cents = int(
         authoritative_pricing.get("amount_cents") or 0
     )
+    frozen_links_available = False
     has_final = sess.scalar(
         select(OfferWorkerFinal.id)
         .where(
@@ -6054,6 +6167,7 @@ def _build_offer_link_attribution_snapshot(
         ).all()
         frozen_count = sum(int(count or 0) for _url, count, _amount in frozen_rows)
         if final_row is not None and frozen_count == int(final_row.raw_leads or 0):
+            frozen_links_available = True
             counts_by_link = {
                 str(link_url or "").strip(): int(count or 0)
                 for link_url, count, _amount in frozen_rows
@@ -6120,6 +6234,8 @@ def _build_offer_link_attribution_snapshot(
         # The one-link header must agree bit-for-bit with statistics and
         # payouts, including a frozen final amount or a post-stop rate change.
         "total_earnings_cents": authoritative_total_earnings_cents,
+        "request_total": int(authoritative_pricing.get("leads") or 0),
+        "frozen_links_available": frozen_links_available,
         "breakdown_is_exact": breakdown_is_exact,
     }
 
@@ -6151,6 +6267,7 @@ def _offer_links_short_name(value: object, limit: int = 56) -> str:
 def _offer_link_card_lines(
     index: int, url: str, count: int, *, amount_cents: int | None = None,
     delta: int = 0, unit: str = "Заявок", exact: bool = True, revoked: bool = False,
+    show_today: bool = False, today: int | None = None,
 ) -> list[str]:
     status = " · ⊘ отозвано" if revoked else ""
     lines = [f"*Ссылка {fmt_count(index)}*{status}", f"`{url}`"]
@@ -6158,7 +6275,11 @@ def _offer_link_card_lines(
         lines.append("▤ Точная разбивка недоступна")
         return lines
     delta_text = (f" `({'+' if delta > 0 else '−'}{fmt_count(abs(delta))})`" if delta else "")
-    lines.append(f"{unit}: *{fmt_count(count)}*{delta_text}")
+    if show_today:
+        day_value = fmt_count(today) if today is not None else "—"
+        lines.append(f"Сегодня *{day_value}* · Всего *{fmt_count(count)}*{delta_text}")
+    else:
+        lines.append(f"{unit}: *{fmt_count(count)}*{delta_text}")
     if amount_cents is not None:
         lines.append(f"Заработок: *{_fmt_money_cents(amount_cents)} руб.*")
     return lines
@@ -6176,6 +6297,7 @@ def _render_offer_links(
     owner_view: bool = True,
     focus_link_url: str | None = None,
 ):
+    quick_links = offer_page <= _LINKS_FROM_MAIN
     offer_return = (f"offer_open:{offer_id}:from:menu" if offer_page == -1 else
                     f"offer_open:{offer_id}:page:{offer_page}")
     from sqlalchemy import select
@@ -6190,6 +6312,8 @@ def _render_offer_links(
         _offer_links_displayed_counts_cache.get(snapshot_key) or {}
     )
     snapshot = None if force_refresh else previous_snapshot
+    if snapshot is not None and bool(snapshot.get("includes_revoked")) != quick_links:
+        snapshot = None
 
     with session() as sess:
         _channel_admins.begin_report_snapshot(sess)
@@ -6201,13 +6325,20 @@ def _render_offer_links(
         )
         transition_available = _transition_automation_enabled_tx(sess)
         funnel_available = _funnel_ui.profile_status(sess, worker.id) is not None
+        quick_rate = None
+        if quick_links and ofr and ofr.is_open:
+            quick_rate = _worker_offer_display_rate_cents(worker, ofr, owner_view=owner_view)
+        show_closed_links = offer_page == _LINKS_FROM_MAIN and bool(sess.scalar(
+            select(Offer.id).where(Offer.is_open.is_(False),
+                                   _worker_link_history_exists(worker.id, Offer.id)).limit(1)
+        ))
         if snapshot is None:
-            links_all = sess.scalars(
-                select(WorkerOfferLink)
-                .where(WorkerOfferLink.offer_id == offer_id, WorkerOfferLink.worker_id == worker.id)
-                .where(WorkerOfferLink.is_active == True)  # noqa: E712
-                .order_by(WorkerOfferLink.id.asc())
-            ).all()
+            links_query = select(WorkerOfferLink).where(
+                WorkerOfferLink.offer_id == offer_id, WorkerOfferLink.worker_id == worker.id,
+            )
+            if not quick_links:
+                links_query = links_query.where(WorkerOfferLink.is_active.is_(True))
+            links_all = sess.scalars(links_query.order_by(WorkerOfferLink.id.asc())).all()
             attribution = _build_offer_link_attribution_snapshot(
                 sess,
                 offer_id=offer_id,
@@ -6216,13 +6347,28 @@ def _render_offer_links(
             )
             limit = _get_links_limit_for(sess, worker.id, offer_id)
             offer_total_count = _get_offer_total_links_count(sess, offer_id)
+            refreshed_at = datetime.now(timezone.utc)
+            today = None
+            visible_links = attribution["links"]
+            if quick_links:
+                today = _worker_offer_day_totals(
+                    sess, worker.id, [offer_id], refreshed_at, get_ukraine_tz(),
+                ).get(offer_id)
+                visible_links = [
+                    link for link in visible_links if link.is_active
+                    or attribution["counts_by_link"].get(str(link.invite_link).strip(), 0) > 0
+                    or attribution["baseline_counts_by_link"].get(str(link.invite_link).strip(), 0) > 0
+                ]
 
             snapshot = {
                 **attribution,
-                "current_count": int(len(attribution["links"]) or 0),
+                "links": visible_links,
+                "today": today,
+                "includes_revoked": quick_links,
+                "current_count": sum(bool(link.is_active) for link in attribution["links"]),
                 "limit": int(limit or 0),
                 "offer_total_count": int(offer_total_count or 0),
-                "refreshed_at": datetime.now(timezone.utc),
+                "refreshed_at": refreshed_at,
             }
             _remember_offer_link_cache_value(
                 _offer_links_snapshot_cache,
@@ -6230,7 +6376,6 @@ def _render_offer_links(
                 snapshot,
             )
 
-    offer_page = max(int(offer_page or 0), 0)
     links = list(snapshot.get("links") or [])
     current_total = int(snapshot.get("current_total") or 0)
     final_total = int(snapshot.get("final_total") or 0)
@@ -6280,6 +6425,35 @@ def _render_offer_links(
     )
 
     title = _offer_links_short_name(ofr.title if ofr else "")
+    quick_intro = []
+    quick_metrics = []
+    if quick_links:
+        day = snapshot.get("today")
+        day_count = fmt_count(day["count"]) if day is not None else "—"
+        all_count = int(snapshot.get("request_total") or 0)
+        quick_metrics.append(["Заявки", day_count, fmt_count(all_count)])
+        if not subscriber_basis:
+            day_earnings = None
+            if day is not None:
+                if owner_view and ofr and ofr.customer_rate_cents is not None:
+                    day_earnings = day["count"] * int(ofr.customer_rate_cents)
+                elif not owner_view:
+                    day_earnings = day["earned_cents"]
+            all_earnings = _hub_money(total_earnings_cents) if not owner_view or (ofr and ofr.customer_rate_cents is not None) else "—"
+            quick_metrics.append(["Доход", _hub_money(day_earnings) if day_earnings is not None else "—", all_earnings])
+        status = "🟢 Открыт" if offer_is_open else "⊘ Закрыт"
+        if quick_rate is not None:
+            unit = "подписчика" if subscriber_basis else "заявку"
+            status += f" · {_hub_money(quick_rate)} за {unit}"
+        quick_intro = [f"*{BTN_WORKER_LINKS}*", f"*{title}*", status]
+        if day is None:
+            quick_intro.append("Точная разбивка за сегодня недоступна.")
+        if subscriber_basis:
+            quick_intro.append("Оплата за подписчиков учитывается отдельно в общей статистике.")
+        elif owner_view:
+            quick_intro.append("Доход рассчитан по цене заказчика.")
+        if refreshed_at:
+            quick_intro.append(f"↻ {fmt_dt(refreshed_at)} · Киев")
     if not links:
         _offer_links_displayed_counts_cache.pop(snapshot_key, None)
         text = (
@@ -6376,6 +6550,7 @@ def _render_offer_links(
         ]
         if refreshed_at:
             lines.insert(7, f"↻ {fmt_dt(refreshed_at)}")
+        detail_start = len(lines)
         if total_pages > 1:
             lines.extend([f"*Ссылки {start_idx + 1}–{min(end_idx, len(links))} из {len(links)}*", ""])
         for idx, link in enumerate(page_links, start=start_idx + 1):
@@ -6385,11 +6560,19 @@ def _render_offer_links(
             amount = (int(earnings_by_link.get(link_url, 0))
                       if len(links) > 1 and not subscriber_basis
                       and not (owner_view and ofr and ofr.customer_rate_cents is None) else None)
+            link_today = snapshot.get("today")
+            link_count_is_exact = (
+                not has_final or bool(snapshot.get("frozen_links_available"))
+                if quick_links else subscriber_basis or breakdown_is_exact
+            )
             lines.extend(_offer_link_card_lines(idx, link_url, link_count,
                 amount_cents=amount, delta=link_delta,
-                exact=subscriber_basis or breakdown_is_exact))
+                exact=link_count_is_exact,
+                revoked=quick_links and link_url in snapshot["revoked_links"],
+                show_today=quick_links,
+                today=link_today["links"].get(link_url, 0) if link_today is not None else None))
             lines.append("")
-        lines.append("Нажми на ссылку, чтобы скопировать.")
+        lines.append("Нажми на активную ссылку, чтобы скопировать." if quick_links else "Нажми на ссылку, чтобы скопировать.")
         if subscriber_basis:
             lines.append("ⓘ По ссылкам — заявки. Оплата за подписчиков считается отдельно.")
         elif not breakdown_is_exact:
@@ -6452,6 +6635,42 @@ def _render_offer_links(
             callback_data=offer_return,
         ))
     
+    if quick_links:
+        markup = kb.as_markup()
+        details = lines[detail_start:] if links else [
+            "Пока нет сохранённых ссылок с результатами." if not offer_is_open else "Пока нет активных ссылок.",
+        ]
+        details.insert(0, f"Активные ссылки · *{fmt_count(current_count)}*"
+                          + (" · ∞ без лимита" if admin_unlimited else f" из *{fmt_count(limit)}*"))
+        detail_text = "\n".join(details).strip()
+        rows = [[button for button in row if button.callback_data != offer_return]
+                for row in markup.inline_keyboard]
+        rows = [row for row in rows if row]
+        for row in rows:
+            for button in row:
+                if (button.callback_data or "").startswith("offer_links_refresh:"):
+                    button.style = "primary"
+        rows.append([
+            InlineKeyboardButton(text=BTN_MY_STATS, callback_data=f"my_stats:overview:pg:0:l:{offer_id}:{page}:{offer_page}"),
+            InlineKeyboardButton(text="▣ Об оффере", callback_data=f"offer_open:{offer_id}:op:{offer_page}:lp:{page}"),
+        ])
+        if show_closed_links:
+            rows.append([InlineKeyboardButton(text="≡ Закрытые офферы", callback_data="hub:links:archive:0")])
+        back = _worker_links_back(offer_page)
+        rows.append([InlineKeyboardButton(text="‹ Назад", callback_data=back),
+                     InlineKeyboardButton(text="⌂ Главная", callback_data="hub:main")])
+        table = _global_stats_table("По этому офферу", [("Показатель", "left"), ("Сегодня", "right"), ("Всего", "right")],
+                                    [[html.escape(value) for value in row] for row in quick_metrics])
+        fallback = "\n".join(quick_intro + [
+            f"{label} · Сегодня *{day}* · Всего *{total}*" for label, day, total in quick_metrics
+        ]) + "\n\n" + detail_text
+        rich = f"<h2>{html.escape(BTN_WORKER_LINKS)}</h2><p>{legacy_html(chr(10).join(quick_intro[1:]))}</p>{table}"
+        if detail_text:
+            rich += f"<p>{legacy_html(detail_text)}</p>"
+        return {
+            "text": RichPanel(fallback, rich), "kb": InlineKeyboardMarkup(inline_keyboard=rows),
+            "parse": "Markdown", "disable_preview": True, "total_leads": all_count, "photo": None,
+        }
     if owner_view and ofr:
         text += "\n\nⓘ Ваш заработок — по цене заказчика."
         if subscriber_basis:
@@ -7373,7 +7592,7 @@ _INTERFACE_IMAGE_SLOTS = {
     },
     "my_stats": {
         "setting_key": "interface_image:my_stats",
-        "title": "Моя статистика",
+        "title": "Общая статистика",
         "icon": "▤",
         "description": "Раздел всегда открывается таблицей без изображения.",
     },
@@ -9593,7 +9812,7 @@ def _hub_main_menu_panel(
         earned_money = _hub_money(today.get("total_earned_cents", 0))
         balance_money = _hub_money(balance)
         plain_lines.extend((
-            f"Сегодня по Киеву · {approx}{count} · {approx}{earned_money}",
+            f"Сегодня по Киеву · все офферы · {approx}{count} · {approx}{earned_money}",
             f"Остаток по закрытым офферам · <b>{balance_money}</b>",
         ))
         offers_rows = [
@@ -9610,7 +9829,7 @@ def _hub_main_menu_panel(
             [("Показатель", "left"), ("Значение", "right")],
             offers_rows,
         ))
-        footer_parts = ["Сегодня — по времени Киева."]
+        footer_parts = ["Сегодня — по всем офферам, по времени Киева."]
         if approx:
             footer_parts.append("Отметка ≈ — примерное значение.")
         if is_owner(worker.tg_id):
@@ -9667,7 +9886,7 @@ async def _open_hub_main_menu(target: Message | CallbackQuery, worker: Worker, s
     if is_owner(worker.tg_id) and await asyncio.to_thread(_read_hub_draft, worker.tg_id, "offer"):
         rows.append([InlineKeyboardButton(text="↪ Продолжить работу с оффером", callback_data="hub:resume_offer")])
     rows.extend([
-        [InlineKeyboardButton(text="▤ Моя статистика", callback_data="my_stats:overview:pg:0:h"),
+        [InlineKeyboardButton(text=BTN_WORKER_LINKS, callback_data="hub:links"),
          InlineKeyboardButton(text="₽ Выплаты", callback_data="hub:funds")],
         [InlineKeyboardButton(text="◈ Мой рабочий кабинет", callback_data="hub:workspace"),
          InlineKeyboardButton(text="◎ Профиль", callback_data="profile")],
@@ -13252,7 +13471,7 @@ async def cb_project_top_offer(c: CallbackQuery, state: FSMContext | None = None
         or parts[0] != "project_top"
         or parts[1] != "offer"
         or parts[3] != "page"
-        or (len(parts) == 7 and (parts[5] != "card" or parts[6] not in ("m", "o")))
+        or (len(parts) == 7 and (parts[5] != "card" or not re.fullmatch(r"[mo]|l-\d{1,5}\.\d{1,5}", parts[6])))
     ):
         return await c.answer("! Кнопка топа устарела. Открой раздел повторно.", show_alert=True)
     try:
@@ -13327,11 +13546,13 @@ async def cb_project_top_offer(c: CallbackQuery, state: FSMContext | None = None
         refresh_callback += f":card:{card_source}"
     top_kb.button(text="↻ Обновить", callback_data=refresh_callback)
     if card_source:
-        return_callback = (
-            f"offer_open:{offer_id}:from:menu"
-            if card_source == "m"
-            else f"offer_open:{offer_id}:page:{source_page}"
-        )
+        if card_source == "m":
+            return_callback = f"offer_open:{offer_id}:from:menu"
+        elif card_source == "o":
+            return_callback = f"offer_open:{offer_id}:page:{source_page}"
+        else:
+            links_source, links_page = card_source[1:].split(".")
+            return_callback = f"offer_open:{offer_id}:op:{links_source}:lp:{links_page}"
         top_kb.button(text="‹ К офферу", callback_data=return_callback)
     else:
         top_kb.button(text="‹ К проектам", callback_data=f"project_top:offers:{source_page}")
@@ -13464,6 +13685,9 @@ async def cb_offer_open(c: CallbackQuery, state: FSMContext | None = None):
         return await c.answer("× Ошибка: неправильный формат данных", show_alert=True)
     source_page = 0
     parts = (c.data or "").split(":")
+    links_source = _callback_page_after_marker(parts, "op")
+    links_page = _callback_page_after_marker(parts, "lp")
+    from_worker_links = links_source <= _LINKS_FROM_MAIN
     opened_from_menu = len(parts) >= 4 and parts[2] == "from" and parts[3] == "menu"
     if len(parts) >= 4 and parts[2] == "page":
         source_page = parse_callback_int(c.data, 3, default=0) or 0
@@ -13472,6 +13696,10 @@ async def cb_offer_open(c: CallbackQuery, state: FSMContext | None = None):
         if opened_from_menu
         else (f"offers:page:{source_page}" if source_page > 0 else "offers")
     )
+    if from_worker_links:
+        if getattr(c.message.chat, "type", "private") != "private":
+            return await c.answer("Открой этот раздел в личном чате.", show_alert=True)
+        back_callback = _offer_links_callback(offer_id, page=links_page, offer_page=links_source)
 
     w = await async_get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
     # Проверка одобрения
@@ -13497,7 +13725,11 @@ async def cb_offer_open(c: CallbackQuery, state: FSMContext | None = None):
     if not ofr:
         return await c.answer(OFFER_NOT_FOUND, show_alert=True)
     can_view_admin_offer = has_permission(c.from_user.id, "offers.view")
-    if not ofr.is_open and not can_view_admin_offer:
+    can_read_closed = False
+    if from_worker_links and not ofr.is_open:
+        with session() as s:
+            can_read_closed = bool(s.scalar(select(_worker_link_history_exists(w.id, offer_id))))
+    if not ofr.is_open and not (can_view_admin_offer or can_read_closed):
         await edit_panel(
             bot,
             w,
@@ -13533,14 +13765,17 @@ async def cb_offer_open(c: CallbackQuery, state: FSMContext | None = None):
     text += payment_status
     text += f"\n\n▤ *Описание*\n{desc if desc else 'Описание не добавлено.'}"
 
+    ranking_origin = f"l{links_source}.{links_page}" if from_worker_links else ("m" if opened_from_menu else "o")
     kb = kb_offer_card(
         offer_id,
         is_admin=False,
         back_callback=back_callback,
-        links_callback=_offer_links_callback(offer_id, offer_page=-1 if opened_from_menu else source_page),
+        links_callback=_offer_links_callback(
+            offer_id, page=links_page,
+            offer_page=links_source if from_worker_links else -1 if opened_from_menu else source_page,
+        ),
         top_callback=(
-            f"project_top:offer:{offer_id}:page:{source_page}:card:"
-            f"{'m' if opened_from_menu else 'o'}"
+            f"project_top:offer:{offer_id}:page:{source_page}:card:{ranking_origin}"
             if ofr.is_open and _project_top_is_enabled()
             else None
         ),
@@ -14263,7 +14498,7 @@ def _worker_my_stats_overview_content(
         if total_leads <= 0 and total_subscribers <= 0 and provisional_subscribers <= 0 else ""
     )
     rich = "".join([
-        "<h2>▤ Моя статистика</h2>",
+        "<h2>▤ Общая статистика</h2>",
         accuracy_rich,
         _global_stats_table(
             "Текущие периоды",
@@ -14284,7 +14519,7 @@ def _worker_my_stats_overview_content(
         if provisional_subscribers else ""
     )
     plain = (
-        "▤ <b>Моя статистика</b>\n"
+        "▤ <b>Общая статистика</b>\n"
         f"{html.escape(updated_label)}\n\n"
         + (
             "! <b>Периоды с отметкой ≈ примерные.</b> Для части старой "
@@ -14782,6 +15017,7 @@ async def _render_worker_my_stats(
     page: str,
     list_page: int = 0,
     from_hub: bool = False,
+    links_context: tuple[int, int, int] | None = None,
 ) -> None:
     page = page if page in _WORKER_STATS_PAGES else "overview"
     refresh_requested = _callback_is_refresh_action(c)
@@ -14819,14 +15055,23 @@ async def _render_worker_my_stats(
     )
     list_page = int(view["list_page"])
     total_leads = int(view["total_leads"])
-    if from_hub:
+    if from_hub or links_context:
         for row in view["reply_markup"].inline_keyboard:
             for button in row:
                 route = button.callback_data or ""
                 if route.startswith("my_stats:"):
-                    button.callback_data = route + ":h"
+                    if links_context:
+                        oid, link_page, source = links_context
+                        button.callback_data = f"{route}:l:{oid}:{link_page}:{source}"
+                    else:
+                        button.callback_data = route + ":h"
                 elif route == "hub:traffic" and button.text.startswith("‹"):
-                    button.callback_data = "hub:main"
+                    if links_context:
+                        oid, link_page, source = links_context
+                        button.callback_data = (_offer_links_callback(oid, page=link_page, offer_page=source)
+                                                if oid else _worker_links_back(source))
+                    else:
+                        button.callback_data = "hub:main"
     rendered_message_id = await _edit_worker_statistics_panel(
         c,
         w,
@@ -14872,12 +15117,19 @@ async def cb_my_stats_navigation(c: CallbackQuery, state: FSMContext | None = No
         if len(parts) > 3 and parts[2] in {"pg", "refresh"}
         else 0
     ) or 0
+    links_origin = re.search(r":l:(\d{1,10}):(\d{1,5}):(-\d{1,5})$", c.data or "")
+    links_context = None
+    if links_origin:
+        oid, link_page, source = map(int, links_origin.groups())
+        if source <= _LINKS_FROM_MAIN:
+            links_context = (oid, link_page, source)
     await _render_worker_my_stats(
         c,
         state,
         page=page,
         list_page=list_page,
         from_hub=parts[-1] == "h",
+        links_context=links_context,
     )
 
 # HISTORY
@@ -20358,7 +20610,7 @@ def _admin_image_slot_view(slot: str) -> tuple[str, InlineKeyboardMarkup]:
         kb = InlineKeyboardBuilder()
         kb.button(text="← К изображениям", callback_data="adm_images")
         return (
-            "▤ *Моя статистика*\n\nРаздел всегда открывается таблицей без изображения. "
+            "▤ *Общая статистика*\n\nРаздел всегда открывается таблицей без изображения. "
             "Прежняя настройка изображения больше не используется.",
             kb.as_markup(),
         )
@@ -20707,7 +20959,7 @@ async def adm_images_upload_input(m: Message, state: FSMContext):
     is_interface_image = slot in _INTERFACE_IMAGE_SLOTS
     if slot == "my_stats":
         await state.clear()
-        return await m.answer("Раздел «Моя статистика» теперь всегда открывается таблицей без изображения.")
+        return await m.answer("Раздел «Общая статистика» теперь всегда открывается таблицей без изображения.")
     if not is_interface_image and offer_image_id <= 0:
         await state.clear()
         return await m.answer("× Контекст загрузки утрачено. Открой раздел картинок повторно.")
@@ -46877,6 +47129,38 @@ async def offer_links_open_noid(c: CallbackQuery, state: FSMContext | None = Non
     )
     await c.answer()
 
+@dp.callback_query((F.data == "hub:links") | F.data.startswith("hub:links:"))
+async def cb_worker_links(c: CallbackQuery, state: FSMContext | None = None):
+    if c.message is None or getattr(c.message.chat, "type", "private") != "private":
+        return await c.answer("Открой этот раздел в личном чате.", show_alert=True)
+    worker = await asyncio.to_thread(get_or_create_worker, c.from_user.id, c.from_user.username, c.from_user.full_name)
+    if not _worker_can_enter(worker, "traffic"):
+        return await c.answer(ACCESS_DENIED if worker.is_blocked else PENDING, show_alert=True)
+    parts = (c.data or "").split(":")
+    tab = parts[2] if len(parts) > 2 and parts[2] in _LINKS_LISTS else None
+    page = parse_callback_int(c.data or "", 3, default=0) or 0
+    if state is not None:
+        await _pause_hub_form(worker.tg_id, state)
+    offer_id, panel, markup = await asyncio.to_thread(
+        _worker_links_landing, worker.id, tab, page, owner_view=is_owner(worker.tg_id),
+    )
+    if offer_id is not None:
+        result = await asyncio.to_thread(
+            _render_offer_links, bot, worker, offer_id, offer_page=_LINKS_FROM_MAIN, force_refresh=True,
+        )
+        panel, markup = result["text"], result["kb"]
+    await edit_panel(bot, worker, panel, markup, parse_mode="Markdown" if offer_id is not None else "HTML",
+                     message=c.message)
+    await c.answer()
+
+
+def _worker_link_screen_available(worker, offer_id: int, offer_page: int) -> bool:
+    with session() as s:
+        offer = s.get(Offer, offer_id)
+        return bool(offer and (offer_page > _LINKS_FROM_MAIN or offer.is_open
+                              or s.scalar(select(_worker_link_history_exists(worker.id, offer_id)))))
+
+
 @dp.callback_query(F.data.startswith("offer_links:"))
 async def offer_links_open(c: CallbackQuery, state: FSMContext | None = None):
     # Парсим offer_id и page
@@ -46895,6 +47179,9 @@ async def offer_links_open(c: CallbackQuery, state: FSMContext | None = None):
             except (ValueError, IndexError):
                 page = 0
     offer_page = _callback_page_after_marker(parts, "op", default=0)
+    quick_links = offer_page <= _LINKS_FROM_MAIN
+    if quick_links and getattr(c.message.chat, "type", "private") != "private":
+        return await c.answer("Открой этот раздел в личном чате.", show_alert=True)
     
     # Регистрируем панель для обновление у реальному времени
     _register_active_panel(
@@ -46912,15 +47199,16 @@ async def offer_links_open(c: CallbackQuery, state: FSMContext | None = None):
         return await c.answer(ACCESS_DENIED, show_alert=True)
     if state is not None:
         await _pause_hub_form(c.from_user.id, state)
-    with session() as s:
-        if not s.get(Offer, offer_id):
-            return await c.answer(OFFER_NOT_FOUND, show_alert=True)
+    if not await asyncio.to_thread(_worker_link_screen_available, w, offer_id, offer_page):
+        return await c.answer(OFFER_NOT_FOUND, show_alert=True)
     # Opening the panel must read the database too: the user expects the one
     # visible number to be current at the moment of the click, not a cached
     # value from an earlier visit.
-    await _reconcile_visible_offer_links(offer_id, int(w.id), force=False)
+    if not quick_links:
+        await _reconcile_visible_offer_links(offer_id, int(w.id), force=False)
     force_refresh = True
-    res = _render_offer_links(
+    res = await asyncio.to_thread(
+        _render_offer_links,
         bot,
         w,
         offer_id,
@@ -47016,6 +47304,9 @@ async def offer_links_refresh(c: CallbackQuery, state: FSMContext | None = None)
             except (ValueError, IndexError):
                 page = _find_offer_links_page_from_keyboard(c.message.reply_markup) or 0
     offer_page = _callback_page_after_marker(parts, "op", default=0)
+    quick_links = offer_page <= _LINKS_FROM_MAIN
+    if quick_links and getattr(c.message.chat, "type", "private") != "private":
+        return await c.answer("Открой этот раздел в личном чате.", show_alert=True)
     w = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
     # Проверка одобрения
     if not w.is_approved:
@@ -47024,6 +47315,8 @@ async def offer_links_refresh(c: CallbackQuery, state: FSMContext | None = None)
         return await c.answer(ACCESS_DENIED, show_alert=True)
     if state is not None:
         await _pause_hub_form(c.from_user.id, state)
+    if quick_links and not await asyncio.to_thread(_worker_link_screen_available, w, offer_id, offer_page):
+        return await c.answer(OFFER_NOT_FOUND, show_alert=True)
     _register_active_panel(
         c.from_user.id,
         "offer_links",
@@ -47031,9 +47324,11 @@ async def offer_links_refresh(c: CallbackQuery, state: FSMContext | None = None)
         c.message.chat.id,
         {'offer_id': offer_id, 'page': page, 'offer_page': offer_page}
     )
-    await _reconcile_visible_offer_links(offer_id, int(w.id), force=True)
+    if not quick_links:
+        await _reconcile_visible_offer_links(offer_id, int(w.id), force=True)
     old_total = _extract_offer_links_total_from_text(getattr(c.message, "text", None) or getattr(c.message, "caption", None))
-    res = _render_offer_links(
+    res = await asyncio.to_thread(
+        _render_offer_links,
         bot,
         w,
         offer_id,
@@ -47043,6 +47338,9 @@ async def offer_links_refresh(c: CallbackQuery, state: FSMContext | None = None)
         force_refresh=True,
         show_refresh_delta=True,
     )
+    if quick_links:
+        await edit_panel(bot, w, res["text"], res["kb"], parse_mode=res["parse"], message=c.message)
+        return await c.answer("Данные обновлены")
     new_total = int(res.get('total_leads') or 0)
     res['text'] = _attach_refresh_delta_to_leads_text(res['text'], old_total, new_total)
     if res.get('photo') or has_visual(c.message):
@@ -47257,7 +47555,7 @@ async def link_req_reason(c: CallbackQuery, state: FSMContext):
     _worker, data = context
     current_count = data.get("current_count", 0)
     limit = data.get("limit", _get_default_links_limit())
-    offer_page = max(int(data.get("offer_page", 0) or 0), 0)
+    offer_page = max(int(data.get("offer_page", 0) or 0), -99999)
 
     await state.update_data(
         reason=reason,
@@ -47309,7 +47607,7 @@ async def link_req_back_reason(c: CallbackQuery, state: FSMContext):
     worker, data = context
     current_count = data.get("current_count", 0)
     limit = data.get("limit", _get_default_links_limit())
-    offer_page = max(int(data.get("offer_page", 0) or 0), 0)
+    offer_page = max(int(data.get("offer_page", 0) or 0), -99999)
     await state.set_state(LinkRequestFlow.reason)
     await _show_link_request_reason(
         c,
@@ -47335,7 +47633,7 @@ async def link_req_total(m: Message, state: FSMContext):
         await state.clear()
         return await m.answer("⊘ Проект больше недоступен для новых ссылок.")
     page = data.get("page", 0)
-    offer_page = max(int(data.get("offer_page", 0) or 0), 0)
+    offer_page = max(int(data.get("offer_page", 0) or 0), -99999)
     try:
         current_count = int(data.get("current_count", 0) or 0)
         limit = int(data.get("limit", _get_default_links_limit()) or _get_default_links_limit())
@@ -47413,7 +47711,7 @@ async def link_req_back_total(c: CallbackQuery, state: FSMContext):
     if context is None:
         return
     _worker, data = context
-    offer_page = max(int(data.get("offer_page", 0) or 0), 0)
+    offer_page = max(int(data.get("offer_page", 0) or 0), -99999)
     try:
         current_count = int(data.get("current_count", 0) or 0)
         limit = int(data.get("limit", _get_default_links_limit()) or _get_default_links_limit())
@@ -47446,7 +47744,7 @@ async def _show_link_request_confirm(message_obj, data: dict, worker: Worker | N
     reason = data.get("reason", "")
     note = (data.get("note") or "").strip()
     page = max(int(data.get("page", 0) or 0), 0)
-    offer_page = max(int(data.get("offer_page", 0) or 0), 0)
+    offer_page = max(int(data.get("offer_page", 0) or 0), -99999)
 
     with session() as s:
         ofr = s.get(Offer, offer_id)
@@ -47545,7 +47843,7 @@ async def link_req_back_note(c: CallbackQuery, state: FSMContext):
     if context is None:
         return
     _worker, data = context
-    offer_page = max(int(data.get("offer_page", 0) or 0), 0)
+    offer_page = max(int(data.get("offer_page", 0) or 0), -99999)
     await state.set_state(LinkRequestFlow.note)
     kb = InlineKeyboardBuilder()
     kb.button(
@@ -47581,7 +47879,7 @@ async def link_req_submit(c: CallbackQuery, state: FSMContext):
         return
     w, data = context
     page = data.get("page", 0)
-    offer_page = max(int(data.get("offer_page", 0) or 0), 0)
+    offer_page = max(int(data.get("offer_page", 0) or 0), -99999)
     try:
         requested_total = int(data.get("requested_total") or 0)
     except (TypeError, ValueError):

@@ -259,7 +259,7 @@ def main() -> int:
                         ("＋ Новый заказ", "hub:soft:create"),
                         (BTN_HUB_TIKTOK, "hub:soft"),
                         (BTN_HUB_OFFERS, "hub:traffic"),
-                        ("▤ Моя статистика", "my_stats:overview:pg:0:h"),
+                        ("▤ Ссылки и заявки", "hub:links"),
                         ("₽ Выплаты", "hub:funds"),
                         ("◈ Мой рабочий кабинет", "hub:workspace"),
                         ("◎ Профиль", "profile"),
