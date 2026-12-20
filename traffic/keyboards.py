@@ -365,9 +365,10 @@ def kb_offer_card(
     if show_stop is None:
         show_stop = bool(is_admin)
     b = InlineKeyboardBuilder()
+    links_route = links_callback or f"offer_links:{offer_id}"
     b.button(
         text="→ Ссылки" if is_admin or show_admin_stats or show_stop else "→ Мои ссылки",
-        callback_data=links_callback or f"offer_links:{offer_id}",
+        callback_data=links_route,
     )
     if top_callback:
         b.button(text="✦ Топ", callback_data=top_callback)
@@ -381,7 +382,8 @@ def kb_offer_card(
             text="⊘ Остановить",
             callback_data=stop_callback or f"offer_stop:{offer_id}",
         )
-    b.button(text="← Назад" if is_admin or show_admin_stats or show_stop else "‹ Назад", callback_data=back_callback)
+    if back_callback != links_route:
+        b.button(text="← Назад" if is_admin or show_admin_stats or show_stop else "‹ Назад", callback_data=back_callback)
     if top_callback:
         b.adjust(2, 2, 1)
     elif show_admin_stats or show_stop:
