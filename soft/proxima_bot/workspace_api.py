@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from .accounts import ACCOUNT_FOLDER_ID
 from .api import ApiError, Tokora, UpstreamIpCooldown
 from .operations import VALID_ID
+from .proxy_traffic import PROXY_BALANCE_PATH
 
 CABINET_REQUESTS_PER_MINUTE = 590
 
@@ -45,9 +46,11 @@ class CabinetKey(Tokora):
 class CabinetAPI(Tokora):
     def __init__(self, session, base_url: str, timeout: int, *,
                  report_error: Callable[[str,str,ApiError],None] | None = None,
+                 report_proxy_balance_ok: Callable[[dict],None] | None = None,
                  ip_cooldown:UpstreamIpCooldown|None=None):
         super().__init__(session, base_url, '', timeout,ip_cooldown=ip_cooldown)
         self.report_error = report_error
+        self.report_proxy_balance_ok = report_proxy_balance_ok
         self.budget = CabinetBudget()
         self.clients: dict[str, CabinetKey] = {}
         self.next_key = 0
@@ -106,7 +109,10 @@ class CabinetAPI(Tokora):
         self.report_error(method,path,error)
 
     async def call(self, method: str, path: str, **kwargs) -> dict:
-        return await self._request('call', method, path, **kwargs)
+        data = await self._request('call', method, path, **kwargs)
+        if self.report_proxy_balance_ok and method.upper()=='GET' and path==PROXY_BALANCE_PATH:
+            self.report_proxy_balance_ok(data)
+        return data
 
     async def start(self, payload: dict) -> dict:
         return await self._request('start',payload)

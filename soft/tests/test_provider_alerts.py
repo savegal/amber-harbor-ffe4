@@ -102,6 +102,89 @@ def test_recovered_alternative_key_does_not_emit_failure_notice():
     asyncio.run(run())
 
 
+def test_proxy_balance_outage_repeats_are_suppressed_across_hub_restarts(tmp_path):
+    database = str(tmp_path / 'hub.sqlite3')
+    config = Config('fake','',OWNER,database_path=database,hub_mode=True)
+    proxy_balance = '/v1/proxies/balance'
+
+    def start(*responses):
+        store = ExtendedStore(database)
+        app = WorkspaceApp(config,store,AlertTransport(),Session(responses))
+        api = app.cabinets['main'].api
+        api.set_keys({'first':'test-key-private-value'})
+        return app,api
+
+    def notices(app):
+        return [tuple(row) for row in app.db.conn.execute(
+            "SELECT event_key,status FROM hub_notifications "
+            "WHERE event_key LIKE 'proxy-balance-outage:main:%' ORDER BY id"
+        )]
+
+    async def rejected(api, status):
+        with pytest.raises(ApiError) as error:
+            await api.call('GET',proxy_balance,retries=0)
+        assert error.value.status==status
+
+    async def run():
+        app,api = start((530,{}),(502,{'message':'Different gateway response'}))
+        try:
+            await rejected(api,530)
+            first, = notices(app)
+            await rejected(api,502)
+            assert notices(app)==[first]
+        finally:
+            await app.close()
+            app.db.close()
+
+        app,api = start((530,{}),(200,{}),(530,{}),
+                        (200,{'hasPackage':False,'status':'none'}),(530,{}),
+                        (403,{'error':{'code':'api_scope_denied'}}))
+        try:
+            await rejected(api,530)
+            assert await api.call('GET',proxy_balance)=={}
+            await rejected(api,530)
+            assert notices(app)==[first]
+
+            await api.call('GET',proxy_balance)
+            assert notices(app)==[(first[0],'superseded')]
+            await rejected(api,530)
+            old,new = notices(app)
+            assert old==(first[0],'superseded') and old[0]!=new[0] and new[1]=='pending'
+
+            await rejected(api,403)
+            assert notices(app)==[old,new]
+            assert app.db.conn.execute(
+                "SELECT COUNT(*) FROM hub_notifications WHERE event_key LIKE 'provider:%'"
+            ).fetchone()[0]==1
+        finally:
+            await app.close()
+            app.db.close()
+
+    asyncio.run(run())
+
+
+def test_proxy_balance_outage_keeps_other_cabinets_and_api_alerts_independent():
+    async def run():
+        app,_ = new_workspace()
+        try:
+            request = app.provider_alerts.request
+            failure = ApiError('upstream_error',530,from_provider=True)
+            request('Основной','GET','/v1/proxies/balance',failure,workspace='main')
+            request('Переименованный','GET','/v1/proxies/balance',failure,workspace='main')
+            request('Другой','GET','/v1/proxies/balance',failure,workspace='other')
+            request('Основной','GET','/v1/tasks',failure,workspace='main')
+            assert app.provider_alerts.pending.qsize()==3
+            app.provider_alerts.proxy_balance_recovered('main',{'hasPackage':True,'status':'low','remainingBytes':5})
+            request('Другой','GET','/v1/proxies/balance',failure,workspace='other')
+            request('Основной','GET','/v1/proxies/balance',failure,workspace='main')
+            assert app.provider_alerts.pending.qsize()==4
+        finally:
+            await app.close()
+            app.db.close()
+
+    asyncio.run(run())
+
+
 def test_worker_reports_original_codes_in_terminal_snapshot_to_owner_only():
     async def run():
         snapshot = {'id':'remote-order','state':'completed_with_errors','finishedAt':'2026-11-20T00:00:00Z',

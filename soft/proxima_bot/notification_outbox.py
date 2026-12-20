@@ -8,6 +8,7 @@ import json
 import logging
 import re
 from html import unescape
+from uuid import uuid4
 
 from .api import TelegramError
 from .brand import soft_notice
@@ -77,6 +78,29 @@ class NotificationOutbox:
                VALUES (?,?,?,?,?,?,?,?)""",
             (str(key), chat_id, category, headline, ciphertext, workspace, timestamp, timestamp + delay),
         )
+
+    def enqueue_proxy_balance_outage(self, workspace: str, owner_id: int, headline: str, text: str) -> None:
+        state_key = f'proxy-balance-outage:{workspace}'
+        with self.app.db._write_transaction():
+            if self.conn.execute("SELECT 1 FROM metadata WHERE key=?", (state_key,)).fetchone():
+                return
+            event_key = f'{state_key}:{uuid4().hex}'
+            self.enqueue(event_key, owner_id, 'operations', headline, text=text, workspace=workspace)
+            self.conn.execute("INSERT INTO metadata (key,value) VALUES (?,?)", (state_key, event_key))
+
+    def clear_proxy_balance_outage(self, workspace: str) -> None:
+        state_key = f'proxy-balance-outage:{workspace}'
+        if not self.conn.execute("SELECT 1 FROM metadata WHERE key=?", (state_key,)).fetchone():
+            return
+        with self.app.db._write_transaction():
+            row = self.conn.execute("SELECT value FROM metadata WHERE key=?", (state_key,)).fetchone()
+            if row is None:
+                return
+            self.conn.execute("DELETE FROM metadata WHERE key=?", (state_key,))
+            self.conn.execute(
+                "UPDATE hub_notifications SET status='superseded' WHERE event_key=? AND status='pending'",
+                (row['value'],),
+            )
 
     def defer_response(self, actor, update_id, method, payload, exc):
         if payload.get("chat_id") != actor or method not in (

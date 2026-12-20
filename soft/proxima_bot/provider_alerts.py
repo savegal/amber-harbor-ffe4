@@ -12,6 +12,7 @@ from .accounts import format_pool_line, pool_burn_warnings
 from .api import ApiError, Telegram, TelegramError
 from .message_privacy import CREDENTIAL
 from .brand import soft_notice
+from .proxy_traffic import PROXY_BALANCE_PATH, shared_proxy_remaining
 
 
 log = logging.getLogger(__name__)
@@ -95,6 +96,7 @@ class ProviderAlerts:
         self.outbox = outbox
         self.pending:asyncio.Queue[tuple[str,dict|None]] = asyncio.Queue(maxsize=QUEUE_LIMIT)
         self.recent:OrderedDict[tuple,float] = OrderedDict()
+        self.proxy_balance_outages: set[str] = set()
 
     def offer(self, key:tuple, message:str, markup:dict|None=None)->None:
         now = time.monotonic()
@@ -113,9 +115,33 @@ class ProviderAlerts:
         else:
             self.pending.put_nowait((message, markup))
 
-    def request(self, cabinet:str, method:str, path:str, error:ApiError, *, task_id:str='',
+    def proxy_balance_recovered(self, workspace: str, data: dict) -> None:
+        try:
+            shared_proxy_remaining(data)
+        except ValueError:
+            return
+        if self.outbox is not None:
+            self.outbox.clear_proxy_balance_outage(workspace)
+        else:
+            self.proxy_balance_outages.discard(workspace)
+
+    def proxy_balance_failed(self, workspace: str, cabinet: str, error: ApiError) -> None:
+        headline = 'Остаток прокси временно недоступен'
+        detail = f'HTTP · {error.status}' if error.status else 'Нет ответа на запрос'
+        text = f'<b>{headline}</b>\nКабинет · {h(cabinet)}\n{detail}'
+        if self.outbox is not None:
+            self.outbox.enqueue_proxy_balance_outage(workspace, self.owner_id, headline, soft_notice(text))
+        elif workspace not in self.proxy_balance_outages and not self.pending.full():
+            self.pending.put_nowait((text, None))
+            self.proxy_balance_outages.add(workspace)
+
+    def request(self, cabinet:str, method:str, path:str, error:ApiError, *, task_id:str='', workspace:str='',
                 markup:dict|None=None, extra_lines:tuple[str,...]=())->None:
         if not error.from_provider and error.code!='connection_unavailable':return
+        if (workspace and method.upper()=='GET' and path==PROXY_BALANCE_PATH
+                and (500<=error.status<600 or error.code=='connection_unavailable')):
+            self.proxy_balance_failed(workspace,cabinet,error)
+            return
         operation = diagnostic_text(' '.join(filter(None,(method,path))),420)
         detail = diagnostic_text(error.provider_message,1500)
         code = diagnostic_text(error.code,128)

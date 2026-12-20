@@ -16,6 +16,7 @@ from .operations import VALID_ID
 GB = 1_000_000_000
 MAX_BYTES = (1 << 63) - 1
 PROXY_LIST = '/v1/proxies'
+PROXY_BALANCE_PATH = '/v1/proxies/balance'
 PROXY_CHECK = '/v1/proxies/check'
 ACCOUNT_CHECK = '/v1/accounts/check'
 BIND_BATCH = 50

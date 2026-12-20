@@ -207,7 +207,8 @@ class WorkspaceApp:
         tg = CabinetTelegram(self.session, config.telegram_token, self.tg, self.registry,
                              workspace_id, config.owner_id, hub_mode=config.hub_mode)
         api = CabinetAPI(self.session,config.base_url,config.upstream_timeout,
-                         report_error=partial(self.provider_alerts.request,workspace['name']),
+                         report_error=partial(self.provider_alerts.request,workspace['name'],workspace=workspace_id),
+                         report_proxy_balance_ok=partial(self.provider_alerts.proxy_balance_recovered,workspace_id),
                          ip_cooldown=self.provider_ip_cooldown)
         try:
             api.set_keys(self.registry.credentials(workspace_id))
