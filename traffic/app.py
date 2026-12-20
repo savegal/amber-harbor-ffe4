@@ -2056,6 +2056,22 @@ def _redact_invite_link_error(error: object, *invite_links: object) -> str:
     return detail[:500]
 
 
+_INVITE_REVOCATION_PERMISSION_MARKERS = ("chat_admin_required", "not enough rights", "forbidden:")
+_INVITE_REVOCATION_PERMISSION_DENIED = "permission_denied"
+
+
+def _invite_revocation_permission_denied():
+    error = func.lower(InviteLinkRevocation.last_error)
+    # Older releases stored the raw Telegram error without a dedicated code.
+    return or_(
+        error == _INVITE_REVOCATION_PERMISSION_DENIED,
+        and_(
+            error.startswith("telegram_api_error:", autoescape=True),
+            or_(*(error.contains(marker, autoescape=True) for marker in _INVITE_REVOCATION_PERMISSION_MARKERS)),
+        ),
+    )
+
+
 async def _revoke_chat_invite_link_safe(
     bot_obj,
     chat_id: int,
@@ -2119,6 +2135,12 @@ async def _revoke_chat_invite_link_safe(
                 _set_result("already_inactive")
                 return True
             safe_detail = _redact_invite_link_error(exc, link)
+            if isinstance(exc, TelegramForbiddenError) or any(
+                marker in detail for marker in _INVITE_REVOCATION_PERMISSION_MARKERS
+            ):
+                _set_result(_INVITE_REVOCATION_PERMISSION_DENIED, detail=safe_detail)
+                logging.warning("Invite-link revocation blocked by Telegram permissions: %s", link_ref)
+                return False
             _set_result("telegram_api_error", detail=safe_detail)
             logging.error(
                 "Could not revoke Telegram invite link %s: %s: %s",
@@ -2630,6 +2652,8 @@ def _pending_invite_link_revocations_count(
     s,
     chat_id: int,
     invite_links: list[str],
+    *,
+    blocked: bool | None = None,
 ) -> int:
     normalized_links = [
         str(value or "").strip()
@@ -2638,11 +2662,15 @@ def _pending_invite_link_revocations_count(
     ]
     if not normalized_links:
         return 0
-    return int(s.scalar(
+    query = (
         select(func.count(InviteLinkRevocation.id))
         .where(InviteLinkRevocation.chat_id == int(chat_id))
         .where(InviteLinkRevocation.invite_link.in_(normalized_links))
-    ) or 0)
+    )
+    if blocked is not None:
+        denied = _invite_revocation_permission_denied()
+        query = query.where(denied if blocked else ~denied)
+    return int(s.scalar(query) or 0)
 
 
 async def _retry_invite_link_revocations(
@@ -2651,6 +2679,7 @@ async def _retry_invite_link_revocations(
     chat_id: int | None = None,
     invite_links: list[str] | None = None,
     force: bool = False,
+    retry_blocked: bool = False,
     priority: int = BACKGROUND_TELEGRAM_PRIORITY,
 ) -> dict[str, int]:
     """Retry durable Telegram invite-link cleanup without losing the registry."""
@@ -2663,6 +2692,8 @@ async def _retry_invite_link_revocations(
         now_utc = datetime.now(timezone.utc)
         with session() as s:
             query = select(InviteLinkRevocation.id)
+            if not retry_blocked:
+                query = query.where(~_invite_revocation_permission_denied())
             if not force:
                 query = query.where(or_(
                     InviteLinkRevocation.next_attempt_at.is_(None),
@@ -2737,13 +2768,19 @@ async def _retry_invite_link_revocations(
                         revoked += 1
                     elif current:
                         current.attempts = int(current.attempts or 0) + 1
-                        delay_seconds = min(60 * (2 ** min(current.attempts - 1, 6)), 3600)
-                        if retry_after > 0:
-                            delay_seconds = max(delay_seconds, int(retry_after + 0.999))
-                        current.next_attempt_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
+                        if failure_kind == _INVITE_REVOCATION_PERMISSION_DENIED:
+                            current.next_attempt_at = None
+                        else:
+                            delay_seconds = max(
+                                min(60 * (2 ** min(current.attempts - 1, 6)), 3600),
+                                int(retry_after + 0.999),
+                            )
+                            current.next_attempt_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
                         failure_detail = str(result_details.get("detail") or "").strip()
                         current.last_error = (
-                            f"{failure_kind}: {failure_detail}" if failure_detail else failure_kind
+                            f"{failure_kind}: {failure_detail}"
+                            if failure_detail and failure_kind != _INVITE_REVOCATION_PERMISSION_DENIED
+                            else failure_kind
                         )[:1000]
                         s.add(current)
                         failed += 1
@@ -2762,6 +2799,7 @@ async def _retry_invite_link_revocations(
                             s.execute(
                                 update(InviteLinkRevocation)
                                 .where(InviteLinkRevocation.id.in_(remaining_ids))
+                                .where(~_invite_revocation_permission_denied())
                                 .where(or_(
                                     InviteLinkRevocation.next_attempt_at.is_(None),
                                     InviteLinkRevocation.next_attempt_at < pause_until,
@@ -26232,8 +26270,12 @@ def _build_admin_offer_detail_view(
                 s,
                 int(ofr.channel_id),
                 active_invite_links,
+                blocked=False,
             )
             if active_invite_links else 0
+        )
+        blocked_link_revocations = _pending_invite_link_revocations_count(
+            s, int(ofr.channel_id), active_invite_links, blocked=True,
         )
         if not is_open:
             if links_count <= 0:
@@ -26254,6 +26296,8 @@ def _build_admin_offer_detail_view(
                 link_revocation_status = (
                     f"! не отозвано: *{fmt_count(active_links_count)}*"
                 )
+            if blocked_link_revocations:
+                link_revocation_status += f", без прав бота *{fmt_count(blocked_link_revocations)}*"
         else:
             link_revocation_status = ""
         link_revocation_line = (
@@ -27845,6 +27889,7 @@ async def adm_offer_revoke_links(c: CallbackQuery):
                     chat_id=int(channel_id),
                     invite_links=invite_links,
                     force=True,
+                    retry_blocked=True,
                 ),
                 timeout=5.0,
             )
@@ -27858,8 +27903,9 @@ async def adm_offer_revoke_links(c: CallbackQuery):
                 _retry_invite_link_revocations(
                     limit=max(len(invite_links), 1),
                     chat_id=int(channel_id),
-                    invite_links=invite_links,
+                    invite_links=invite_links[immediate_limit:],
                     force=True,
+                    retry_blocked=True,
                 ),
                 name=f"invite_revocations:retry_offer:{int(offer_id)}",
             )
@@ -27869,6 +27915,9 @@ async def adm_offer_revoke_links(c: CallbackQuery):
             s,
             int(channel_id),
             invite_links,
+        )
+        blocked = _pending_invite_link_revocations_count(
+            s, int(channel_id), invite_links, blocked=True,
         )
     write_admin_audit(
         session,
@@ -27900,9 +27949,15 @@ async def adm_offer_revoke_links(c: CallbackQuery):
             f"✓ Отозвано: {fmt_count(len(invite_links))}",
             show_alert=True,
         )
+    if blocked:
+        return await c.answer(
+            f"! Без прав бота: {fmt_count(blocked)}. После восстановления права приглашать "
+            "пользователей нажми «Повторить отзыв ссылок».",
+            show_alert=True,
+        )
     return await c.answer(
         f"! Пока не отозвано: {fmt_count(pending)}. "
-        "Проверь право бота приглашать пользователей; повторные попытки продолжатся автоматически.",
+        "Повторные попытки продолжатся автоматически.",
         show_alert=True,
     )
 
@@ -29861,6 +29916,10 @@ async def cb_offer_stop_confirm(c: CallbackQuery):
             s,
             int(offer_channel_id),
             remaining_active_links,
+            blocked=False,
+        )
+        blocked_revocations = _pending_invite_link_revocations_count(
+            s, int(offer_channel_id), remaining_active_links, blocked=True,
         )
     confirmed_revocations = max(
         len(invite_links_to_revoke) - len(remaining_active_links),
@@ -29976,8 +30035,13 @@ async def cb_offer_stop_confirm(c: CallbackQuery):
             f"Сразу отозвано: *{fmt_count(confirmed_revocations)}/{fmt_count(len(invite_links_to_revoke))}*. "
             f"Осталось активных: *{fmt_count(len(remaining_active_links))}*, "
             f"из них в автоматической очереди: *{fmt_count(pending_revocations)}*. "
-            "Бот продолжит попытки; проект уже закрыт, поэтому поздние заявки не попадут в его статистику."
         )
+        if blocked_revocations:
+            revocation_line += (
+                f"Без прав бота: *{fmt_count(blocked_revocations)}*. "
+                "После восстановления прав повтори отзыв вручную в карточке оффера. "
+            )
+        revocation_line += "Проект уже закрыт, поэтому поздние заявки не попадут в его статистику."
     auto_start_line = ""
     if isinstance(scheduled_auto_start, dict):
         next_title = _md_escape(str(scheduled_auto_start.get("title") or "Следующий оффер"))

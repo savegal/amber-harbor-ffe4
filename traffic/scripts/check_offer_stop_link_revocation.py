@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.methods import RevokeChatInviteLink
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
@@ -61,6 +61,19 @@ class _RateLimitedTelegramBot:
             "simulated flood control",
             self.retry_after,
         )
+
+
+class _NoPermissionTelegramBot:
+    def __init__(self, errors):
+        self.errors = errors
+        self.calls = []
+
+    async def revoke_chat_invite_link(self, *, chat_id: int, invite_link: str):
+        self.calls.append(invite_link)
+        if invite_link in self.errors:
+            error, message = self.errors[invite_link]
+            raise error(RevokeChatInviteLink(chat_id=chat_id, invite_link=invite_link), message)
+        return object()
 
 
 def main() -> int:
@@ -262,6 +275,53 @@ def main() -> int:
                 (-10077104, orphan_link),
                 (-10077104, orphan_link),
             ]
+
+            # Retain blocked rows and let only a deliberate manual retry clear
+            # them. Existing errors must stop immediately on upgrade as well.
+            blocked_chat = -10077105
+            admin_link = "https://t.me/+admin-required"
+            forbidden_link = "https://t.me/+forbidden"
+            legacy_link = "https://t.me/+legacy-permission-error"
+            valid_link = "https://t.me/+unaffected"
+            permission_links = [admin_link, forbidden_link, legacy_link, valid_link]
+            with Session.begin() as s:
+                assert app._queue_invite_link_revocations_tx(s, blocked_chat, permission_links) == 4
+                s.flush()
+                legacy = s.scalar(
+                    select(InviteLinkRevocation).where(InviteLinkRevocation.invite_link == legacy_link)
+                )
+                legacy.last_error = "telegram_api_error: Telegram server says - Bad Request: CHAT_ADMIN_REQUIRED"
+                legacy.attempts = 71
+            permission_bot = _NoPermissionTelegramBot({
+                admin_link: (TelegramBadRequest, "Bad Request: CHAT_ADMIN_REQUIRED"),
+                forbidden_link: (TelegramForbiddenError, "Forbidden: bot was kicked from the channel chat"),
+            })
+            app.bot = permission_bot
+            result = asyncio.run(app._retry_invite_link_revocations(chat_id=blocked_chat))
+            assert result == {"revoked": 1, "failed": 2}
+            assert permission_bot.calls == [admin_link, forbidden_link, valid_link]
+            for force in (False, True):
+                result = asyncio.run(app._retry_invite_link_revocations(chat_id=blocked_chat, force=force))
+                assert result == {"revoked": 0, "failed": 0}
+            assert len(permission_bot.calls) == 3
+            with Session.begin() as s:
+                assert app._queue_invite_link_revocations_tx(s, blocked_chat, permission_links[:-1]) == 0
+                assert app._pending_invite_link_revocations_count(s, blocked_chat, permission_links) == 3
+                assert app._pending_invite_link_revocations_count(s, blocked_chat, permission_links, blocked=True) == 3
+                assert app._pending_invite_link_revocations_count(s, blocked_chat, permission_links, blocked=False) == 0
+                blocked_jobs = s.scalars(
+                    select(InviteLinkRevocation)
+                    .where(InviteLinkRevocation.chat_id == blocked_chat)
+                    .order_by(InviteLinkRevocation.id.asc())
+                ).all()
+                assert [row.attempts for row in blocked_jobs] == [1, 1, 71]
+                assert all(row.next_attempt_at is None for row in blocked_jobs[:2])
+            permission_bot.errors.clear()
+            result = asyncio.run(app._retry_invite_link_revocations(
+                chat_id=blocked_chat, invite_links=permission_links, force=True, retry_blocked=True,
+            ))
+            assert result == {"revoked": 3, "failed": 0}
+            assert permission_bot.calls[3:] == [admin_link, forbidden_link, legacy_link]
 
             # One Telegram 429 pauses the rest of the selected batch instead
             # of sleeping/retrying every link and worsening flood control.

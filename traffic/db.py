@@ -5775,32 +5775,34 @@ def _migrate_offers_add_indexes():
 
 
 def _migrate_workers_add_broadcast_fields():
-    """Idempotent migration: add broadcast tracking fields to workers."""
-    try:
-        with engine.begin() as con:
-            cols = {r[1] for r in con.exec_driver_sql('PRAGMA table_info(workers)').fetchall()}
-            if 'broadcast_fail_count' not in cols:
-                con.exec_driver_sql("ALTER TABLE workers ADD COLUMN broadcast_fail_count INTEGER DEFAULT 0")
-            if 'last_broadcast_error_at' not in cols:
-                con.exec_driver_sql("ALTER TABLE workers ADD COLUMN last_broadcast_error_at DATETIME")
-            if 'approval_notified_at' not in cols:
-                con.exec_driver_sql("ALTER TABLE workers ADD COLUMN approval_notified_at DATETIME")
-            if 'rejected_at' not in cols:
-                con.exec_driver_sql("ALTER TABLE workers ADD COLUMN rejected_at DATETIME")
-            if 'last_started_bot_username' not in cols:
-                con.exec_driver_sql("ALTER TABLE workers ADD COLUMN last_started_bot_username VARCHAR(64)")
-            if 'last_started_at' not in cols:
-                con.exec_driver_sql("ALTER TABLE workers ADD COLUMN last_started_at DATETIME")
+    """Add broadcast fields to existing SQLite and PostgreSQL databases."""
+    with engine.begin() as con:
+        existing = {column["name"] for column in inspect(con).get_columns("workers")}
+        for name in (
+            "broadcast_fail_count",
+            "last_broadcast_error_at",
+            "approval_notified_at",
+            "rejected_at",
+            "last_started_bot_username",
+            "last_started_at",
+        ):
+            if name in existing:
+                continue
+            column_type = Worker.__table__.c[name].type.compile(dialect=con.dialect)
+            default = " DEFAULT 0" if name == "broadcast_fail_count" else ""
+            if_missing = " IF NOT EXISTS" if con.dialect.name == "postgresql" else ""
             con.exec_driver_sql(
-                """
-                UPDATE workers
-                SET last_started_bot_username = LOWER(REPLACE(TRIM(last_started_bot_username), '@', ''))
-                WHERE last_started_bot_username IS NOT NULL
-                  AND TRIM(last_started_bot_username) <> ''
-                """
+                f"ALTER TABLE workers ADD COLUMN{if_missing} {name} {column_type}{default}"
             )
-    except Exception:
-        pass
+        con.exec_driver_sql(
+            """
+            UPDATE workers
+            SET last_started_bot_username = LOWER(REPLACE(TRIM(last_started_bot_username), '@', ''))
+            WHERE last_started_bot_username IS NOT NULL
+              AND TRIM(last_started_bot_username) <> ''
+              AND last_started_bot_username <> LOWER(REPLACE(TRIM(last_started_bot_username), '@', ''))
+            """
+        )
 
 
 def _migrate_workers_add_fixed_price():
