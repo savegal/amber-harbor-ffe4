@@ -358,6 +358,18 @@ class Tokora:
                 if attempt<retries:
                     await asyncio.sleep(1+attempt)
                     continue
+                # Do not log exception text, request headers, URLs or session data.
+                if path in ('/v1/accounts/import', '/v1/accounts/import/check', '/v1/accounts'):
+                    if isinstance(exc, asyncio.TimeoutError):
+                        reason = f'Истекло время ожидания (лимит {self.timeout} с)'
+                    elif isinstance(exc, aiohttp.ServerDisconnectedError):
+                        reason = 'Сервер разорвал соединение'
+                    elif isinstance(exc, aiohttp.ClientConnectorError):
+                        reason = 'Не удалось установить соединение'
+                    else:
+                        reason = 'Ошибка передачи данных'
+                    log.warning('Tokora %s %s failure=%s', method.upper(), path, type(exc).__name__)
+                    raise ApiError('connection_unavailable', provider_message=reason) from exc
                 raise ApiError('connection_unavailable') from exc
         raise ApiError('connection_unavailable')
 

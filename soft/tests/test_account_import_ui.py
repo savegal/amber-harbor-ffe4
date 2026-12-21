@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from import_inventory_fake import with_inventory
+
 from proxima_bot.advanced_db import ExtendedStore
 from proxima_bot.api import ApiError
 from proxima_bot.config import Config
@@ -93,7 +95,7 @@ def test_rejected_import_has_consistent_title_and_counts_on_all_screens():
                 return {'exists':False,'accountId':None,'uid':'123','hidden':False}
             raise ApiError('invalid_cookies',400)
 
-        app.api.call=provider
+        app.api.call=with_inventory(provider)
         try:
             await app.account_imports.launch(99,99,[{'cookies':[{'name':'sid_guard','value':'fixture'}]}])
             await app.account_imports.task
@@ -120,7 +122,7 @@ def test_write_is_journaled_before_provider_reply_and_survives_cancellation():
             started.set()
             await asyncio.Event().wait()
 
-        app.api.call=provider
+        app.api.call=with_inventory(provider)
         try:
             await app.account_imports.launch(99,99,[{'cookies':[{'name':'sid_guard','value':'test-secret'}]}])
             await asyncio.wait_for(started.wait(),1)
@@ -158,7 +160,7 @@ def test_owner_imports_uploaded_files_to_selected_recipient(target):
             return {'account':{'accountId':f'new-account-{len(imports)}'},'created':True,'ready':True}
 
         app.tg.fetch_upload=fetch
-        app.api.call=provider
+        app.api.call=with_inventory(provider)
         await app.callback(7,{'data':f'acctimp:start:{target}'})
         assert app.db.draft(7) is None
         if target==99:
@@ -226,7 +228,7 @@ def test_stop_finishes_in_flight_batch_and_leaves_the_rest_unprocessed():
             return {'account':{'accountId':aid},'created':True,'ready':True}
 
         app.tg.fetch_upload=fetch
-        app.api.call=provider
+        app.api.call=with_inventory(provider)
         await app.callback(99,{'data':'acctimp:start:7'})
         await app.handle(document('source'))
         await app.callback(99,{'data':button_callback(app,'acctimp:apply:')})
@@ -286,7 +288,7 @@ def test_import_allows_selecting_folder_and_preserves_choice_across_files():
             raise AssertionError(path)
 
         app.tg.fetch_upload=fetch
-        app.api.call=provider
+        app.api.call=with_inventory(provider)
         try:
             await app.callback(99,{'data':'acctimp:start:7'})
             await app.handle(document('f1'))
@@ -359,7 +361,7 @@ def test_member_import_uses_only_reserved_folder_and_cannot_update_other_account
             return {'account':account,'created':value=='new','ready':True}
 
         app.tg.fetch_upload=fetch
-        app.api.call=provider
+        app.api.call=with_inventory(provider)
         app.api.accounts_in_folder=read_folder
         try:
             await app.callback(10,{'data':'accounts'})
@@ -476,7 +478,7 @@ def test_member_can_import_first_file_after_access_without_owner(first_response)
             return {'account':account,'created':True,'ready':True}
 
         app.tg.fetch_upload=fetch
-        app.api.call=provider
+        app.api.call=with_inventory(provider)
         app.api.accounts_in_folder=read_folder
 
         async def upload(uid,file_id):
@@ -549,7 +551,7 @@ def test_member_import_reuses_exact_existing_folder_and_checks_access_before_wri
             return {'account':{'accountId':'member-new'},'created':True,'ready':True}
 
         app.tg.fetch_upload=fetch
-        app.api.call=provider
+        app.api.call=with_inventory(provider)
         app.api.accounts_for=accounts_for
         app.api.accounts_in_folder=read_folder
         try:
@@ -567,7 +569,7 @@ def test_member_import_reuses_exact_existing_folder_and_checks_access_before_wri
                 assert calls==['/v1/accounts/import/check']
                 assert 'Доступ или пул аккаунтов изменился' in job['summary']['stopped']
             else:
-                assert calls==['/v1/accounts/import/check','/v1/accounts/import','/v1/accounts/member-new']
+                assert calls==['/v1/accounts/import/check','/v1/accounts/import']
                 assert app.db.member_import_folder(7)==folder_id
                 assert job['summary']['assigned']==1
         finally:
@@ -605,7 +607,7 @@ def test_import_preserves_file_folder_or_omits_it_after_explicit_choice(folder_m
             await app.callback(99,{'data':button_callback(app,f'acctimp:folder:{token}:{value}')})
 
         app.tg.fetch_upload=fetch
-        app.api.call=provider
+        app.api.call=with_inventory(provider)
         try:
             await app.callback(99,{'data':'acctimp:start:7'})
             await upload('first')

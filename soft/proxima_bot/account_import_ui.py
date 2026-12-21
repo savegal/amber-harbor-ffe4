@@ -17,7 +17,7 @@ from .bot import safe_api_error
 from .db import MAX_USER_ID, now
 from .imports import (
     ACCOUNT_FILE_SUFFIXES, MAX_ACCOUNT_FILE_BYTES, MAX_IMPORT_CONCURRENCY,
-    ImportSummary, import_and_assign, parse_account_file,
+    ImportSummary, import_and_assign, parse_account_file, read_import_inventory,
 )
 from .message_privacy import neutral_text
 from .presentation import h, keyboard, number, pagination, table_html
@@ -106,6 +106,7 @@ class AccountImportUI:
         self.task:asyncio.Task|None=None
         self.running_id:str|None=None
         self.stop_requested=False
+        self.auditing=False
         self.db.conn.execute("UPDATE account_imports SET state='interrupted' WHERE state='running'")
         self.db.conn.execute('''CREATE TABLE IF NOT EXISTS account_import_details (
             import_id TEXT NOT NULL, number INTEGER NOT NULL, outcome TEXT NOT NULL, detail_json TEXT NOT NULL,
@@ -394,6 +395,7 @@ class AccountImportUI:
         if action=='result' and len(value)==12:return await self.send_result(uid,value)
         if action=='details' and len(value)==12:return await self.send_details(uid,value)
         if action=='errors' and len(value)==12:return await self.send_details(uid,value,issues_only=True)
+        if action=='audit' and len(value)==12:return await self.audit_import(uid,value)
         if action=='remaining' and len(value)==12:return await self.send_unprocessed(uid,value)
         if action=='folders':return await self.show_folders(uid,value)
         if action=='stop' and value==self.running_id and self.get_job(uid,import_id=value):
@@ -410,6 +412,8 @@ class AccountImportUI:
             self.db.clear_draft(uid)
             return await self.app.say(uid,'Импорт отменён.',keyboard([self.back_button(uid,target)]))
         preview=self.previews.get(uid)
+        if self.auditing and preview and preview.token==value:
+            return await self.show_busy_preview(uid,preview,'Дождись завершения сверки.')
         if self.running_id:
             if preview and preview.token==value:
                 return await self.show_busy_preview(uid,preview,'В кабинете уже идёт другой импорт.')
@@ -458,6 +462,8 @@ class AccountImportUI:
         conflict_label='Закреплены за другим' if self.app.owner(uid) else 'Вне твоего пула'
         owner=self.app.owner(uid)
         rows=[('Получатель',self.target_label(job['target_id'])[:100]),('Telegram ID',job['target_id'])] if owner else []
+        if owner and getattr(self.app,'cabinet_name',''):
+            rows.append(('Кабинет',self.app.cabinet_name))
         rows.append(('Обработано',f'{number(finished)} / {number(total)} · {finished*100//total if total else 0}%'))
         if 'created' in summary:
             rows.extend([('Добавлено новых',number(summary['created'])),('Обновлено',number(summary['updated']))])
@@ -484,7 +490,7 @@ class AccountImportUI:
         if status=='running' and not reason:
             reason='Можно открыть другой раздел. Когда импорт закончится, придёт сообщение.'
         if status!='running':
-            rows.append(('Аккаунтов в пуле',number(len(self.db.account_ids(job['target_id'])))))
+            rows.append(('В локальном пуле',number(len(self.db.account_ids(job['target_id'])))))
         if owner:rows.extend(import_diagnostics(summary.get('diagnostic') or {}))
         rich,plain=table_html(title,rows,caption=reason)
         import_id=job['import_id']
@@ -496,12 +502,78 @@ class AccountImportUI:
             _,back,_=self.back_button(uid,job['target_id'])
             problems=summary['rejected']+summary['conflicts']+summary.get('uncertain',0)+summary.get('unverified',0)
             controls=keyboard([('Открыть аккаунты',back,'success')],
+                              [('↻ Сверить с Tokora','acctimp:audit:'+import_id,'primary')]
+                              if owner and (summary['assigned'] or summary.get('uncertain')) else [],
                               [(f'Показать ошибки · {problems}','acctimp:errors:'+import_id,None)] if problems else [],
                               [(f'⇩ Не обработано · {remaining}','acctimp:remaining:'+import_id,None)]
                               if remaining and summary.get('journal_version')==1 else [],
                               [('↑ Загрузить ещё',start,None),('⇩ Подробный отчёт','acctimp:details:'+import_id,None)],
                               [('▥ История',f'acctimp:history:{job["target_id"]}:0',None),('↶ В кабинет','home',None)])
         return rich,plain,controls
+
+    async def audit_import(self, uid: int, import_id: str) -> None:
+        """Compare historical IDs with today's cabinet without changing ownership."""
+        if not self.app.owner(uid):
+            return
+        job = self.get_job(uid, import_id=import_id)
+        if not job or job['state'] == 'running':
+            return
+        if self.auditing or self.running_id:
+            return await self.app.say(uid, 'В кабинете идёт импорт или сверка. Дождись завершения.')
+        assigned = {aid for aid, _ in self.db.account_import_items(import_id)}
+        receipts = set()
+        missing_numbers = []
+        for n, outcome, raw in self.db.conn.execute(
+                'SELECT number,outcome,detail_json FROM account_import_details WHERE import_id=? ORDER BY number',
+                (import_id,)):
+            detail = json.loads(raw)
+            if outcome in ('assigned', 'pending') and detail.get('id'):
+                assigned.add(detail['id'])
+            elif outcome in ('uncertain', 'writing'):
+                if detail.get('receipt_id'):
+                    receipts.add(detail['receipt_id'])
+                else:
+                    missing_numbers.append(str(n))
+        summary = job['summary']
+        missing_ids = max(0, summary['assigned'] - len(assigned))
+        unknown = max(len(missing_numbers), summary.get('uncertain', 0) - len(receipts))
+        self.auditing = True
+        try:
+            async with asyncio.timeout(45):
+                visible, total = await read_import_inventory(self.app.api, assigned | receipts)
+        except (ApiError, TimeoutError) as exc:
+            code = exc.code if isinstance(exc, ApiError) else 'connection_unavailable'
+            return await self.app.say(uid, 'Сверка не завершена. Число аккаунтов неизвестно. '
+                                      + h(diagnostic_value(code, 100)),
+                                      keyboard([('↻ Повторить сверку', 'acctimp:audit:'+import_id, None)],
+                                               [('↶ К результату', 'acctimp:status:'+import_id, None)]))
+        finally:
+            self.auditing = False
+
+        unseen = assigned - visible.keys()
+        rows = [('Кабинет', getattr(self.app, 'cabinet_name', '') or 'Текущий'),
+                ('Всего в Tokora', number(total)),
+                ('Зачислено при импорте', number(summary['assigned'])),
+                ('Из них видно сейчас', number(len(assigned) - len(unseen))),
+                ('Не найдено в списке', number(len(unseen)))]
+        if missing_ids or unknown:
+            rows.append(('Без сохранённого ID', number(missing_ids + unknown)))
+        if receipts:
+            rows.append(('Видно из спорных ID', f'{len(receipts & visible.keys())} / {len(receipts)}'))
+        if missing_numbers:
+            rows.append(('Без ID · номера записей', ', '.join(missing_numbers[:12])
+                         + (' …' if len(missing_numbers) > 12 else '')))
+        notes = []
+        if unseen or receipts - visible.keys():
+            notes.append('Проверь выбранный кабинет и ключ API. До выяснения не загружай эти записи повторно.')
+        if unknown or missing_ids:
+            notes.append('Записи без ID нельзя сопоставить по этому отчёту.')
+        notes.append('Сверка не меняет привязки аккаунтов.')
+        title = '⚠️ Нужна сверка' if unseen or receipts or unknown or missing_ids else '✓ Список подтверждён'
+        rich, plain = table_html(title, rows, caption=' '.join(notes))
+        await self.app.tg.rich(uid, rich, plain, keyboard(
+            [('↻ Проверить ещё раз', 'acctimp:audit:'+import_id, None)],
+            [('↶ К результату', 'acctimp:status:'+import_id, None)]))
 
     async def send_unprocessed(self,uid:int,import_id:str)->None:
         job=self.get_job(uid,import_id=import_id)
@@ -562,6 +634,7 @@ class AccountImportUI:
             if owner or detail.get('id') in assigned:
                 if detail.get('username'):label+=' · @'+detail['username']
                 if owner and detail.get('id'):label+=' · '+detail['id']
+                if owner and detail.get('receipt_id'):label+=' · ID из ответа '+detail['receipt_id']
                 if detail.get('status') in ACCOUNT_STATUS:label+=' · '+ACCOUNT_STATUS[detail['status']]
             lines.append(f'{entry["number"]}. {label}')
             if owner:
@@ -637,6 +710,7 @@ class AccountImportUI:
                      preview_token:str|None=None)->None:
         if not self.can_import(uid,target):return
         if self.running_id:return await self.show_running(uid)
+        if self.auditing:return await self.app.say(uid,'Дождись завершения сверки и подтверди импорт ещё раз.')
         import_id=token_hex(6)
         summary=ImportSummary(len(accounts))
         started_at=now()
@@ -670,11 +744,6 @@ class AccountImportUI:
             summary=result
             self.db.save_account_import(import_id,'running',{**asdict(result),**metadata})
 
-        def assigned(aid,ready):
-            expected_pool.add(aid)
-            self.db.save_account_import_item(import_id,aid,ready)
-            self.db.conn.execute('INSERT OR REPLACE INTO imported_owner_access VALUES (?,?,?)',(aid,target,self.app.cfg.owner_id))
-
         state='interrupted'
         try:
             if self_service:
@@ -694,8 +763,17 @@ class AccountImportUI:
                     self.db.bind_member_import_folder(uid,folder_id)
                 accounts=[{'cookies':entry['cookies'],'folderId':folder_id} for entry in accounts]
             def record_entry(number,outcome,detail):
-                self.db.conn.execute('INSERT OR REPLACE INTO account_import_details VALUES (?,?,?,?)',
-                                     (import_id,number,outcome,json.dumps(detail,ensure_ascii=False)))
+                # Commit the item, owner access and journal together. The earlier
+                # "writing" marker survives interruption until this COMMIT.
+                with self.db._write_transaction():
+                    if outcome in ('assigned','pending'):
+                        aid=detail['id']
+                        self.db.save_account_import_item(import_id,aid,outcome=='assigned')
+                        self.db.conn.execute('INSERT OR REPLACE INTO imported_owner_access VALUES (?,?,?)',
+                                             (aid,target,self.app.cfg.owner_id))
+                        expected_pool.add(aid)
+                    self.db.conn.execute('INSERT OR REPLACE INTO account_import_details VALUES (?,?,?,?)',
+                                         (import_id,number,outcome,json.dumps(detail,ensure_ascii=False)))
 
             def record_writes(numbers):
                 with self.db._write_transaction():
@@ -704,7 +782,7 @@ class AccountImportUI:
                 consume_preview()
 
             summary=await import_and_assign(self.app.api,self.db,target,accounts,on_progress=progress,on_entry=record_entry,
-                                             on_assignment=assigned,on_write=record_writes,concurrency=MAX_IMPORT_CONCURRENCY,
+                                             on_write=record_writes,concurrency=MAX_IMPORT_CONCURRENCY,
                                              should_stop=lambda:self.stop_requested,self_service=self_service,allowed=allowed)
             state='finished'
             self.db.log(uid,'account_file_import',f'{target}:{summary.assigned}/{summary.total}')

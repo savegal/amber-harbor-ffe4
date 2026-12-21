@@ -17,7 +17,7 @@ from zipfile import BadZipFile, ZipFile
 from jsonschema import Draft202012Validator
 
 from .accounts import session_state
-from .api import ApiError, Tokora
+from .api import ACCOUNT_PAGE_SIZE, ApiError, Tokora
 from .db import MAX_USER_ID, Store
 from .operations import VALID_ID, load_spec
 from .provider_alerts import request_diagnostic
@@ -187,8 +187,10 @@ class ImportSummary:
 
 
 class ImportWriteUnconfirmed(ApiError):
-    def __init__(self):
+    def __init__(self, *, receipt_id: str = '', verification_error: ApiError | None = None):
         super().__init__('import_write_unconfirmed')
+        self.receipt_id = receipt_id
+        self.verification_error = verification_error
 
 
 class _ImportPacer:
@@ -285,8 +287,7 @@ async def _precheck_entry(pacer: _ImportPacer, api: Tokora, db: Store, uid: int,
 
 
 async def _write_entry(pacer: _ImportPacer, api: Tokora, entry: dict, *,
-                       exists: bool | None = None, aid: str | None = None, self_service: bool = False,
-                       require_tokora: bool = False) -> dict:
+                       exists: bool | None = None, aid: str | None = None, self_service: bool = False) -> dict:
     try:
         result = await pacer.call(api, 'POST', '/v1/accounts/import', payload=entry)
     except ApiError as exc:
@@ -299,23 +300,93 @@ async def _write_entry(pacer: _ImportPacer, api: Tokora, entry: dict, *,
             or type(result.get('ready')) is not bool or type(result.get('created')) is not bool
             or (exists is True and (account_id != aid or result['created']))):
         raise ImportWriteUnconfirmed()
-    if self_service:
-        if exists is False and not result['created']:
-            raise ImportWriteUnconfirmed()
-        if ('folderId' not in account or ('proxyId' in entry and 'proxyId' not in account)
-                or (require_tokora and 'proxySource' not in account)):
-            try:
-                account = await pacer.call(api, 'GET', '/v1/accounts/' + account_id, payload=None)
-            except ApiError as exc:
-                raise ImportWriteUnconfirmed() from exc
-        if account.get('accountId') != account_id or account.get('folderId') != entry['folderId']:
-            raise ImportWriteUnconfirmed()
-        if 'proxyId' in entry and not personal_binding_ready(account,{entry['proxyId']}):
-            raise ImportWriteUnconfirmed()
-        if require_tokora and not tokora_account_ready(account):
-            raise ImportWriteUnconfirmed()
-        result = {**result, 'account': account}
+    if self_service and (not entry.get('folderId') or (exists is False and not result['created'])):
+        raise ImportWriteUnconfirmed()
     return result
+
+
+async def read_import_inventory(api: Tokora, wanted: set[str], *, folder: str = '',
+                                pacer: _ImportPacer | None = None) -> tuple[dict[str, dict], int]:
+    """Read only the provider's visible list. A direct lookup may include hidden IDs."""
+    seen = set()
+    found = {}
+    total = None
+    while True:
+        params = {'offset': len(seen), 'limit': ACCOUNT_PAGE_SIZE}
+        if folder:
+            params['folder'] = folder
+
+        async def read():
+            return await api.call('GET', '/v1/accounts', params=params, retries=0, background=True)
+
+        page = await pacer.run(read) if pacer else await read()
+        if pacer and pacer.renew:
+            pacer.renew()
+        items = page.get('accounts') if isinstance(page, dict) else None
+        count = page.get('total') if isinstance(page, dict) else None
+        if (type(count) is not int or count < 0 or (total is not None and total != count)
+                or not isinstance(items, list) or len(items) > ACCOUNT_PAGE_SIZE
+                or len(seen) + len(items) > count or (not items and len(seen) < count)):
+            raise ApiError('invalid_inventory')
+        total = count
+        for item in items:
+            aid = item.get('accountId') if isinstance(item, dict) else None
+            if not isinstance(aid, str) or not VALID_ID.fullmatch(aid) or aid in seen:
+                raise ApiError('invalid_inventory')
+            seen.add(aid)
+            if aid in wanted:
+                found[aid] = item
+        if len(seen) == total or len(found) == len(wanted):
+            return found, total
+
+
+async def _verify_wave(api, pacer, batch, outcomes, *, self_service, require_tokora):
+    # Keep POST receipts separate from the authoritative list. Never replay a write.
+    receipts = {i: value['account']['accountId'] for i, (kind, value) in enumerate(outcomes)
+                if kind == 'result'}
+    if not receipts:
+        return
+    wanted = set(receipts.values())
+    folders = {batch[i][1].get('folderId') for i in receipts}
+    folder = (next(iter(folders)) or '') if len(folders) == 1 else ''
+    failure = None
+    visible = {}
+    for attempt in range(2):
+        try:
+            visible, _ = await read_import_inventory(api, wanted, folder=folder, pacer=pacer)
+            failure = None
+            if len(visible) == len(wanted):
+                break
+        except ApiError as exc:
+            failure = exc
+            if exc.code != 'connection_unavailable' and exc.status < 500:
+                break
+        except ValueError:
+            # A lost reservation after POST must never mark a submitted row as unsent.
+            failure = ApiError('import_reservation_lost')
+            break
+        if not attempt:
+            await asyncio.sleep(1)
+
+    for i, aid in receipts.items():
+        entry = batch[i][1]
+        item = visible.get(aid) if failure is None else None
+        result = outcomes[i][1]
+        expected = entry.get('folderId')
+        error = failure
+        if error is None:
+            if item is None:
+                error = ApiError('import_not_visible')
+            elif expected and (item.get('folderId') != expected
+                               or result['account'].get('folderId', expected) != expected):
+                error = ApiError('import_folder_mismatch')
+            elif self_service and (('proxyId' in entry and not personal_binding_ready(item, {entry['proxyId']}))
+                                   or (require_tokora and not tokora_account_ready(item))):
+                error = ApiError('import_proxy_mismatch')
+        if error is not None:
+            outcomes[i] = ('err', ImportWriteUnconfirmed(receipt_id=aid, verification_error=error))
+        else:
+            outcomes[i] = ('result', {**result, 'account': item})
 
 
 def _commit_account_result(db: Store, uid: int, summary: ImportSummary, seen: set[str], result: dict, *,
@@ -366,9 +437,14 @@ def _record_api_failure(summary: ImportSummary, exc: ApiError) -> tuple[str, dic
     if isinstance(exc, ImportWriteUnconfirmed):
         summary.uncertain += 1
         summary.stopped = 'Сервис не подтвердил зачисление аккаунта. Для сверки обратись к владельцу.'
-        actual = exc.__cause__ if isinstance(exc.__cause__, ApiError) else exc
+        actual = exc.verification_error or (exc.__cause__ if isinstance(exc.__cause__, ApiError) else exc)
         summary.diagnostic = request_diagnostic(actual)
-        return 'uncertain', {'error': exc.code, 'diagnostic': summary.diagnostic}, True
+        detail = {'error': exc.code, 'diagnostic': summary.diagnostic}
+        if exc.receipt_id:
+            detail['receipt_id'] = exc.receipt_id
+            summary.stopped = ('Список аккаунтов не подтвердил результат импорта. Для сверки открой отчёт. '
+                               'Повторно загружать эти записи пока не нужно.')
+        return 'uncertain', detail, True
     code = 'rate_limited' if exc.status==429 else exc.code
     detail = {
         'error': (code if isinstance(code, str) and code.isascii() and 1 <= len(code) <= 64
@@ -499,7 +575,7 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                         on_write([batch[idx][0] for idx in write_indices])
                     writes=await asyncio.gather(*[
                         _write_entry(pacer,api,batch[idx][1],exists=check_meta[idx][0],aid=check_meta[idx][1],
-                                     self_service=self_service,require_tokora=require_tokora)
+                                     self_service=self_service)
                         for idx in write_indices
                     ],return_exceptions=True)
                     for idx,res in zip(write_indices,writes):
@@ -510,6 +586,8 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                                 outcomes[idx]=('err',ImportWriteUnconfirmed())
                         else:
                             outcomes[idx]=('result',res)
+                    await _verify_wave(api,pacer,batch,outcomes,self_service=self_service,
+                                       require_tokora=require_tokora)
         except ValueError as exc:
             aborted_value_error=exc
 
@@ -532,9 +610,15 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                     summary.attempted += 1
                     outcome, detail, _ = _record_api_failure(summary, val)
                     if on_entry:on_entry(batch[idx][0], outcome, detail)
-            if fatal_exc.status!=429:
-                summary.attempted += 1
-            outcome, detail, _ = _record_api_failure(summary, fatal_exc)
+            if fatal_exc.status == 0 or fatal_exc.status >= 500:
+                # Preflight has no side effects. No POST in this wave was started.
+                summary.stopped = 'Не удалось проверить список перед импортом. Записи этой группы не отправлены.'
+                summary.diagnostic = request_diagnostic(fatal_exc)
+                outcome, detail = 'unprocessed', {'diagnostic': summary.diagnostic}
+            else:
+                if fatal_exc.status != 429:
+                    summary.attempted += 1
+                outcome, detail, _ = _record_api_failure(summary, fatal_exc)
             if on_entry:on_entry(batch[fatal_idx][0], outcome, detail)
             if on_progress:on_progress(summary)
             break

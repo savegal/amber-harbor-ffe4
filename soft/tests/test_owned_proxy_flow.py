@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from import_inventory_fake import with_inventory
 from proxima_bot.flash import FLASH_STORE_PRODUCT
 from proxima_bot.imports import import_and_assign
 from proxima_bot.message_privacy import FLASH_PROVIDER_URL
@@ -50,6 +51,7 @@ class OwnInventory(PersonalProvider):
 def test_personal_account_import_and_checks_only_use_confirmed_own_lines():
     class Provider(OwnInventory):
         only=True
+        @with_inventory
         async def call(self,method,path,**kwargs):
             if path=='/v1/accounts/import/check':
                 return {'exists':False,'accountId':None,'uid':'123','hidden':False}

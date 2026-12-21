@@ -7,6 +7,8 @@ from zipfile import ZipFile
 
 import pytest
 
+from import_inventory_fake import with_inventory
+
 from proxima_bot.api import ApiError
 from proxima_bot.db import Store
 from proxima_bot.imports import import_and_assign, parse_account_file
@@ -51,6 +53,7 @@ def test_assignment_only_uses_verified_ids_and_never_transfers_other_users_accou
         imported=[]
 
         class API:
+            @with_inventory
             async def call(self, method, path, *, payload, retries, background):
                 assert method=='POST' and retries==0
                 assert background
@@ -92,6 +95,7 @@ def test_rate_limit_waits_and_retries_only_the_throttled_record(monkeypatch):
         sleeps = []
 
         class API:
+            @with_inventory
             async def call(self, method, path, *, payload, retries, background):
                 value = payload['cookies'][0]['value']
                 calls.append((path,value))
@@ -128,6 +132,7 @@ def test_two_hundred_member_accounts_survive_long_and_generic_rate_limits(monkey
         delays=[]
         progress=[]
         class API:
+            @with_inventory
             async def call(self,method,path,*,payload,retries,background):
                 identifier=payload['cookies'][0]['value']
                 if path=='/v1/accounts/import/check':
@@ -157,6 +162,7 @@ def test_two_hundred_member_accounts_survive_long_and_generic_rate_limits(monkey
 def test_long_provider_throttle_keeps_unwritten_accounts_unprocessed():
     async def run():
         class API:
+            @with_inventory
             async def call(self,method,path,*,payload,retries,background):
                 if path=='/v1/accounts/import/check':
                     return {'exists':False,'accountId':None,'uid':'123','hidden':False}
@@ -177,6 +183,7 @@ def test_member_import_requires_confirmed_new_account_in_owned_pool(case):
         allowed=True
         folder='1234abcd'
         class API:
+            @with_inventory
             async def call(self,method,path,**kwargs):
                 nonlocal allowed
                 if path=='/v1/accounts/import/check':
@@ -187,14 +194,14 @@ def test_member_import_requires_confirmed_new_account_in_owned_pool(case):
                 if case=='revoked_during_request':
                     allowed=False
                 value={'accountId':'remote-new'}
-                if case!='wrong_pool':value['folderId']=folder
+                value['folderId']='ab01ff23' if case=='wrong_pool' else folder
                 return {'created':case!='old_account','ready':True,'account':value}
         db=Store(':memory:')
         try:
             summary=await import_and_assign(API(),db,7,[{**account('one'),'folderId':folder}],
                                             self_service=True,allowed=lambda:allowed)
             assert 'Для сверки' in summary.stopped
-            assert summary.diagnostic['code']=='import_write_unconfirmed'
+            assert summary.diagnostic['code']==('import_not_visible' if case=='wrong_pool' else 'import_write_unconfirmed')
             assert not db.account_ids(7)
         finally:
             db.close()
@@ -210,6 +217,7 @@ def test_cli_assigns_all_valid_accounts_from_one_file(monkeypatch, tmp_path, cap
         def __init__(self, *args):
             pass
 
+        @with_inventory
         async def call(self, method, path, *, payload=None, retries, background=False, params=None):
             if method=='GET' and path=='/v1/tasks':
                 return {'items':[]}
@@ -243,6 +251,7 @@ def test_concurrent_wave_import_overlaps_writes_and_shares_rate_limit_backoff(mo
         check_calls = []
 
         class API:
+            @with_inventory
             async def call(self, method, path, *, payload=None, retries=0, background=False):
                 nonlocal in_flight, max_in_flight, throttled_once
                 value = payload['cookies'][0]['value']
@@ -298,6 +307,7 @@ def test_member_import_skips_already_checked_duplicates_but_checks_distinct_cook
         other = {'cookies': [{'name':'sessionid','value':'same','domain':'www.tiktok.com'}],'folderId':folder}
 
         class API:
+            @with_inventory
             async def call(self,method,path,*,payload,**kwargs):
                 domain=payload['cookies'][0]['domain']
                 if path.endswith('/check'):
@@ -322,6 +332,7 @@ def test_import_records_all_already_confirmed_writes_when_one_result_is_uncertai
     async def run():
         entries=[]
         class API:
+            @with_inventory
             async def call(self,method,path,*,payload,**kwargs):
                 value=payload['cookies'][0]['value']
                 if path.endswith('/check'):
@@ -344,6 +355,7 @@ def test_owner_import_without_other_assignees_skips_precheck_and_still_deduplica
         paths = []
 
         class API:
+            @with_inventory
             async def call(self, method, path, *, payload=None, retries=0, background=False):
                 paths.append(path)
                 assert path == '/v1/accounts/import'

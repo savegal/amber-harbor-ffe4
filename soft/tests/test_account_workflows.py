@@ -7,6 +7,7 @@ import tarfile
 
 import pytest
 
+from import_inventory_fake import with_inventory
 from proxima_bot.account_checks import purge_workspace_accounts, start_workspace_account_check
 from proxima_bot.account_import_ui import parse_upload
 from proxima_bot.api import ApiError, lookup_accounts, scan_active_tasks
@@ -310,6 +311,7 @@ def test_import_for_idle_member_works_while_another_member_runs_order():
         calls = []
 
         class Provider:
+            @with_inventory
             async def call(self,method,path,**kwargs):
                 calls.append((method,path))
                 if path=='/v1/accounts/import/check':

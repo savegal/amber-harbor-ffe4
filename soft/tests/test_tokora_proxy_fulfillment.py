@@ -4,6 +4,7 @@ from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 
+from import_inventory_fake import with_inventory
 from proxima_bot.api import ApiError
 from proxima_bot.imports import import_and_assign
 from proxima_bot.proxy_traffic import GB, PROXY_BUDGET_HOLD
@@ -63,6 +64,7 @@ def test_account_import_needs_balance_and_confirmed_tokora_source():
     class Provider(TokoraStock):
         source='own'
         mixed=False
+        @with_inventory
         async def call(self,method,path,**kwargs):
             if self.mixed and path=='/v1/proxies':
                 return MixedTokora.inventory
