@@ -199,3 +199,106 @@ def test_mixed_visibility_does_not_grant_missing_account_or_replay_it(monkeypatc
             assert summary.uncertain == 1 and summary.created == 2
             assert api.posts == [1, 2, 3] and len(api.reads) == 2
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('configured,expected', [(25, 90), (120, 120)])
+def test_import_http_timeout_applies_only_to_write(configured, expected):
+    from test_transport_and_routes import Session
+
+    async def run():
+        client = Session([(200, {})] * 4)
+        api = Tokora(client, 'https://example.invalid', 'test', timeout=configured)
+        for method, path in [('POST', '/v1/accounts/import'), ('POST', '/v1/accounts/import/check'),
+                             ('GET', '/v1/accounts'), ('POST', '/v1/tasks')]:
+            await api.call(method, path)
+        budgets = [kw['timeout'] for _, _, kw in client.history]
+        assert [b.total for b in budgets] == [expected, configured, configured, configured]
+        assert budgets[0].connect == configured
+    asyncio.run(run())
+
+
+class SlowInventory(Inventory):
+    def __init__(self, timeouts, *, connect=False, unknown=False):
+        super().__init__()
+        self.timeouts = timeouts
+        self.connect = connect
+        self.unknown = unknown
+
+    async def call(self, method, path, **kwargs):
+        if path == '/v1/accounts/import/check':
+            result = await super().call(method, path, **kwargs)
+            if self.unknown:
+                result['uid'] = None
+            return result
+        if path == '/v1/accounts/import':
+            n = int(kwargs['payload']['cookies'][0]['value'])
+            if n in self.timeouts:
+                class Delayed:
+                    def request(inner, *args, **opts):
+                        self.posts.append(n)
+                        if self.connect:
+                            raise aiohttp.ConnectionTimeoutError()
+                        raise TimeoutError()
+                api = Tokora(Delayed(), 'https://example.invalid', 'test')
+                return await api.call(method, path, retries=2)
+        return await super().call(method, path, **kwargs)
+
+
+@pytest.mark.parametrize('n', [33, 40])
+def test_one_slow_response_does_not_drop_unrelated_rows(n):
+    async def run():
+        api = SlowInventory({n})
+        app = new_app()
+        app.api = api
+        try:
+            ui = app.account_imports
+            await ui.launch(99, 7, entries(199))
+            await ui.task
+            job = ui.get_job(99, target_id=7)
+            summary = job['summary']
+            assert summary['attempted'] == 199 and summary['assigned'] == 198
+            assert summary['uncertain'] == 1 and summary['isolated_timeout'] == n
+            assert not summary['stopped'] and api.posts == list(range(1, 200))
+            assert '90 с' in summary['diagnostic']['message']
+            assert f'№{n}' in ui.render(99, job)[1]
+            assert app.db.account_assignee(f'id{n}') is None
+            await ui.send_details(99, job['import_id'], issues_only=True)
+            assert f'{n}. Требуется сверка' in app.tg.documents[-1][1].decode('utf-8-sig')
+        finally:
+            await app.account_imports.close()
+            app.db.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('timeouts,connect,unknown,end', [
+    ({3, 10}, False, False, 10), ({3, 7}, False, False, 8),
+    ({3}, True, False, 8), ({3}, False, True, 8),
+])
+def test_repeated_or_unidentified_failure_stops_safely(timeouts, connect, unknown, end):
+    async def run():
+        api = SlowInventory(timeouts, connect=connect, unknown=unknown)
+        with closing(Store(':memory:')) as db:
+            summary = await import_and_assign(api, db, 7, entries(20), concurrency=8)
+            assert summary.stopped and summary.attempted == end
+            assert summary.uncertain == len(timeouts) and api.posts == list(range(1, end+1))
+            if connect:
+                assert '25 с' in summary.diagnostic['message']
+    asyncio.run(run())
+
+
+def test_timeout_never_replays_same_record_or_same_prechecked_identity():
+    async def run():
+        class Repeated(SlowInventory):
+            async def call(self, method, path, **kwargs):
+                result = await super().call(method, path, **kwargs)
+                if path.endswith('/check') and result['uid'] == '10':
+                    result['uid'] = '3'
+                return result
+        api = Repeated({3})
+        items = entries(11)
+        items[8] = items[2]
+        with closing(Store(':memory:')) as db:
+            summary = await import_and_assign(api, db, 7, items, concurrency=8)
+            assert api.posts == [1, 2, 3, 4, 5, 6, 7, 8, 11]
+            assert summary.duplicates == 2 and summary.uncertain == 1 and summary.assigned == 8
+    asyncio.run(run())

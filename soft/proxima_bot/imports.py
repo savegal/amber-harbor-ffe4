@@ -17,7 +17,7 @@ from zipfile import BadZipFile, ZipFile
 from jsonschema import Draft202012Validator
 
 from .accounts import session_state
-from .api import ACCOUNT_PAGE_SIZE, ApiError, Tokora
+from .api import ACCOUNT_PAGE_SIZE, ApiError, ImportResponseTimeout, Tokora
 from .db import MAX_USER_ID, Store
 from .operations import VALID_ID, load_spec
 from .provider_alerts import request_diagnostic
@@ -181,6 +181,7 @@ class ImportSummary:
     created:int=0
     updated:int=0
     uncertain:int=0
+    isolated_timeout:int=0
     retry_at:int=0
     stopped:str=''
     diagnostic:dict=field(default_factory=dict)
@@ -263,27 +264,28 @@ def _is_fatal_import_error(exc: ApiError) -> bool:
 
 
 async def _precheck_entry(pacer: _ImportPacer, api: Tokora, db: Store, uid: int, entry: dict,
-                          *, self_service: bool = False) -> tuple[str, bool | None, str | None]:
+                          *, self_service: bool = False) -> tuple[str, bool | None, str | None, str | None]:
     check = await pacer.call(api, 'POST', '/v1/accounts/import/check', payload={'cookies': entry['cookies']})
     exists, aid = check.get('exists'), check.get('accountId')
     if 'exists' not in check or 'accountId' not in check or (exists is not None and type(exists) is not bool):
         raise ApiError('invalid_response')
     identified_uid = check.get('uid') if isinstance(check.get('uid'), str) else None
+    if not identified_uid or not identified_uid.isascii() or not identified_uid.isdecimal():
+        identified_uid = None
     if self_service and exists is False:
-        if (not identified_uid or not identified_uid.isascii()
-                or not identified_uid.isdecimal() or check.get('hidden') is not False):
-            return 'unverified', exists, None
+        if not identified_uid or check.get('hidden') is not False:
+            return 'unverified', exists, None, None
     if exists is True:
         if not isinstance(aid, str) or not VALID_ID.fullmatch(aid):
             raise ApiError('invalid_response')
         assignee = db.account_assignee(aid)
         if assignee != uid and (self_service or assignee is not None):
-            return 'conflicts', exists, aid
+            return 'conflicts', exists, aid, identified_uid
     elif aid is not None:
         raise ApiError('invalid_response')
     elif exists is None and (self_service or db.has_other_account_assignees(uid)):
-        return 'unverified', exists, None
-    return '', exists, aid
+        return 'unverified', exists, None, None
+    return '', exists, aid, identified_uid
 
 
 async def _write_entry(pacer: _ImportPacer, api: Tokora, entry: dict, *,
@@ -481,12 +483,17 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
     pacer=_ImportPacer(wait_progress)
     batch_size=max(1,min(concurrency,MAX_IMPORT_CONCURRENCY))
 
-    for start in range(0,len(accounts),batch_size):
+    # Retain only an in-memory identifier for a timeout. Never replay its POST.
+    isolated_uid = None
+    start = 0
+    while start < len(accounts):
         if should_stop and should_stop():
             summary.stopped='Остановлено пользователем' if self_service else 'остановлено владельцем'
             break
         batch=list(enumerate(accounts[start:start+batch_size],start+1))
+        start += len(batch)
         signatures=[_cookie_identity_key(entry) for _,entry in batch]
+        checked_uids = {}
         # outcomes[idx] -> (kind, value): ('skip', outcome) | ('result', dict) | ('err', exc) | ('unstarted', None)
         outcomes:list[tuple[str,object]]=[('unstarted',None)]*len(batch)
         aborted_value_error:ValueError|None=None
@@ -497,7 +504,8 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                     raise ValueError('Доступ или пул аккаунтов изменился. Открой импорт заново.')
                 if db.account_check_pending():
                     raise ValueError('Дождись окончания общей проверки аккаунтов.')
-                skip_precheck=(not self_service and getattr(db,'owner_id',None)==uid and not db.has_other_account_assignees(uid))
+                skip_precheck=(not isolated_uid and not self_service and getattr(db,'owner_id',None)==uid
+                               and not db.has_other_account_assignees(uid))
                 check_meta:list[tuple[bool|None,str|None]]=[(None,None)]*len(batch)
                 write_indices:list[int]=[]
                 wave_aids:set[str]=set()
@@ -529,7 +537,13 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                                     break
                                 continue
                             raise res
-                        skipped,exists,aid=res
+                        skipped,exists,aid,checked_uid=res
+                        checked_uids[idx] = checked_uid
+                        if isolated_uid and not skipped:
+                            if not checked_uid:
+                                skipped = 'unverified'
+                            elif checked_uid == isolated_uid:
+                                skipped = 'duplicates'
                         if skipped:
                             outcomes[idx]=('skip',skipped)
                             continue
@@ -624,6 +638,8 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
             break
 
         fatal_stop=False
+        timeout_idx=None
+        assigned_before=summary.assigned
         for idx,(number,_) in enumerate(batch):
             kind,val=outcomes[idx]
             if kind=='unstarted':
@@ -643,14 +659,30 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                     outcome,detail,fatal=_record_api_failure(summary,val)
                     if outcome=='unprocessed':
                         summary.attempted-=1
-                    if fatal:fatal_stop=True
+                    if fatal:
+                        fatal_stop=True
+                        if isinstance(val, ImportWriteUnconfirmed) and isinstance(val.__cause__, ImportResponseTimeout):
+                            timeout_idx=idx
             except ImportWriteUnconfirmed as exc:
                 outcome,detail,fatal=_record_api_failure(summary,exc)
                 fatal_stop = fatal_stop or fatal
             finally:
                 if on_entry:on_entry(number,outcome,detail)
-            # All writes in this batch have returned. A failure stops the next batch,
-            # never the accounting of other confirmed results from this one.
+        # Finish accounting for the entire batch before deciding whether to stop.
+        # Only isolate one timed-out POST with a known identity, when the
+        # other writes in this wave were confirmed by a fresh inventory read.
+        # A second timeout, failed verification or wider outage always stops.
+        if (timeout_idx is not None and summary.uncertain == 1 and start < len(accounts)
+                and checked_uids.get(timeout_idx) and summary.assigned > assigned_before
+                and all(kind != 'err' or i == timeout_idx for i, (kind, _) in enumerate(outcomes))):
+            isolated_uid = checked_uids[timeout_idx]
+            seen_cookies.add(signatures[timeout_idx])
+            if known_id := check_meta[timeout_idx][1]:
+                seen.add(known_id)
+            summary.isolated_timeout = batch[timeout_idx][0]
+            summary.stopped = ''
+            batch_size = min(2, batch_size)
+            fatal_stop = False
         if on_progress:on_progress(summary)
         if fatal_stop:
             break

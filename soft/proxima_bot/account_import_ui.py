@@ -46,6 +46,9 @@ IMPORT_ERRORS={
 
 def import_stop_reason(summary:dict,owner:bool)->str:
     reason=summary.get('stopped') or ''
+    if not reason and summary.get('isolated_timeout'):
+        reason = (f'Запись №{summary["isolated_timeout"]} осталась без подтверждения. '
+                  'Бот не отправлял её повторно.')
     if not owner and re.fullmatch(r'HTTP\s+\d{3}',reason,re.I):
         return 'Импорт временно недоступен. Обратись к владельцу.'
     return diagnostic_value(reason,400) if owner else neutral_text(reason)
@@ -483,6 +486,8 @@ class AccountImportUI:
             reason='Остановка после завершения уже отправленных запросов.'
         elif status=='running' and summary.get('retry_at',0)>now():
             reason=f'Сервис ограничил число запросов. Импорт продолжится автоматически примерно через {summary["retry_at"]-now()} сек.'
+        if status=='running' and summary.get('isolated_timeout') and not self.stop_requested and summary.get('retry_at',0)<=now():
+            reason+=' Импорт продолжается по две записи за раз.'
         if summary.get('uncertain'):
             reason=(reason+' Не отправляй записи, требующие сверки, до уточнения их результата.').strip()
         if not reason and status=='finished' and summary['rejected']:

@@ -24,6 +24,7 @@ _edit_target: contextvars.ContextVar[dict|None] = contextvars.ContextVar('edit_t
 hub_screen: contextvars.ContextVar[dict|None] = contextvars.ContextVar('hub_screen', default=None)
 MAX_JSON_BYTES=8*1024*1024
 ACCOUNT_PAGE_SIZE=200
+ACCOUNT_IMPORT_TIMEOUT = 90
 TOKORA_REQUESTS_PER_MINUTE = 110
 TOKORA_BACKGROUND_REQUESTS_PER_MINUTE = 90
 TOKORA_ADMISSION_WAIT = 5
@@ -242,6 +243,10 @@ class ApiError(Exception):
         super().__init__(f'Upstream {code} ({status})')
 
 
+class ImportResponseTimeout(ApiError):
+    """A timed-out write is ambiguous. It must not be resubmitted."""
+
+
 @dataclass
 class UpstreamIpCooldown:
     until:float=0
@@ -331,12 +336,19 @@ class Tokora:
         # A second failure must not hide an ambiguous outcome from an earlier write.
         if retries is None:
             retries = 2 if method.upper()=='GET' else 0
+        # Import can include provider-side processing after the request is sent.
+        # Allow a longer response without increasing the connection deadline.
+        import_write = method.upper() == 'POST' and path == '/v1/accounts/import'
+        if import_write:
+            retries = 0
+        timeout = max(self.timeout, ACCOUNT_IMPORT_TIMEOUT) if import_write else self.timeout
+        budget = aiohttp.ClientTimeout(total=timeout, connect=self.timeout if import_write else None)
         for attempt in range(retries+1):
             await self.reserve_request(background=background)
             try:
                 async with self.session.request(method,self.base+path,params=params,json=payload,
                       headers={'Authorization':'Bearer '+self.key,'Accept':'application/json'},
-                      timeout=aiohttp.ClientTimeout(total=self.timeout),allow_redirects=False) as resp:
+                      timeout=budget,allow_redirects=False) as resp:
                     # DELETE / stop operations may legitimately return HTTP 204.
                     # Do not assume every successful provider response has a JSON body.
                     if resp.status==204:
@@ -360,8 +372,13 @@ class Tokora:
                     continue
                 # Do not log exception text, request headers, URLs or session data.
                 if path in ('/v1/accounts/import', '/v1/accounts/import/check', '/v1/accounts'):
-                    if isinstance(exc, asyncio.TimeoutError):
-                        reason = f'Истекло время ожидания (лимит {self.timeout} с)'
+                    error_type = ApiError
+                    if isinstance(exc, aiohttp.ConnectionTimeoutError):
+                        reason = f'Не удалось подключиться за {self.timeout} с'
+                    elif isinstance(exc, asyncio.TimeoutError):
+                        if import_write:
+                            error_type = ImportResponseTimeout
+                        reason = f'Истекло время ожидания (лимит {timeout} с)'
                     elif isinstance(exc, aiohttp.ServerDisconnectedError):
                         reason = 'Сервер разорвал соединение'
                     elif isinstance(exc, aiohttp.ClientConnectorError):
@@ -369,7 +386,7 @@ class Tokora:
                     else:
                         reason = 'Ошибка передачи данных'
                     log.warning('Tokora %s %s failure=%s', method.upper(), path, type(exc).__name__)
-                    raise ApiError('connection_unavailable', provider_message=reason) from exc
+                    raise error_type('connection_unavailable', provider_message=reason) from exc
                 raise ApiError('connection_unavailable') from exc
         raise ApiError('connection_unavailable')
 
