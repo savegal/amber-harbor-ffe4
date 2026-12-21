@@ -29,6 +29,7 @@ MAX_PREVIEW_FILES=10
 MAX_PREVIEW_BYTES=20 * 1024 * 1024
 MEMBER_FOLDER_REQUIRED='Твой пул ещё недоступен для загрузки. Попроси владельца проверить настройки.'
 MEMBER_FOLDER_RETRY_SECONDS=120
+FOLDER_MOVE_BATCH=100
 IMPORT_RESULTS={'assigned':'Добавлен в пул','pending':'Добавлен, ждёт проверки','duplicates':'Дубль',
                 'conflicts':'Недоступен для твоего пула','unverified':'Не удалось определить аккаунт по данным входа',
                 'rejected':'Ошибка импорта','stopped':'Импорт остановлен на этой записи',
@@ -179,7 +180,7 @@ class AccountImportUI:
         if not 0<target<=MAX_USER_ID or (target!=uid and not self.db.user(target)):
             return await self.app.say(uid,'Трафер не найден. Открой его карточку в админке.')
         if self.running_id:return await self.show_running(uid)
-        folder_id=None
+        folder_id=self.db.member_import_folder(target) if self.app.owner(uid) and target!=uid else None
         if not self.app.owner(uid):
             assigned=set(self.db.account_ids(uid))
             saved_folder=self.db.member_import_folder(uid)
@@ -495,7 +496,10 @@ class AccountImportUI:
         if status=='running' and not reason:
             reason='Можно открыть другой раздел. Когда импорт закончится, придёт сообщение.'
         if status!='running':
-            rows.append(('В локальном пуле',number(len(self.db.account_ids(job['target_id'])))))
+            pool_size=len(self.db.account_ids(job['target_id']))
+            rows.append(('В локальном пуле',number(pool_size)))
+            if owner and job['target_id']!=uid and pool_size and not self.db.member_import_folder(job['target_id']):
+                reason=(reason+' Для запуска собери личную папку из назначенных аккаунтов.').strip()
         if owner:rows.extend(import_diagnostics(summary.get('diagnostic') or {}))
         rich,plain=table_html(title,rows,caption=reason)
         import_id=job['import_id']
@@ -507,6 +511,8 @@ class AccountImportUI:
             _,back,_=self.back_button(uid,job['target_id'])
             problems=summary['rejected']+summary['conflicts']+summary.get('uncertain',0)+summary.get('unverified',0)
             controls=keyboard([('Открыть аккаунты',back,'success')],
+                              [('Собрать личную папку',f'adm:fsrepair:{job["target_id"]}','primary')]
+                              if owner and job['target_id']!=uid and self.db.account_ids(job['target_id']) else [],
                               [('↻ Сверить с Tokora','acctimp:audit:'+import_id,'primary')]
                               if owner and (summary['assigned'] or summary.get('uncertain')) else [],
                               [(f'Показать ошибки · {problems}','acctimp:errors:'+import_id,None)] if problems else [],
@@ -680,13 +686,18 @@ class AccountImportUI:
         await self.validate_member_folder(uid,folder_id,assigned)
         return folder_id
 
-    async def create_member_folder(self,uid:int)->str:
-        """Recover an in-progress creation by its reserved name before issuing another POST."""
-        name,attempted=self.db.member_folder_request(uid,f'Pool {token_hex(12)}')
+    async def read_member_folders(self)->list[dict]:
         folders=await self.app.api.call('GET','/v1/account-folders',retries=0)
         items=folders.get('items') if isinstance(folders,dict) else None
         if not isinstance(items,list) or folders.get('available') is not True:
             raise ValueError(MEMBER_FOLDER_REQUIRED)
+        return items
+
+    async def create_member_folder(self,uid:int,*,actor:int|None=None,
+                                   assigned:set[str]|None=None)->str:
+        """Recover an in-progress creation by its reserved name before issuing another POST."""
+        name,attempted=self.db.member_folder_request(uid,f'Pool {token_hex(12)}')
+        items=await self.read_member_folders()
         matches=[item for item in items if isinstance(item,dict) and item.get('name')==name]
         if matches:
             if not attempted or len(matches)!=1:
@@ -694,8 +705,8 @@ class AccountImportUI:
             folder=matches[0]
         else:
             if attempted and now()-attempted<MEMBER_FOLDER_RETRY_SECONDS:
-                raise ValueError('Пул ещё готовится. Попробуй загрузить файл через пару минут.')
-            if not self.can_import(uid,uid) or self.stop_requested:
+                raise ValueError('Пул ещё готовится. Повтори операцию через пару минут.')
+            if not self.can_import(actor if actor is not None else uid,uid) or (actor is None and self.stop_requested):
                 raise ValueError('Импорт остановлен.')
             self.db.set_member_folder_attempt(uid,now())
             try:
@@ -706,10 +717,111 @@ class AccountImportUI:
                 raise
         folder_id=folder.get('id') if isinstance(folder,dict) else None
         if (not isinstance(folder_id,str) or not ACCOUNT_FOLDER_ID.fullmatch(folder_id)
-                or folder.get('name')!=name or type(folder.get('count')) is not int or folder['count']!=0):
+                or folder.get('name')!=name or type(folder.get('count')) is not int
+                or not 0<=folder['count']<=(len(assigned) if assigned is not None else 0)):
             raise ApiError('invalid_response')
-        await self.validate_member_folder(uid,folder_id,set())
+        if assigned is None:
+            await self.validate_member_folder(uid,folder_id,set())
+        elif (self.db.member_import_folder_assignee(folder_id) not in (None,uid)
+              or self.db.member_folder_name_pending(name,except_uid=uid)
+              or not set(await self.app.api.accounts_in_folder(folder_id))<=assigned):
+            raise ValueError('Новая папка содержит посторонние аккаунты или уже занята.')
         return folder_id
+
+    async def repair_member_folder(self,actor:int,target:int)->tuple[str,int,int]:
+        """Move only locally assigned IDs into one isolated folder; never reimport sessions."""
+        if not self.app.owner(actor) or self.app.owner(target) or not self.db.user(target):
+            raise ValueError('Трафер недоступен.')
+        if self.running_id or self.auditing:
+            raise ValueError('Дождись завершения импорта или сверки.')
+        with self.db.account_action(None,user_id=target) as renew:
+            if self.db.account_check_pending():
+                raise ValueError('Дождись окончания общей проверки аккаунтов.')
+            assigned=set(self.db.account_ids(target))
+            if not assigned:
+                raise ValueError('У трафера нет назначенных аккаунтов.')
+            used,unknown=self.db._task_accounts()
+            if unknown or assigned.intersection(used):
+                raise ValueError('Дождись завершения задач, использующих эти аккаунты.')
+            records,_=await read_import_inventory(self.app.api,assigned)
+            renew()
+            if set(records)!=assigned:
+                raise ValueError(f'В Tokora не найдено аккаунтов из пула: {len(assigned-set(records))}. '
+                                 'Сначала проверь их наличие в кабинете.')
+            folders={item['id']:item for item in await self.read_member_folders()
+                     if isinstance(item,dict) and isinstance(item.get('id'),str)
+                     and ACCOUNT_FOLDER_ID.fullmatch(item['id'])}
+            sources={}
+            for aid,record in records.items():
+                source=record.get('folderId')
+                if source in (None,''):
+                    source=''
+                elif (not isinstance(source,str) or source not in folders
+                      or self.db.member_import_folder_assignee(source) not in (None,target)
+                      or self.db.member_folder_name_pending(str(folders[source].get('name') or ''),except_uid=target)):
+                    raise ValueError('Часть аккаунтов находится в неизвестной или чужой закреплённой папке. Проверь пул.')
+                sources.setdefault(source,[]).append(aid)
+
+            # Prefer the already bound folder (if clean) or the exact existing scope.
+            # If it contains outsiders, leave them untouched in the original folder.
+            bound=self.db.member_import_folder(target)
+            folder_id=None
+            scoped=set()
+            candidates=[bound]
+            if len(sources)==1:
+                candidates.append(next(iter(sources)))
+            for candidate in dict.fromkeys(candidates):
+                if (candidate not in folders
+                        or self.db.member_import_folder_assignee(candidate) not in (None,target)
+                        or self.db.member_folder_name_pending(str(folders[candidate].get('name') or ''),except_uid=target)):
+                    continue
+                contained=set(await self.app.api.accounts_in_folder(candidate))
+                if contained<=assigned and (candidate==bound or contained==assigned):
+                    folder_id,scoped=candidate,contained
+                    break
+            renew()
+            if folder_id is None:
+                folder_id=await self.create_member_folder(target,actor=actor,assigned=assigned)
+                scoped=set(await self.app.api.accounts_in_folder(folder_id))
+            if scoped!=set(sources.get(folder_id,[])):
+                raise ValueError('Состав папки изменился. Повтори сборку после сверки кабинета.')
+
+            moved=0
+            for source,ids in sources.items():
+                if source==folder_id:continue
+                for offset in range(0,len(ids),FOLDER_MOVE_BATCH):
+                    renew()
+                    if (set(self.db.account_ids(target))!=assigned or self.db.account_check_pending()
+                            or self.db.member_import_folder_assignee(folder_id) not in (None,target)):
+                        raise ValueError('Настройки пула изменились. Повтори сборку.')
+                    batch=sorted(ids[offset:offset+FOLDER_MOVE_BATCH])
+                    payload={'account_ids':batch}
+                    if source:payload['from']=source
+                    error=None
+                    try:
+                        reply=await self.app.api.call('POST',f'/v1/account-folders/{folder_id}/accounts',
+                                                      payload=payload,retries=0)
+                        if not isinstance(reply,dict) or type(reply.get('moved')) is not int or reply['moved']!=len(batch):
+                            error=ApiError('invalid_response')
+                    except ApiError as exc:
+                        error=exc
+                    # Even on a timeout, trust only a fresh read. Never replay the POST.
+                    actual=set(await self.app.api.accounts_in_folder(folder_id))
+                    renew()
+                    if actual!=scoped.union(batch):
+                        if error and actual==scoped:raise error
+                        raise ValueError(f'Перенос не подтверждён полностью. В папке сейчас {len(actual&assigned)} '
+                                         f'из {len(assigned)} назначенных аккаунтов. Повтори сборку для оставшихся.')
+                    scoped=actual
+                    moved+=len(batch)
+            renew()
+            await self.validate_member_folder(target,folder_id,assigned)
+            renew()
+            self.db.bind_member_import_folder(target,folder_id)
+            # Existing queued orders retain their local IDs and normal launch checks.
+            self.db.conn.execute("UPDATE tasks SET target_retry_at=0 WHERE user_id=? AND state='queued' "
+                                 "AND error_code='account_folder_mismatch'",(target,))
+            return folder_id,len(assigned),moved
 
     async def launch(self,uid:int,target:int,accounts:list[dict],*,expected_folder:str|None=None,
                      preview_token:str|None=None)->None:

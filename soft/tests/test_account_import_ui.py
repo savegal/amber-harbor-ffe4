@@ -625,3 +625,281 @@ def test_import_preserves_file_folder_or_omits_it_after_explicit_choice(folder_m
             await app.account_imports.close()
             app.db.close()
     asyncio.run(run())
+
+
+class FolderRepairAPI(FakeAPI):
+    """Model the folder-move contract, including ambiguous/partial POST results."""
+    def __init__(self, ids, *, failure=None):
+        super().__init__()
+        self.rows={aid:{'accountId':aid,'folderId':None,'status':'active'} for aid in ids}
+        self.folders={}
+        self.moves=[]
+        self.creations=0
+        self.failure=failure
+        self.started=[]
+
+    async def account_page(self,offset,limit=200,*,folder='',**kwargs):
+        rows=[dict(row) for row in self.rows.values()
+              if not folder or (row['folderId'] or 'none')==folder]
+        return {'accounts':rows[offset:offset+limit],'total':len(rows)}
+
+    async def accounts_for(self,ids):
+        return {aid:dict(self.rows[aid]) for aid in ids if aid in self.rows}
+
+    async def accounts_in_folder(self,fid,*,expected_count=None):
+        rows={aid:dict(row) for aid,row in self.rows.items() if row['folderId']==fid}
+        return rows if expected_count is None or len(rows)==expected_count else {}
+
+    async def active_tasks(self):return []
+
+    async def start(self,payload):
+        self.started.append(payload)
+        return {'id':'remote-order','state':'running'}
+
+    async def call(self,method,path,**kwargs):
+        if path=='/v1/accounts' and method=='GET':
+            return await self.account_page(**kwargs['params'])
+        if path=='/v1/account-folders':
+            if method=='GET':
+                return {'available':True,'items':[{'id':fid,'name':name,'count':len(await self.accounts_in_folder(fid))}
+                                                   for fid,name in self.folders.items()]}
+            self.creations+=1
+            fid=f'{self.creations:08x}'
+            self.folders[fid]=kwargs['payload']['name']
+            if self.failure=='create_timeout':
+                self.failure=None
+                raise ApiError('connection_unavailable')
+            return {'id':fid,'name':self.folders[fid],'count':0}
+        if method=='POST' and path.startswith('/v1/account-folders/') and path.endswith('/accounts'):
+            fid=path.split('/')[3]
+            payload=kwargs['payload']
+            ids=payload['account_ids']
+            assert kwargs['retries']==0
+            assert fid in self.folders and len(ids)==len(set(ids))
+            if 'from' in payload:assert all(self.rows[aid]['folderId']==payload['from'] for aid in ids)
+            self.moves.append((fid,tuple(ids)))
+            failure,self.failure=self.failure,None
+            actual=ids[:1] if failure=='partial' else ids
+            for aid in actual:self.rows[aid]['folderId']=fid
+            if failure=='move_timeout':raise ApiError('connection_unavailable')
+            return {'moved':len(actual)}
+        raise AssertionError((method,path))
+
+
+def test_owner_repairs_199_account_pool_and_waiting_order_without_reimport():
+    from proxima_bot.worker import Worker
+    from test_worker import FakeTelegram
+
+    async def run():
+        app=new_app()
+        ids=['acc7',*(f'account-{i:03d}' for i in range(198))]
+        for aid in ids:app.db.assign(7,aid)
+        api=FolderRepairAPI([*ids,'acc8','common'])
+        app.api=api
+        worker=Worker(app.db,api,FakeTelegram(),Config('fake','fake',99,dispatch_enabled=True))
+        tid=app.db.queue_task(7,'Заказ','publish',{'assets':{'accountIds':ids}})
+        try:
+            await worker.tick()
+            assert app.db.task(tid)['error_code']=='account_folder_mismatch' and not api.started
+            await app.callback(7,{'data':'adm:fsrepairgo:7'})
+            assert api.creations==0
+            await app.callback(99,{'data':'adm:foldersync:7'})
+            await app.callback(99,{'data':button_callback(app,'adm:fsrepair:7')})
+            assert '199' in app.tg.out[-1][1] and api.creations==0
+            await app.callback(99,{'data':button_callback(app,'adm:fsrepairgo:7')})
+            assert 'Личная папка готова' in app.tg.out[-1][1]
+            folder=app.db.member_import_folder(7)
+            assert folder=='00000001'
+            assert len(api.moves)==2 and sorted(a for _,batch in api.moves for a in batch)==sorted(ids)
+            assert set(await api.accounts_in_folder(folder))==set(ids)
+            assert set(app.db.account_ids(7))==set(ids)
+            assert api.rows['acc8']['folderId'] is None and api.rows['common']['folderId'] is None
+            assert app.db.account_assignee('acc8')==8 and app.db.account_assignee('common') is None
+            assert app.db.task(tid)['target_retry_at']==0
+            # A repeated click is idempotent; no duplicate folder or writes.
+            assert await app.account_imports.repair_member_folder(99,7)==(folder,199,0)
+            assert api.creations==1 and len(api.moves)==2
+            await worker.tick()
+            assert app.db.task(tid)['state']=='running'
+            assert len(api.started)==1 and api.started[0]['accountFolder']==folder
+            assert set(api.started[0]['assets']['accountIds'])==set(ids)
+            # Future targeted admin imports default to the newly bound folder.
+            await app.account_imports.start(99,7)
+            assert app.db.draft(99)['data']['folder_id']==folder
+        finally:
+            await app.account_imports.close()
+            app.db.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('failure',['partial','create_timeout','move_timeout'])
+def test_folder_repair_recovers_partial_or_uncertain_transfer_without_replaying_moved_ids(failure):
+    async def run():
+        app=new_app()
+        ids=['acc7','another','third']
+        for aid in ids:app.db.assign(7,aid)
+        api=FolderRepairAPI([*ids,'acc8'],failure=failure)
+        app.api=api
+        try:
+            if failure=='move_timeout':
+                assert await app.account_imports.repair_member_folder(99,7)==('00000001',3,3)
+                assert len(api.moves)==1
+            else:
+                with pytest.raises((ApiError,ValueError)):
+                    await app.account_imports.repair_member_folder(99,7)
+                assert app.db.member_import_folder(7) is None
+                assert set(app.db.account_ids(7))==set(ids)
+                existing=set(await api.accounts_in_folder('00000001'))
+                assert len(existing)==(1 if failure=='partial' else 0)
+                assert await app.account_imports.repair_member_folder(99,7)==('00000001',3,3-len(existing))
+                assert not existing.intersection(api.moves[-1][1])
+            assert api.creations==1
+            assert set(await api.accounts_in_folder('00000001'))==set(ids)
+            assert app.db.member_import_folder(7)=='00000001'
+            assert api.rows['acc8']['folderId'] is None
+        finally:
+            app.db.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('problem',['missing','foreign_binding','active_order','check','contaminated_pending'])
+def test_folder_repair_blocks_unsafe_cases_without_moving_any_account(problem):
+    async def run():
+        app=new_app()
+        api=FolderRepairAPI(['acc7','acc8'])
+        app.api=api
+        if problem=='missing':del api.rows['acc7']
+        elif problem=='foreign_binding':
+            api.folders['aaaa1111']='Foreign'
+            api.rows['acc7']['folderId']='aaaa1111'
+            app.db.bind_member_import_folder(8,'aaaa1111')
+        elif problem=='active_order':
+            tid=app.db.queue_task(7,'Заказ','publish',{'assets':{'accountIds':['acc7']}})
+            app.db.transition(tid,'running',upstream_id='active')
+        elif problem=='check':app.db.set_account_check_pending(True)
+        elif problem=='contaminated_pending':
+            name,_=app.db.member_folder_request(7,'Pending pool')
+            app.db.set_member_folder_attempt(7,now())
+            api.folders['aaaa1111']=name
+            api.rows['acc8']['folderId']='aaaa1111'
+        try:
+            with pytest.raises((ApiError,ValueError)):
+                await app.account_imports.repair_member_folder(99,7)
+            assert not api.moves and not api.creations
+            assert app.db.member_import_folder(7) is None
+            assert app.db.account_ids(7)==['acc7'] and app.db.account_ids(8)==['acc8']
+            assert not app.db.workspace_action_active()
+        finally:
+            app.db.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('contaminated',[False,True])
+def test_folder_repair_keeps_clean_bound_folder_or_leaves_its_outsiders_untouched(contaminated):
+    async def run():
+        app=new_app()
+        app.db.assign(7,'another')
+        api=FolderRepairAPI(['acc7','another','acc8'])
+        app.api=api
+        api.folders['aaaa1111']='Bound'
+        api.rows['acc7']['folderId']='aaaa1111'
+        app.db.bind_member_import_folder(7,'aaaa1111')
+        if contaminated:api.rows['acc8']['folderId']='aaaa1111'
+        try:
+            folder,total,moved=await app.account_imports.repair_member_folder(99,7)
+            assert folder==('00000001' if contaminated else 'aaaa1111')
+            assert (total,moved)==(2,2 if contaminated else 1)
+            assert set(await api.accounts_in_folder(folder))=={'acc7','another'}
+            assert api.rows['acc8']['folderId']==('aaaa1111' if contaminated else None)
+            assert app.db.account_assignee('acc8')==8
+        finally:
+            app.db.close()
+
+    asyncio.run(run())
+
+
+def test_folder_repair_and_queued_launch_use_documented_http_contract():
+    import aiohttp
+    from aiohttp import web
+    from proxima_bot.api import Tokora
+    from proxima_bot.worker import Worker
+    from test_worker import FakeTelegram
+
+    async def run():
+        app=new_app()
+        ids=['acc7',*(f'acc_{i:032x}' for i in range(198))]
+        for aid in ids:app.db.assign(7,aid)
+        # Account inventory exceeds one page; another user's account is not a candidate.
+        rows={aid:{'accountId':aid,'status':'active','folderId':None}
+              for aid in ['acc8','common',*ids]}
+        folder=None
+        writes=[]
+        launched=[]
+
+        async def provider(request):
+            nonlocal folder
+            path=request.path
+            if path=='/v1/accounts' and request.method=='GET':
+                offset=int(request.query['offset'])
+                limit=int(request.query['limit'])
+                fid=request.query.get('folder')
+                matches=[row for row in rows.values() if not fid or row['folderId']==fid]
+                return web.json_response({'total':len(matches),'accounts':matches[offset:offset+limit]})
+            if path.startswith('/v1/accounts/') and request.method=='GET':
+                return web.json_response(rows[path.rsplit('/',1)[-1]])
+            if path=='/v1/tasks/slots':
+                return web.json_response({'workspace':{'limit':5,'used':0,'free':5},
+                    'engine':{'limit':5,'used':0,'free':5},'limit':5,'used':0,'free':5})
+            if path=='/v1/account-folders':
+                if request.method=='GET':
+                    items=[dict(folder,count=sum(row['folderId']==folder['id'] for row in rows.values()))] if folder else []
+                    return web.json_response({'available':True,'items':items,'unassigned':len(rows)-sum(item['count'] for item in items)})
+                assert folder is None
+                data=await request.json()
+                assert set(data)=={'name'}
+                folder={'id':'1234abcd','name':data['name'],'count':0}
+                return web.json_response(folder)
+            if path=='/v1/account-folders/1234abcd/accounts':
+                assert request.method=='POST'
+                data=await request.json()
+                assert set(data)=={'account_ids'} and set(data['account_ids'])<=set(ids)
+                writes.append(data['account_ids'])
+                for aid in data['account_ids']:
+                    assert rows[aid]['folderId'] is None
+                    rows[aid]['folderId']='1234abcd'
+                return web.json_response({'moved':len(data['account_ids'])})
+            if path=='/v1/tasks' and request.method=='POST':
+                data=await request.json()
+                assert data['accountFolder']=='1234abcd' and 'assets' not in data
+                assert {aid for aid,row in rows.items() if row['folderId']==data['accountFolder']}==set(ids)
+                launched.append(data)
+                return web.json_response({'id':'provider-task','state':'running'},status=201)
+            raise AssertionError((request.method,path))
+
+        server=web.Application()
+        server.router.add_route('*','/{tail:.*}',provider)
+        runner=web.AppRunner(server)
+        await runner.setup()
+        site=web.TCPSite(runner,'127.0.0.1',0)
+        await site.start()
+        port=runner.addresses[0][1]
+        try:
+            tid=app.db.queue_task(7,'Заказ','publish',{'assets':{'accountIds':ids}})
+            async with aiohttp.ClientSession() as session:
+                app.api=Tokora(session,f'http://127.0.0.1:{port}','test')
+                worker=Worker(app.db,app.api,FakeTelegram(),Config('fake','fake',99,dispatch_enabled=True))
+                await worker.tick()
+                assert app.db.task(tid)['error_code']=='account_folder_mismatch' and not launched
+                assert await app.account_imports.repair_member_folder(99,7)==('1234abcd',199,199)
+                assert [len(batch) for batch in writes]==[100,99]
+                await worker.tick()
+                assert app.db.task(tid)['state']=='running' and len(launched)==1
+                assert rows['acc8']['folderId'] is None and rows['common']['folderId'] is None
+        finally:
+            app.db.close()
+            await runner.cleanup()
+
+    asyncio.run(run())

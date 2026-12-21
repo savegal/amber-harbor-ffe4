@@ -180,7 +180,7 @@ class Worker:
         if code=='reconcile_scope_unknown':
             text+='\n'+h(UNKNOWN_TASK_POOL)
         elif code.startswith('account_folder_mismatch'):
-            text+='\nПул трафера в боте не совпадает с папкой в кабинете. Открой /admin → Траферы → «Синхронизировать с папкой».'
+            text+='\nПул трафера в боте не совпадает с папкой в кабинете. Открой /admin → Траферы → Аккаунты → «Собрать личную папку».'
         elif code.startswith('no_active_accounts'):
             text+='\nУ трафера нет активных сессий для запуска заказа.'
         elif code=='proxy_balance_low':

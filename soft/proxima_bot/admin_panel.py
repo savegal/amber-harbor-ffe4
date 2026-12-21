@@ -762,6 +762,8 @@ class AdminPanelMixin:
           [('＋ Назначить аккаунт','adm:edit:assign:'+tid+':custom',None),('− Отвязать','adm:edit:unassign:'+tid+':custom','danger')],
           [('＋ Выдать свободные аккаунты','adm:edit:assign_batch:'+tid+':custom',None)],
         ]
+        if not is_owner and u['accounts_total']:
+            pool_rows.insert(1,[('▤ Собрать личную папку','adm:fsrepair:'+tid,'primary')])
         if not is_owner and not u['accounts_total']:
             main.append(pool_rows.pop(1))
         metadata=[('Telegram ID',target),('Заказов всего',number(u['tasks_total'])),
@@ -821,6 +823,8 @@ class AdminPanelMixin:
                      [('✓ Проверить сессии',f'check_pool:{target}','primary')] if ids else [],
                      [('↑ Импорт аккаунтов этому траферу',f'acctimp:start:{target}','success'),
                       ('▤ Последний импорт',f'acctimp:last:{target}',None)],
+                     [('▤ Собрать личную папку',f'adm:fsrepair:{target}','primary')]
+                     if ids and not self.owner(target) else [],
                      [('▤ Синхронизировать с папкой',f'adm:foldersync:{target}','primary')],
                      [('＋ Назначить по ID',f'adm:edit:assign:{target}:custom',None),
                       ('− Отвязать по ID',f'adm:edit:unassign:{target}:custom',None)],
@@ -1361,11 +1365,41 @@ class AdminPanelMixin:
         if not buttons:
             rows.append(('Папки','Для существующих аккаунтов можно создать папку из списка кабинета.'))
             buttons.append([('Папки кабинета','ac:folders:0',None)])
+        if self.db.account_ids(target) and not self.owner(target):
+            buttons.insert(0,[('▤ Собрать личную папку из пула',f'adm:fsrepair:{target}','primary')])
         buttons.append(pagination(f'adm:foldersync:{target}:',page,start+size<len(items)))
         buttons.append([('↶ Аккаунты',f'adm:uaccounts:{target}',None),('↶ Карточка',f'adm:u:{target}',None)])
         rich,plain=table_html('▤ Синхронизация с папкой',rows,
-                              'Новый участник может сам загрузить первый файл. Здесь можно подключить существующий пул.')
+                              'Чтобы перенести уже назначенные аккаунты, выбери «Собрать личную папку». '
+                              'Выбор существующей папки ниже меняет назначения в боте.')
         await self.tg.rich(uid,rich,plain,self.owner_keyboard(*buttons))
+
+    async def admin_repair_member_folder(self,uid:int,target:int,*,apply:bool=False)->None:
+        if not self.owner(uid) or self.owner(target) or not self.db.user(target):return
+        back=[('↶ Аккаунты',f'adm:uaccounts:{target}',None)]
+        if not apply:
+            count=len(self.db.account_ids(target))
+            rich,plain=table_html('▤ Собрать личную папку',[
+                ('Получатель',self._member_label(target)),('Назначено в боте',number(count))],
+                'Перенесём только назначенные этому траферу аккаунты в отдельную папку Tokora. '
+                'Повторный импорт не нужен. Чужие аккаунты и назначения останутся без изменений.')
+            return await self.tg.rich(uid,rich,plain,keyboard(
+                [('✓ Собрать папку',f'adm:fsrepairgo:{target}','success')] if count else [],back))
+        await self.say(uid,'↻ Проверяю пул и переношу назначенные аккаунты. Дождись результата.')
+        try:
+            fid,total,moved=await self.account_imports.repair_member_folder(uid,target)
+        except (ApiError,ValueError) as exc:
+            error=safe_api_error(exc.code) if isinstance(exc,ApiError) else str(exc)
+            return await self.say(uid,h(error)+'\n\nЕсли часть аккаунтов перенеслась, повторная сборка продолжит сверку.',
+                                  keyboard([('Повторить сборку',f'adm:fsrepair:{target}','primary')],back))
+        finally:
+            self.invalidate_account_views(target)
+        self.db.log(uid,'member_folder_repair',f'{target}:{fid}:{total}:{moved}')
+        rich,plain=table_html('✓ Личная папка готова',[
+            ('Получатель',self._member_label(target)),('Папка Tokora',fid),
+            ('Аккаунтов в папке',number(total)),('Перенесено',number(moved))],
+            'Состав папки совпадает с пулом трафера. Заказы в очереди пройдут обычную проверку запуска.')
+        await self.tg.rich(uid,rich,plain,keyboard([('Открыть папку','ac:folder:'+fid,'primary')],back))
 
     async def admin_folder_sync_preview(self,uid:int,target:int,fid:str)->None:
         if not self.owner(uid):return
@@ -1382,6 +1416,8 @@ class AdminPanelMixin:
               ('Занято другими траферами',number(len(foreign))),
               ('Лишних у трафера (вне папки)',number(len(to_remove)))]
         buttons=[]
+        if to_remove and not self.owner(target):
+            buttons.append([('▤ Собрать личную папку из пула',f'adm:fsrepair:{target}','primary')])
         if to_add:
             buttons.append([('＋ Добавить свободные из папки',f'adm:fsg:{target}:{fid}:a','success')])
         if to_add or to_remove:
@@ -1396,7 +1432,9 @@ class AdminPanelMixin:
                 buttons.append([('✓ Привязать для импорта',f'adm:fsbind:{target}:{fid}','success')])
         buttons.append([('↶ Выбор папки',f'adm:foldersync:{target}',None),('↶ Аккаунты',f'adm:uaccounts:{target}',None)])
         caption=('В этой папке есть аккаунты других траферов — для запуска без ошибок оставь в папке только одного участника.'
-                 if foreign else '«Точно 1-в-1» привяжет свободные аккаунты папки и отвяжет аккаунты вне папки (если они не заняты в задачах).')
+                 if foreign else '«Точно 1-в-1» меняет назначения в боте и не переносит аккаунты Tokora.')
+        if to_remove and not self.owner(target):
+            caption+=' Для переноса уже назначенных аккаунтов выбери «Собрать личную папку».'
         rich,plain=table_html('▤ Предпросмотр синхронизации',rows,caption)
         await self.tg.rich(uid,rich,plain,keyboard(*buttons))
 
@@ -1694,6 +1732,8 @@ class AdminPanelMixin:
                     await self.admin_user_access(uid,target)
                 else:
                     await self.admin_user(uid,target)
+            elif len(fields)==3 and fields[1] in ('fsrepair','fsrepairgo') and valid_member_id(fields[2]):
+                await self.admin_repair_member_folder(uid,int(fields[2]),apply=fields[1]=='fsrepairgo')
             elif len(fields)==3 and fields[1]=='foldersync' and valid_member_id(fields[2]):
                 await self.admin_folder_sync_list(uid,int(fields[2]))
             elif (len(fields)==4 and fields[1]=='foldersync' and valid_member_id(fields[2])
