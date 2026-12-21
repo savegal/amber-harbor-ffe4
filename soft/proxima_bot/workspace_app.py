@@ -31,12 +31,13 @@ from .likes_ui import BOOST_KEY_PROMPT, CP_KEY_PROMPT
 from .message_privacy import FLASH_PROVIDER_URL, PROXY_IMPORT_TIP, neutral_telegram_payload, neutral_text
 from .payments import ROCKET_KEY_COMMAND, ROCKET_KEY_PROMPT, ROCKET_JWT, ROCKET_TOKEN
 from .config import TOKORA_TASK_SLOTS
-from .db import MAX_USER_ID, now
+from .db import MAX_USER_ID, OPEN_STATES, now
 from .extended import ProximaApp
 from .presentation import h, keyboard, number
 from .provider_alerts import ProviderAlerts
 from .proxy_upload import PROBE_BUTTON, PROBE_ROUTE, PROBE_STEP, UPLOAD, proxy_document
 from .proxy_traffic import PROXY_SOURCE_LABELS, free_proxy_allowance, personal_proxy_inventory
+from .proxy_console import proxy_inventory
 from .rich_ui import screen
 from .updates import HubUnavailable, TOKEN_TEXT, UpdateInbox, hub_image_message
 from .worker import Worker
@@ -253,7 +254,9 @@ class WorkspaceApp:
             app.notification_workspace = workspace_id
         app.personal_proxy_workspace_ready = lambda: (workspace_id != PRIMARY_WORKSPACE and bool(api.clients)
                                                        and self.can_dispatch(workspace_id))
-        app.personal_proxy_target_allowed = lambda target: (app.personal_proxy_workspace_ready()
+        app.personal_proxy_target_allowed = lambda target: (
+            workspace_id==PRIMARY_WORKSPACE and bool(store.proxy_trial(target)) and self.can_dispatch(workspace_id)
+            or app.personal_proxy_workspace_ready()
             and {row[0] for row in self.db.conn.execute('SELECT user_id FROM tokora_workspace_members WHERE workspace=?',
                                                        (workspace_id,))} == {target})
         def dispatch_allowed():
@@ -845,6 +848,13 @@ class WorkspaceApp:
 
     def personal_import_states(self) -> dict[int,list[tuple[str,str]]]:
         states = {}
+        main=self.cabinets[PRIMARY_WORKSPACE].app
+        for (member,) in self.db.conn.execute('SELECT user_id FROM proxy_trials'):
+            if not main.personal_proxy_access(member):
+                status='access'
+            else:
+                status='import' if main.personal_proxy_uploads_enabled(member) else 'permission'
+            states[member]=[(PRIMARY_WORKSPACE,status)]
         reservations = self.registry.personal_setups()
         for workspace,cabinet in self.cabinets.items():
             if workspace==PRIMARY_WORKSPACE:
@@ -1063,6 +1073,85 @@ class WorkspaceApp:
         rich,plain=screen('Личные прокси · '+name,values,subtitle=note or status,caption=status if note else '')
         await self.tg.rich(uid,rich,plain,keyboard(primary,[('Выбрать кабинет',route,None)],back))
 
+    async def proxy_trial_panel(self,uid,target,action):
+        """Owner opt-in for a single member. No file writes by default."""
+        if uid!=self.cfg.owner_id:
+            return
+        main=self.cabinets[PRIMARY_WORKSPACE].app
+        route=f'ws:proxy-policy:{target}:'
+        trial=self.db.proxy_trial(target)
+        note=''
+        if action in ('trial-on','trial-off'):
+            busy=self.db.conn.execute(f"SELECT 1 FROM tasks WHERE user_id=? AND state IN ({','.join('?' for _ in OPEN_STATES)})",
+                                      (target,*OPEN_STATES)).fetchone()
+            if busy or self.db.account_actions_pending(self.db.account_ids(target)) or self.db.account_check_pending():
+                note='Дождись окончания заказов и операций с аккаунтами.'
+            elif action=='trial-off':
+                self.close_personal_upload(target)
+                self.db.conn.execute('DELETE FROM proxy_trials WHERE user_id=?',(target,))
+                self.db.log(uid,'proxy_trial_off',str(target))
+                return await self.proxy_policy(uid,[str(target)])
+            elif (not self.db.is_active(target,uid) or self.db.personal_proxy_config()['member_id'] is not None
+                  or main.pending_invoice(target,'proxy') or main.pending_proxy_purchases(target)
+                  or self.db.proxy_overview(target)['credit'] or self.personal_import_states().get(target)):
+                note='Нужен активный трафер без покупок в ожидании, остатка пакета и другого личного пула.'
+            else:
+                self.db.conn.execute('INSERT INTO proxy_trials(user_id) VALUES (?)',(target,))
+                self.db.log(uid,'proxy_trial_on',str(target))
+                trial=self.db.proxy_trial(target)
+        rows=[]
+        values=[('Трафер',main._member_label(target)),('Тест в основном кабинете','Включён' if trial else 'Выключен')]
+        if trial:
+            accounts,total=await main.personal_proxy_accounts(target)
+            verified=False
+            inventory=None
+            try:
+                inventory,_=await personal_proxy_inventory(main.api)
+                verified=True
+            except ValueError:
+                # A mixed cabinet can be inspected, even when a live upload isn't safe.
+                try:
+                    inventory=(await proxy_inventory(main.api)).rows
+                except ApiError:
+                    pass
+            except ApiError:
+                pass
+            values.extend([('Режим кабинета','Подтверждён' if verified else 'Не подтверждён'),
+                           ('Свои прокси',len(self.db.owned_personal_proxies(target,inventory))
+                            if inventory is not None else 'Нет данных'),
+                           ('Аккаунты с ID прокси',f'{sum(bool(a.get("proxyId")) for a in accounts.values())} из {total}'
+                            if accounts is not None else 'Нет данных')])
+            if inventory is not None and accounts:
+                current={aid:row.get('proxyId') for aid,row in accounts.items()}
+                issues=self.db.inspect_bindings(target,current,accounts,inventory)
+                for reason,label in [('foreign','Чужая привязка подтверждена'),('outside','Вне списка трафера'),
+                                     ('tokora','Назначен общий пакет'),('unknown','Не подтверждены'),
+                                     ('failed','Недоступны'),('empty','Нет рабочих прокси')]:
+                    if reason in issues:
+                        values.append((label,len(issues[reason])))
+            last=self.db.conn.execute("""SELECT target FROM audit WHERE user_id=? AND action='proxy_trial_preview'
+                                         ORDER BY rowid DESC LIMIT 1""",(target,)).fetchone()
+            if last:
+                values.append(('Последний файл · подходят / всего',last[0]))
+            if not self.db.proxy_trial(target):
+                return
+            if verified and main.personal_proxy_access(target) and main.personal_proxy_uploads_enabled(target):
+                if action=='trial-file':
+                    self.db.conn.execute('UPDATE proxy_trials SET permit_until=? WHERE user_id=?',(now()+600,target))
+                    self.db.log(uid,'proxy_trial_file',str(target))
+                    note='Разрешён один файл на 10 минут. Траферу нужно заново открыть загрузку.'
+                rows.append([('Разрешить один файл на 10 мин',route+'trial-file','danger')])
+                caption='Это запись в Tokora. Сохрани резервную копию исходных прокси до разрешения. Бот проверит сохранность списка после каждой порции.'
+            else:
+                caption='Доступна только проверка формата. Для записи нужны разрешённый импорт, подтверждённый ownOnly и отсутствие общего пакета.'
+            rows.append([('↻ Обновить',route+'trial',None),('Завершить тест',route+'trial-off',None)])
+        else:
+            caption='Режим личных прокси только для этого трафера. Сначала файл проверяется без отправки в Tokora. Обычные пакеты для него будут недоступны на время теста.'
+            rows.append([('Включить тест',route+'trial-on','primary')])
+        rows.append([('↶ К импорту',f'ws:proxy-policy:{target}',None)])
+        rich,plain=screen('Тест личных прокси',values,subtitle=note,caption=caption)
+        await self.cabinets[self.registry.selected(uid,uid)].app.tg.rich(uid,rich,plain,keyboard(*rows))
+
     async def proxy_policy(self,uid,parts):
         if not parts or parts in (['on'],['off']):
             if parts:
@@ -1127,6 +1216,8 @@ class WorkspaceApp:
             elif not apps and not self.admission.state(target):
                 return
             if len(parts)==2:
+                if parts[1] in ('trial','trial-on','trial-off','trial-file'):
+                    return await self.proxy_trial_panel(uid,target,parts[1])
                 values={'allow':True,'deny':False,'default':None}
                 if parts[1] not in values:return
                 self.registry.set_proxy_import_exception(target,values[parts[1]])
@@ -1145,8 +1236,11 @@ class WorkspaceApp:
                 'permission':'Личный кабинет готов. Нажми «Разрешить импорт».',
                 'access':'Выдай траферу доступ в личном кабинете.',
             }
+            trial=self.db.proxy_trial(target)
+            if trial:
+                next_steps['import']='Выбран тест. Для проверки формата достаточно примера с вымышленными данными.'
             rich,plain=screen('Импорт прокси · '+label,[
-                ('Загрузка','Доступна' if ready else IMPORT_STATES[state]),
+                ('Загрузка','Проверка формата' if ready and trial and trial['permit_until']<=now() else 'Доступна' if ready else IMPORT_STATES[state]),
                 *[('Кабинет',self.cabinets[workspace].app.cabinet_name+' · '+IMPORT_STATES[pool_state])
                   for workspace,pool_state in pools[:3]],
                 ('Разрешение трафера',status),
@@ -1165,7 +1259,9 @@ class WorkspaceApp:
             else:
                 label='Подключить личные прокси' if state=='missing' else 'Продолжить настройку'
                 primary=[(label,setup,'primary')]
-            rows=[primary]
+            rows=[] if trial else [primary]
+            if not current or current==PRIMARY_WORKSPACE:
+                rows.append([('Тест в основном кабинете',route+'trial','primary' if current else None)])
             rows.extend([
                 [('Разрешить импорт',route+'allow','primary' if state=='permission' else None),
                  ('Запретить импорт',route+'deny',None)],

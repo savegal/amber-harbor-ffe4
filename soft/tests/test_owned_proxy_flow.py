@@ -11,9 +11,9 @@ from proxima_bot.imports import import_and_assign
 from proxima_bot.message_privacy import FLASH_PROVIDER_URL
 from proxima_bot.proxy_traffic import GB
 from proxima_bot.worker import Worker
-from test_extended import new_app
+from test_extended import button_callback, new_app
 from test_personal_proxy_sales import PersonalProvider
-from test_workspaces import make_app, query
+from test_workspaces import make_app, message, query
 
 
 class OwnInventory(PersonalProvider):
@@ -120,6 +120,129 @@ def test_changed_binding_pauses_only_personal_job_and_keeps_latest_usage():
             assert 'pp:mine' in str(app.render_task(dict(db.task(task)))[2])
             assert db.task(task)['proxy_exact']==0 and db.task(task)['proxy_bytes']==900
             assert db.proxy_overview(7)['personal']==900 and db.proxy_overview(7)['credit']==GB
+    asyncio.run(run())
+
+
+def test_owner_trial_in_main_is_dry_by_default_and_write_permit_is_single_use():
+    async def run():
+        ws=make_app()
+        try:
+            app=ws.cabinets['main'].app
+            app.api=api=OwnInventory()
+            await ws.admission.request(7,{'first_name':'Test'})
+            await ws.admission.decide(7,'pending',True)
+            ws.db.grant(7,30)
+            async def press(uid,action):
+                await ws.handle_chat_update(query(uid,1,ws.registry.pack_callback('main',action)))
+            panel='ws:proxy-policy:7:trial'
+            await press(7,panel+'-on')
+            assert not ws.db.proxy_trial(7)
+            await press(99,panel+'-on')
+            assert ws.db.proxy_mode_for(7)=='personal' and ws.db.proxy_mode_for(8)=='shared'
+            await press(99,panel+'-file')
+            assert ws.db.proxy_trial(7)['permit_until']==0
+            await press(7,'pp:upload')
+            line='http://user:testpass@p1.example:8080'
+            await ws.handle_chat_update(message(21,7,line))
+            assert not api.import_sizes and 'Проверка файла' in str(ws.tg.calls[-1])
+            api.only=True
+            await press(99,panel+'-file')
+            await ws.handle_chat_update(message(22,7,line))
+            assert not api.import_sizes, 'An existing preview must not silently turn into a write'
+            await press(7,'pp:upload')
+            await ws.handle_chat_update(message(23,7,line))
+            await ws.handle_chat_update(message(24,7,'http://p2.example:8080'))
+            assert api.import_sizes==[1] and ws.db.proxy_trial(7)['permit_until']==0
+            assert 'testpass' not in str(ws.tg.calls)
+            assert 'testpass' not in '\n'.join(ws.db.conn.iterdump())
+            await press(99,panel+'-off')
+            assert not ws.db.proxy_trial(7) and ws.db.proxy_mode_for(7)=='shared'
+        finally:
+            await ws.close()
+            ws.db.close()
+    asyncio.run(run())
+
+
+def test_upload_stops_on_replacement_before_sending_the_next_batch():
+    class Replaces(OwnInventory):
+        async def call(self,method,path,**kw):
+            if path=='/v1/proxies' and method=='POST':
+                self.inventory.clear()
+            return await super().call(method,path,**kw)
+    async def run():
+        app=new_app()
+        with closing(app.db) as db:
+            app.api=api=Replaces()
+            app.personal_proxy_target_allowed=lambda uid:uid==7
+            db.owned_proxies_only=True
+            db.conn.execute('UPDATE personal_proxy_config SET member_id=7,uploads_enabled=1')
+            await app.personal_proxy_callback(7,'pp:upload')
+            await app.personal_proxy_message(7,{'text':'\n'.join(f'http://p{i}.example:8080' for i in range(500))},db.draft(7))
+            assert api.import_sizes==[100]
+            assert 'Импорт остановлен' in app.tg.out[-1][1]
+            assert any(uid==99 and 'сохранность' in text for uid,text,_ in app.tg.out)
+            assert not db.conn.execute('SELECT 1 FROM personal_proxy_lines').fetchone()
+    asyncio.run(run())
+
+
+def test_owner_import_detects_disappearing_previous_rows():
+    async def run():
+        app=new_app()
+        with closing(app.db):
+            app.api=PersonalProvider()
+            app.api.inventory=[{'id':'prev','address':'previous.example:80','createdAt':0}]
+            await app.callback(99,{'data':'px:import'})
+            await app.handle(message(11,99,'proxy.example:8080'))
+            await app.callback(99,{'data':button_callback(app,'px:save_import:')})
+            assert 'Состав прокси не совпал' in app.tg.out[-1][1]
+            assert 'previous.example' not in str(app.tg.out)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('actual,reason,paused',[
+    ('foreign','foreign',True),(None,'unknown',True),('legacy','outside',True),
+    ('own2','changed',False),('mine','failed',False),('tokora','tokora',True),('counter','rebind',False)])
+def test_live_checks_separate_confirmed_foreign_from_single_failure_and_missing_data(actual,reason,paused):
+    class Provider(OwnInventory):
+        only=True
+        async def call(self,method,path,**kw):
+            if path=='/v1/tasks/job1/pause':
+                self.final['job1']={'id':'job1','state':'paused','proxyBytesAtLeast':900}
+                return self.final['job1']
+            return await super().call(method,path,**kw)
+    async def run():
+        app=new_app()
+        with closing(app.db) as db:
+            db.paid_tokora_only=db.owned_proxies_only=True
+            app.api=api=Provider()
+            db.conn.execute('UPDATE personal_proxy_config SET member_id=7')
+            db.assign(7,'extra')
+            for pid,uid in [('mine',7),('own2',7),('foreign',8)]:
+                line={'id':pid,'address':'same.example:8080','createdAt':0,'status':'valid'}
+                api.inventory.append(line)
+                db.conn.execute('INSERT INTO personal_proxy_lines VALUES (?,?,?)',(pid,uid,db.personal_line_identity(line)))
+            api.bound={'acc7':'mine','extra':'own2'}
+            task=db.queue_task(7,'Test','fetch',{'assets':{'accountIds':db.account_ids(7)}})
+            worker=Worker(db,api,app.tg,replace(app.cfg,dispatch_enabled=True))
+            await worker.tick()
+            assert db.launch_proxy_bindings(task)==api.bound
+            api.bound['acc7']='mine' if actual=='counter' else None if actual=='tokora' else actual
+            if actual=='mine':
+                api.inventory[1]['status']='failed'
+            api.sessions={'acc7':{'accountId':'acc7','status':'expired' if actual=='mine' else 'active',
+                        'proxySource':'tokora' if actual=='tokora' else 'own'},'extra':{'accountId':'extra','status':'active'}}
+            api.final['job1']={'id':'job1','state':'running','proxyBytes':700,'proxyRebinds':2}
+            await worker.refresh()
+            await worker.refresh()
+            assert (db.task(task)['state']=='paused')==paused
+            found={r['reason']:r['account_id'] for r in db.proxy_findings(task)}
+            if actual=='counter':
+                assert found=={'rebind':''}
+            else:
+                assert found[reason]=='acc7' and ('foreign' in found)==(actual=='foreign')
+                assert 'acc7' in app.render_admin_job(db.task(task))[1]
+            assert sum(uid==99 and 'привязок прокси' in msg for uid,msg,_ in app.tg.out)==1
+            assert 'same.example' not in str(app.tg.out)
     asyncio.run(run())
 
 

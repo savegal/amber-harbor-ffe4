@@ -30,6 +30,16 @@ LITE_FAILED = 'personal_proxy_replacement'
 LITE_HOLDS = (LITE_CHECKING, LITE_EXHAUSTED, LITE_FAILED)
 LITE_ACTIVATING = 'personal_proxy_activating'
 PROXY_BUDGET_HOLD = 'proxy_budget_exhausted'
+PROXY_FINDINGS = {
+    'foreign':'Подтверждена привязка к прокси другого трафера',
+    'tokora':'Вместо личного прокси назначен общий пакет Tokora',
+    'outside':'Прокси за пределами личного списка. Владелец неизвестен',
+    'unknown':'API не подтвердил привязку прокси',
+    'changed':'Изменилась привязка внутри личного списка',
+    'failed':'Часть личных прокси недоступна',
+    'empty':'Нет подтверждённых рабочих прокси',
+    'rebind':'Tokora сообщила о перепривязках. Источник замены неизвестен',
+}
 
 
 class ProxySaleInventoryError(ValueError):
@@ -355,6 +365,14 @@ class ProxyTrafficStore:
             CREATE TABLE IF NOT EXISTS personal_proxy_lines (
                 proxy_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, identity TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS proxy_trials (
+                user_id INTEGER PRIMARY KEY, permit_until INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS proxy_findings (
+                task_id TEXT NOT NULL, reason TEXT NOT NULL, account_id TEXT NOT NULL,
+                affected INTEGER NOT NULL, observed_at INTEGER NOT NULL,
+                PRIMARY KEY(task_id,reason)
+            );
             CREATE INDEX IF NOT EXISTS ix_personal_proxy_imports_member ON personal_proxy_imports(user_id,id);
             CREATE TABLE IF NOT EXISTS flash_lite_imports (
                 client_id TEXT PRIMARY KEY, source TEXT NOT NULL, plan_id TEXT NOT NULL,
@@ -449,10 +467,13 @@ class ProxyTrafficStore:
                 )
             )''', (buyer,source,purchase_id)).fetchone()
 
+    def proxy_trial(self, user_id):
+        return self.conn.execute('SELECT * FROM proxy_trials WHERE user_id=?',(user_id,)).fetchone()
+
     def proxy_mode_for(self, user_id):
         member = self.personal_proxy_config()['member_id']
         if member is None:
-            return 'shared'
+            return 'personal' if self.proxy_trial(user_id) else 'shared'
         return 'personal' if member == user_id else None
 
     def order_proxy_mode(self,user_id):
@@ -490,6 +511,44 @@ class ProxyTrafficStore:
         owned = dict(self.conn.execute('SELECT proxy_id,identity FROM personal_proxy_lines WHERE user_id=?',(uid,)))
         return {pid:row for pid,row in rows.items()
                 if pid in owned and owned[pid] == self.personal_line_identity(row)}
+
+    def inspect_bindings(self,uid,expected,accounts,rows):
+        """Classify a binding, never infer the proxy owner from a shared host or a counter."""
+        known={r['proxy_id']:r for r in self.conn.execute('SELECT * FROM personal_proxy_lines')}
+        issues={}
+        usable=0
+        for aid,original in expected.items():
+            account=accounts.get(aid) or {}
+            pid=account.get('proxyId')
+            if account.get('accountId')!=aid or self.account_assignee(aid)!=uid:
+                reason='unknown'
+            elif account.get('proxySource')=='tokora':
+                reason='tokora'
+            elif not isinstance(pid,str) or not pid or pid not in rows:
+                reason='unknown'
+            elif not personal_binding_ready(account,{pid}):
+                reason='unknown'
+            elif pid not in known:
+                reason='outside'
+            elif known[pid]['identity']!=self.personal_line_identity(rows[pid]):
+                reason='unknown'
+            elif known[pid]['user_id']!=uid:
+                reason='foreign'
+            elif proxy_row_status(rows[pid])!='valid':
+                reason='failed'
+            else:
+                usable+=1
+                if original==pid:
+                    continue
+                reason='changed'
+            issues.setdefault(reason,[]).append(aid)
+        if not usable and not (issues.keys()-{'failed'}):
+            issues={'empty':list(expected)}
+        return issues
+
+    def proxy_findings(self,task_id):
+        return self.conn.execute('SELECT * FROM proxy_findings WHERE task_id=? ORDER BY observed_at DESC',
+                                 (task_id,)).fetchall()
 
     def outstanding_proxy_credit(self):
         return self.conn.execute('SELECT COALESCE(SUM(balance),0) FROM proxy_traffic_wallets').fetchone()[0]

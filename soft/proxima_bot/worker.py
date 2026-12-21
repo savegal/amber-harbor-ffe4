@@ -25,7 +25,7 @@ from .brand import soft_notice
 from .presentation import h, keyboard, public_system_text
 from .provider_alerts import request_diagnostic
 from .proxy_traffic import (assign_personal_proxies, ensure_proxy_workspace_idle, personal_account_has_proxy, personal_proxy_inventory,
-                            PROXY_BUDGET_HOLD, personal_binding_ready, proxy_row_status, shared_proxy_remaining,
+                            PROXY_BUDGET_HOLD, PROXY_FINDINGS, personal_binding_ready, proxy_row_status, shared_proxy_remaining,
                             verify_shared_proxy_inventory, verify_tokora_accounts)
 
 if TYPE_CHECKING:
@@ -191,6 +191,9 @@ class Worker:
             text='<b>⚠️ Трафик прокси исчерпан</b>\nЗаказы на общем пакете прокси требуют пополнения.'
         elif code=='missing_proxies':
             text+='\nНе хватает прокси для запуска. Проверь раздел прокси в /admin.'
+        elif code.startswith('binding_'):
+            headline='Проверка привязок прокси'
+            text='<b>⚠️ '+headline+'</b>'
         if detail:
             text+='\n'+h(public_system_text(detail)[:250])
         if task_id:text+='\nЗаказ: <code>'+h(task_id)+'</code> · /admin'
@@ -280,6 +283,20 @@ class Worker:
             self.status_retry_at[job['task_id']]=time.monotonic()+max(STATUS_RETRY_SECONDS,exc.retry_after)
             log.warning('Could not confirm proxy resume: %s',exc.code)
 
+    async def report_bindings(self,job,issues,state):
+        fresh=[]
+        for reason,ids in issues.items():
+            aid=ids[0] if ids else ''
+            inserted=self.store.conn.execute('INSERT OR IGNORE INTO proxy_findings VALUES (?,?,?,?,?)',
+                (job['task_id'],reason,aid,len(ids),now())).rowcount
+            if inserted:
+                fresh.append((reason,PROXY_FINDINGS[reason]+(f' · {len(ids)} акк.' if ids else '')))
+        if fresh:
+            status={'paused':'На паузе','running':'В работе','unconfirmed':'Пауза не подтверждена'}.get(state,'Завершён')
+            fresh.sort(key=lambda item:item[0] not in ('foreign','tokora','outside','unknown'))
+            await self.alert('binding_'+fresh[0][0],job['task_id'],
+                             f'Трафер {job["user_id"]} · {status}\n'+'\n'.join(text for _,text in fresh))
+
     async def refresh_job(self, job:dict, *, allow_resume=True)->None:
         task_id = job['task_id']
         if time.monotonic() < self.status_retry_at.get(task_id, 0):
@@ -327,12 +344,17 @@ class Worker:
             if managed and state in ('running', 'paused') and (not deadline or now() < deadline):
                 result, proxy_error = await managed.check_active_task(job, state, result, hold)
                 state = snapshot_state(result, state)
-            if own_run and state=='running' and (not deadline or now()<deadline):
+            issues={}
+            if own_run and (state in TERMINAL_STATES or state=='running' and (not deadline or now()<deadline)):
                 try:
-                    reason, bindings = await self.personal_proxy_readiness(job['user_id'],list(personal_bindings),check=False)
+                    inventory,_=await personal_proxy_inventory(self.tokora)
+                    accounts=await self.tokora.accounts_for(list(personal_bindings))
+                    issues=self.store.inspect_bindings(job['user_id'],personal_bindings,accounts,inventory)
+                    if self.store.proxy_mode_for(job['user_id'])!='personal':
+                        issues['unknown']=[]
                 except (ValueError,ApiError):
-                    reason,bindings = 'personal_proxy_required',{}
-                if reason or bindings!=personal_bindings:
+                    issues={'unknown':[]}
+                if state=='running' and issues.keys()-{'failed','changed'}:
                     try:
                         stopped = await self.tokora.call('POST',f'/v1/tasks/{quote(job["upstream_id"],safe="")}/pause',retries=0)
                         if stopped.get('id')!=job['upstream_id']:
@@ -340,6 +362,7 @@ class Worker:
                     except ApiError:
                         self.store.transition(task_id,state,snapshot=result,error_code='personal_proxy_required',
                             expected_state=job['state'],expected_snapshot=job['snapshot_json'])
+                        await self.report_bindings(job,issues,'unconfirmed')
                         raise
                     if 'proxyBytesAtLeast' in stopped and 'proxyBytes' not in stopped:
                         result.pop('proxyBytes',None)
@@ -371,6 +394,10 @@ class Worker:
                 error_code='execution_failed' if state=='failed' else proxy_error,expected_state=job['state'],
                 expected_snapshot=job['snapshot_json'],summary_only=summary_only)
             if changed:self.report_finished_task(job,state,result)
+            if own_run:
+                if type(result.get('proxyRebinds')) is int and result['proxyRebinds']>0:
+                    issues['rebind']=[]
+                await self.report_bindings(job,issues,state)
             if changed and budget:
                 if state in ('running',*TERMINAL_STATES) and hold and hold['since']:
                     self.store.end_proxy_budget_pause(task_id,now(),accrue=job['state']=='paused')

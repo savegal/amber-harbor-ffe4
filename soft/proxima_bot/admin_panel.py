@@ -31,7 +31,7 @@ from .api import ACCOUNT_FOLDER_ID, ApiError, Telegram, TelegramError, read_task
 from .bot import PUBLICATION_REPORT_KINDS, safe_api_error
 from .provider_alerts import diagnostic_section, diagnostic_value, execution_diagnostics, report_diagnostics
 from .payments import amount_text
-from .proxy_traffic import format_proxy_bytes, personal_proxy_inventory, proxy_row_status, shared_proxy_remaining
+from .proxy_traffic import PROXY_FINDINGS, format_proxy_bytes, personal_proxy_inventory, proxy_row_status, shared_proxy_remaining
 from .worker import marked_task_name, matches_reconciliation, remote_only_tasks, snapshot_state
 
 UID=re.compile(r'^[1-9][0-9]{0,18}$')
@@ -957,7 +957,13 @@ class AdminPanelMixin:
         rich=task_rich(t,(('Трафер',t['user_id']),('Тип',kind),('Создан',self.format_date(t['created_at'])),
                           ('ID выполнения',execution_id)),**card_options)
         snapshot=json.loads(t.get('snapshot_json') or '{}')
-        diagnostics=execution_diagnostics(snapshot)
+        diagnostics=[]
+        for finding in self.db.proxy_findings(job_id):
+            detail=PROXY_FINDINGS[finding['reason']]
+            if finding['account_id']:
+                detail+=f' · {finding["affected"]} акк. · пример {finding["account_id"]}'
+            diagnostics.append(('Прокси · '+self.format_date(finding['observed_at']),detail))
+        diagnostics.extend(execution_diagnostics(snapshot))
         launch=preflight.get('launch_diagnostic')
         if isinstance(launch,dict):
             for key,label in (('code','Код запуска'),('status','HTTP'),('request_id','ID запроса'),('message','Ответ сервера')):

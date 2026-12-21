@@ -11,6 +11,7 @@ from .db import now
 from .presentation import h, keyboard
 from .proxy_probe import PROBE_LIMIT, probe_proxy_list
 from .proxy_traffic import ensure_proxy_workspace_idle
+from .operations import VALID_ID
 
 MAX_BYTES = 1024 * 1024
 MAX_ROWS = 1000
@@ -115,6 +116,24 @@ def parse_proxy_list(text, limit):
     return list(rows), invalid, duplicates, received
 
 
+def proxy_versions(rows):
+    """Compare inventory in memory. Ignore status changes caused by health checks."""
+    return {pid:(r.get('address'),r.get('createdAt'),r.get('hasCredentials')) for pid,r in rows.items()}
+
+
+async def cabinet_versions(api):
+    items=(await api.call('GET','/v1/proxies',retries=0)).get('items')
+    if not isinstance(items,list):
+        raise ApiError('invalid_response')
+    rows={}
+    for row in items:
+        pid=row.get('id') if isinstance(row,dict) else None
+        if not isinstance(pid,str) or not VALID_ID.fullmatch(pid) or pid in rows:
+            raise ApiError('invalid_response')
+        rows[pid]=row
+    return proxy_versions(rows)
+
+
 class CabinetProxyUploadMixin:
     _proxy_preview = None
 
@@ -132,7 +151,7 @@ class CabinetProxyUploadMixin:
             '<pre>host:port\nhost:port:login:password\nlogin:password@host:port\n'
             'socks5://login:password@host:port\nhost;port;login;password</pre>\n'
             'Без префикса используется HTTP. Можно указать HTTPS или SOCKS5.\n\n'
-            'Сначала покажу результат разбора. Список в кабинете сохранится.',
+            'Сначала покажу результат разбора. Перед добавлением сохрани исходные файлы прокси.',
             keyboard([('↶ Отмена', 'proxies', None)]))
 
     async def prompt_proxy_probe(self, uid):
@@ -218,7 +237,7 @@ class CabinetProxyUploadMixin:
         asyncio.get_running_loop().call_later(PREVIEW_TTL, self.forget_proxy_preview, token)
         self.db.save_draft(uid, UPLOAD, 'preview', {'token': token})
         await self.say(uid, '<b>Импорт прокси в кабинет</b>\n\n'+summary+
-            '\n\nОшибочные строки пропущены. Повторы в кабинете проверим при добавлении. Подтверждение действует 10 минут.',
+            '\n\nПроверим сохранность прежних записей после отправки. Для восстановления нужны исходные файлы. Подтверждение действует 10 минут.',
             keyboard([(f'Добавить · {len(lines)}', 'px:save_import:'+token, 'success')], [RETRY, BACK]))
 
     async def confirm_proxy_upload(self, uid, token):
@@ -237,12 +256,14 @@ class CabinetProxyUploadMixin:
                 if self.db.account_check_pending():
                     raise ValueError('Дождись завершения проверки аккаунтов.')
                 await ensure_proxy_workspace_idle(self.api)
+                before=await cabinet_versions(self.api)
                 if not self._proxy_preview or self._proxy_preview[0] != token:
                     return await self.say(uid, 'Срок подтверждения истёк. Пришли файл ещё раз.', keyboard([RETRY, BACK]))
                 self.forget_proxy_preview(token)
                 self.db.clear_draft(uid)
                 try:
                     result = await self.api.call('POST', '/v1/proxies', payload={'lines':lines,'replaceEngine':False}, retries=0)
+                    after=await cabinet_versions(self.api)
                 except (ValueError, ApiError):
                     return await self.say(uid, 'Импорт не подтверждён. Проверь список в кабинете перед повторной загрузкой.', keyboard([BACK]))
         except ValueError as exc:
@@ -254,8 +275,11 @@ class CabinetProxyUploadMixin:
         added, skipped = (info.get('added'), info.get('duplicates')) if isinstance(info, dict) else (None, None)
         if any(type(n) is not int or n < 0 for n in (added, skipped)) or added+skipped > len(lines):
             return await self.say(uid, 'Кабинет не подтвердил количество добавленных прокси. Обнови список.', keyboard([BACK]))
+        if len(after)!=len(before)+added or any(after.get(pid)!=v for pid,v in before.items()):
+            self.db.log(uid,'cabinet_proxy_import_unconfirmed',str(len(before)))
+            return await self.say(uid,'⚠️ Состав прокси не совпал. Проверь старые записи и привязки в кабинете до повтора.',keyboard([BACK]))
         summary = f'Добавлено · {added}\nУже в кабинете · {skipped}\nНе принято · {len(lines)-added-skipped}'
         if result.get('engineSync') == 'pending':
-            summary += '\nСинхронизация ещё выполняется.'
+            return await self.say(uid,'Синхронизация ещё выполняется. Проверь список перед следующей загрузкой.',keyboard([BACK]))
         await self.say(uid, '<b>Импорт завершён</b>\n\n'+summary,
             keyboard([('✓ Проверить все', 'px:check', 'primary')], [RETRY, BACK]))
