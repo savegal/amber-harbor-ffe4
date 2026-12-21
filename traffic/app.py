@@ -718,6 +718,7 @@ from greeting_runtime import (
 import greeting_service as _greetings
 import greeting_campaigns as _greeting_campaigns
 import hub_navigation as _navigation
+from live_stats import LiveStats, Screen as StatsScreen, View as StatsView
 from hub_drafts import (
     OFFER_STATES as _HUB_OFFER_DRAFT_STATES, clear_draft as _clear_hub_draft,
     read_draft as _read_hub_draft, save_draft as _save_hub_draft,
@@ -810,7 +811,7 @@ from admin_audit import (
 from texts import *
 from keyboards import *
 from utils import *
-from utils import _safe_send_message, is_tg_user_button_error
+from utils import _safe_edit_message, _safe_send_message, is_tg_user_button_error
 from db import get_ui_state, set_ui_state
 from contextvars import ContextVar
 from traffic_quality import (
@@ -825,6 +826,7 @@ from traffic_quality import (
 )
 from aiogram.exceptions import (
     TelegramBadRequest,
+    TelegramNotFound,
     TelegramForbiddenError,
     TelegramNetworkError,
     TelegramRetryAfter,
@@ -953,7 +955,23 @@ async def _retry_bot_connection(make_request, bot_obj, method):
         method = method.model_copy(update={"reply_markup": InlineKeyboardMarkup(inline_keyboard=rows)})
 
     async def send():
-        result = await make_request(bot_obj, method)
+        try:
+            result = await make_request(bot_obj, method)
+        except TelegramRetryAfter as exc:
+            _live_stats.pause(exc.retry_after)
+            raise
+        if isinstance(result, Message) and result.chat.type == "private":
+            _live_stats.observe(result.chat.id, result.message_id)
+            view = _live_stats.visible.get(result.chat.id)
+            if (view and view.message_id == result.message_id
+                    and method.__api_method__.startswith("editMessage")
+                    and not any((b.callback_data or "").startswith("stats_live:")
+                                for row in getattr(markup, "inline_keyboard", ()) for b in row)):
+                _live_stats.leave(result.chat.id)
+        elif method.__api_method__ == "deleteMessage" and result:
+            view = _live_stats.visible.get(method.chat_id)
+            if view and view.message_id == method.message_id:
+                _live_stats.leave(method.chat_id)
         if (isinstance(result, Message) and result.chat.type == "private"
                 and method.__api_method__ in {"sendMessage", "sendRichMessage", "editMessageText",
                                               "editMessageCaption", "editMessageMedia",
@@ -979,7 +997,7 @@ if bot is not None:
     bot.session.middleware(_retry_bot_connection)
 dp = Dispatcher()
 import autoresponder_ui as _autoresponder
-from rich_ui import RichPanel, legacy_html, markdown_card, disabled_button, panel_text
+from rich_ui import EditRichMessage, RichPanel, legacy_html, markdown_card, disabled_button, panel_text
 from help_posts import post as help_post, post_actions as help_post_actions
 from autoresponder_models import ReplyWorkerAccess
 import autoresponder_admin as _autoresponder_admin
@@ -1001,6 +1019,8 @@ class _CaptureRawUpdateMiddleware(_BaseMiddleware):
                           or event.chat_join_request or event.chat_member or event.my_chat_member or event.edited_message)
             if chat_event is not None:
                 chat = chat_event.chat
+                if chat.type == "private" and event.message:
+                    _live_stats.observe(chat.id, event.message.message_id)
                 if (chat.type == "private" and _PRIVATE_INGRESS_WAKE is not None
                         and not data.get("hub_receipt_processing") and (event.message or event.callback_query)):
                     try:
@@ -1049,6 +1069,8 @@ async def _dispatch_with_navigation(handler, event, data, chat_id):
         trail = await asyncio.to_thread(_navigation.load, chat_id)
     except SQLAlchemyError:
         trail = _navigation.Trail()
+    _live_stats.observe(chat_id, trail.message_id)
+    _live_stats.navigate(chat_id, getattr(screen or event.message, "message_id", 0), route)
     destination = _navigation.readable(route)
     if (destination and not destination.startswith("ov:") and (trail.current or "").startswith("ov:")
             and _navigation.family(destination) == _navigation.family(trail.current)):
@@ -6332,6 +6354,7 @@ def _render_offer_links(
     owner_view: bool = True,
     focus_link_url: str | None = None,
     archive_from: int | None = None,
+    previous_counts: dict[str, int] | None = None,
 ):
     quick_links = offer_page <= _LINKS_FROM_MAIN
     archive_view = quick_links and archive_from is not None
@@ -6344,13 +6367,15 @@ def _render_offer_links(
     snapshot_key = (int(getattr(worker, "id", 0) or 0), int(offer_id))
     # A correction may have been committed by another bot process.  Compare
     # the shared epoch before reading any process-local link snapshot.
-    with session() as revision_session:
-        _sync_lead_count_cache_revision(revision_session)
-    previous_snapshot = _offer_links_snapshot_cache.get(snapshot_key)
-    previous_displayed_counts = dict(
-        _offer_links_displayed_counts_cache.get(snapshot_key) or {}
-    )
-    snapshot = None if force_refresh else previous_snapshot
+    if previous_counts is None:
+        with session() as revision_session:
+            _sync_lead_count_cache_revision(revision_session)
+        previous_counts_by_link = dict(_offer_links_displayed_counts_cache.get(snapshot_key) or {})
+    else:
+        # A background read may be superseded by navigation or fail delivery.
+        # It must not change the baseline of the last successful edit.
+        previous_counts_by_link = previous_counts
+    snapshot = None if force_refresh else _offer_links_snapshot_cache.get(snapshot_key)
     if snapshot is not None and bool(snapshot.get("includes_revoked")) != quick_links:
         snapshot = None
 
@@ -6405,11 +6430,8 @@ def _render_offer_links(
                 "offer_total_count": int(offer_total_count or 0),
                 "refreshed_at": refreshed_at,
             }
-            _remember_offer_link_cache_value(
-                _offer_links_snapshot_cache,
-                snapshot_key,
-                snapshot,
-            )
+            if previous_counts is None:
+                _remember_offer_link_cache_value(_offer_links_snapshot_cache, snapshot_key, snapshot)
 
     links = list(snapshot.get("links") or [])
     archived_links = [link for link in links if not link.is_active] if quick_links else []
@@ -6434,10 +6456,6 @@ def _render_offer_links(
     counts_by_link = {
         str(link_url): int(count or 0)
         for link_url, count in dict(snapshot.get("counts_by_link") or {}).items()
-    }
-    previous_counts_by_link = {
-        str(link_url): int(count or 0)
-        for link_url, count in previous_displayed_counts.items()
     }
     link_deltas = {
         link_url: int(count) - int(previous_counts_by_link.get(link_url, 0))
@@ -6494,7 +6512,10 @@ def _render_offer_links(
         if refreshed_at:
             quick_intro.append(f"↻ {fmt_dt(refreshed_at)} · Киев")
     if not links:
-        _offer_links_displayed_counts_cache.pop(snapshot_key, None)
+        displayed_counts = {}
+        page_links = []
+        if not quick_links or archive_view:
+            _offer_links_displayed_counts_cache.pop(snapshot_key, None)
         text = (
             f"→ *Мои ссылки*\n{title}\n"
             f"{'✓ Проект открыт' if offer_is_open else '⊘ Проект закрыт'}\n\n"
@@ -6567,11 +6588,10 @@ def _render_offer_links(
         for displayed_link in page_links:
             displayed_url = (getattr(displayed_link, "invite_link", "") or "").strip()
             displayed_counts[displayed_url] = int(counts_by_link.get(displayed_url, 0))
-        _remember_offer_link_cache_value(
-            _offer_links_displayed_counts_cache,
-            snapshot_key,
-            displayed_counts,
-        )
+        if not quick_links or archive_view:
+            _remember_offer_link_cache_value(
+                _offer_links_displayed_counts_cache, snapshot_key, displayed_counts,
+            )
         
         lines = [
             "→ *Мои ссылки*",
@@ -6735,9 +6755,22 @@ def _render_offer_links(
         rich = f"<h2>{html.escape(heading)}</h2><p>{legacy_html(chr(10).join(quick_intro[1:]))}</p>{table}"
         if detail_text:
             rich += f"<p>{legacy_html(detail_text)}</p>"
+        # Compare actual figures, not the clock or the previous (+N) badge.
+        screen = None
+        if not archive_view:
+            visible_links = tuple(str(link.invite_link or "").strip() for link in page_links)
+            screen = StatsScreen(
+                offer_id, page, displayed_counts,
+                (title, status, quick_metrics, current_count, limit, breakdown_is_exact,
+                 tuple((url, counts_by_link.get(url, 0), earnings_by_link.get(url),
+                        day["links"].get(url, 0) if day is not None else None) for url in visible_links),
+                 tuple(tuple(b.callback_data for b in row) for row in rows)),
+                links_from=offer_page,
+            )
         return {
             "text": RichPanel(fallback, rich), "kb": InlineKeyboardMarkup(inline_keyboard=rows),
             "parse": "Markdown", "disable_preview": True, "total_leads": all_count, "photo": None,
+            "screen": screen,
         }
     if owner_view and ofr:
         text += "\n\nⓘ Ваш заработок — по цене заказчика."
@@ -11600,57 +11633,166 @@ def _register_active_panel(worker_id: int, panel_type: str, message_id: int, cha
         _active_panels[worker_id] = {}
     _active_panels[worker_id][panel_type] = PanelInfo(message_id, chat_id, data or {})
 
-async def _update_realtime_stats(offer_id: int = None, worker_id: int = None):
-    """Обновляет только панели оффера, которым полезно фоновое обновление."""
-    try:
-        for wid, panels in list(_active_panels.items()):
-            for panel_type, panel_data in list(panels.items()):
-                try:
-                    if panel_type == "offer_links" and panel_data.payload.get('offer_id') == offer_id:
-                        asyncio.create_task(_refresh_offer_links(wid, panel_data, offer_id))
-                except Exception:
-                    logging.debug("Could not refresh active %s panel for %s", panel_type, wid, exc_info=True)
-    except Exception:
-        logging.warning("Realtime panel refresh failed", exc_info=True)
-
-
-
-
-
-
-async def _refresh_offer_links(worker_id: int, panel_data: dict, offer_id: int):
-    """Панель ссылок оффера обновляется только вручную по кнопке."""
-    return
-
-
-
-
-
-
-
-
-
+async def _update_realtime_stats(offer_id: int, worker_id: int):
+    _live_stats.changed(offer_id, worker_id)
 
 
 async def _refresh_all_panels():
-    """Не изменяет пользовательский экран без явного нажатия кнопки.
-
-    Заявки продолжают записываться в реальном времени. Панели статистики
-    повторно считывают точные данные по кнопке «Обновить», поэтому устаревшая запись
-    активной панели не может вернуть пользователя из другого раздела.
-    """
-    return
+    # Reconcile only explicitly enabled views after out-of-process changes.
+    for view in _live_stats.active.values():
+        view.dirty = True
 
 
+def _remember_stats_delivery(view: StatsView, result: dict):
+    screen = result["screen"]
+    view.screen = screen
+    if screen.admin:
+        key = (view.chat_id, screen.offer_id)
+        _offer_stats_snapshot_cache[key] = screen.counts
+        _offer_stats_panel_cache[key] = result["panel"]
+    else:
+        key = (view.worker_id, screen.offer_id)
+        _remember_offer_link_cache_value(_offer_links_displayed_counts_cache, key, screen.counts)
 
 
+async def _show_offer_stats(c, worker, result):
+    screen = result.get("screen")
+    chat = getattr(c.message, "chat", None)
+    private = (getattr(chat, "type", None) == "private" and chat.id == c.from_user.id)
+    markup = result["kb"]
+    enabled = False
+    if screen and private:
+        current = _live_stats.active.get(chat.id)
+        enabled = bool(current and current.message_id == c.message.message_id
+                       and current.screen.admin == screen.admin and current.screen.offer_id == screen.offer_id)
+        markup = screen.keyboard(markup, enabled)
+    delivered = await edit_panel(
+        bot, worker, result["text"], markup, parse_mode=result.get("parse", "Markdown"),
+        message=c.message, photo=result.get("photo"),
+    )
+    if delivered is False or not screen:
+        return
+    # Rich and photo transitions may replace the original callback message.
+    visit = _navigation.visit.get()
+    message_id = (visit.message_id if visit else 0) or getattr(c.message, "message_id", 0)
+    view = StatsView(c.from_user.id, worker.id, message_id, screen)
+    _remember_stats_delivery(view, result)
+    if private and message_id:
+        _live_stats.shown(view, enabled)
 
 
+def _live_stats_worker(view: StatsView):
+    worker = _load_hub_worker(view.chat_id)
+    if not _worker_can_enter(worker) or worker.id != view.worker_id:
+        return None
+    if view.screen.admin and not has_permission(view.chat_id, "offers.view"):
+        return None
+    state = get_ui_state(worker.id) or {}
+    if state.get("chat_id") != view.chat_id or state.get("last_message_id") != view.message_id:
+        return None
+    return worker
 
 
+@dp.callback_query(F.data.startswith("stats_live:"))
+async def toggle_offer_stats(c: CallbackQuery):
+    uid = c.from_user.id
+    view = _live_stats.visible.get(uid)
+    if (not view or not c.message or c.message.chat.type != "private" or c.message.chat.id != uid
+            or view.message_id != c.message.message_id or not c.message.reply_markup):
+        return await c.answer("Открой статистику в последнем сообщении заново.", show_alert=True)
+    enabled = c.data == view.screen.button(False).callback_data
+    if not enabled and c.data != view.screen.button(True).callback_data:
+        return await c.answer("Этот экран устарел.", show_alert=True)
+    if not any(b.callback_data == c.data for row in c.message.reply_markup.inline_keyboard for b in row):
+        return await c.answer("Этот экран устарел.", show_alert=True)
+    if enabled and (not await asyncio.to_thread(_live_stats_worker, view)
+                    or _live_stats.visible.get(uid) is not view):
+        return await c.answer("Открой статистику заново.", show_alert=True)
+    if not enabled:
+        _live_stats.active.pop(uid, None)
+    markup = view.screen.keyboard(c.message.reply_markup, enabled)
+    try:
+        await bot.edit_message_reply_markup(chat_id=uid, message_id=view.message_id, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+    if enabled:
+        if _live_stats.visible.get(uid) is not view:
+            return await c.answer("Открой статистику заново.", show_alert=True)
+        _live_stats.enable(view)
+    await c.answer("Автообновление включено" if enabled else "Автообновление выключено")
 
 
+def _read_live_stats(view: StatsView):
+    worker = _live_stats_worker(view)
+    if worker is None:
+        return None
+    screen = view.screen
+    if screen.admin:
+        return _render_admin_offer_stats(
+            view.chat_id, screen.offer_id, screen.page, screen.return_offer_page, screen.return_admin_page,
+            force_refresh=True, previous_counts=screen.counts,
+        )
+    if not _worker_link_screen_available(worker, screen.offer_id, screen.links_from):
+        return None
+    return _render_offer_links(
+        bot, worker, screen.offer_id, screen.page, offer_page=screen.links_from,
+        force_refresh=True, show_refresh_delta=True, previous_counts=screen.counts,
+    )
 
+
+async def _edit_live_stats(view, result):
+    # Background updates must never send a replacement or move the UI pointer.
+    target = dict(chat_id=view.chat_id, message_id=view.message_id,
+                  reply_markup=result["screen"].keyboard(result["kb"], True))
+    text = result["text"]
+    if isinstance(text, RichPanel):
+        try:
+            await bot(EditRichMessage(
+                **target, rich_message={"html": text.rich_html, "skip_entity_detection": False},
+            ), request_timeout=4)
+            return
+        except (TelegramBadRequest, TelegramNotFound) as exc:
+            reason = str(exc).lower()
+            if "message is not modified" in reason or "message to edit not found" in reason:
+                raise
+    await _safe_edit_message(
+        bot, str(text), **target, parse_mode="Markdown", disable_web_page_preview=True, request_timeout=4,
+    )
+
+
+async def _refresh_live_stats(view: StatsView):
+    uid = view.chat_id
+    lock = _HUB_INGRESS_LOCKS.setdefault(uid, asyncio.Lock())
+    if lock.locked():
+        view.dirty = True
+        return
+    result = await asyncio.to_thread(_read_live_stats, view)
+    # Don't delay navigation during SQL or hold up other live users behind a menu request.
+    if lock.locked() or monotonic() < _live_stats.pause_until:
+        view.dirty = True
+        return
+    async with lock:
+        if _live_stats.active.get(uid) is not view:
+            return
+        if not result:
+            _live_stats.leave(uid)
+            return
+        if result["screen"].fingerprint == view.screen.fingerprint:
+            return
+        try:
+            await _edit_live_stats(view, result)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
+        if _live_stats.active.get(uid) is view:
+            _remember_stats_delivery(view, result)
+
+
+_live_stats = LiveStats(
+    _refresh_live_stats,
+    busy=lambda: len(_LEAD_INGEST_ACTIVE_TASKS) >= int(CFG.LEAD_INGEST_WORKERS),
+)
 
 
 @dp.errors()
@@ -23849,45 +23991,67 @@ async def adm_offer_stats(c: CallbackQuery):
     except (ValueError, IndexError):
         return await c.answer("× Некорректный ID оффера", show_alert=True)
 
-    from sqlalchemy import select, func
-
-    snapshot_key = (int(c.from_user.id), int(offer_id))
     is_refresh = c.data.startswith("adm_offer_stats_refresh:")
     if not is_refresh:
         await c.answer()
+    current = _live_stats.visible.get(c.from_user.id)
+    paging = (current and current.screen.admin and current.screen.offer_id == offer_id
+              and current.message_id == getattr(c.message, "message_id", None))
+    result = await asyncio.to_thread(
+        _render_admin_offer_stats, c.from_user.id, offer_id, page, return_offer_page,
+        return_admin_page, force_refresh=is_refresh or not paging,
+    )
+    if result is None:
+        return await c.answer(OFFER_NOT_FOUND, show_alert=True)
+    worker = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
+    await _show_offer_stats(c, worker, result)
+    if is_refresh:
+        await c.answer(_refresh_feedback_text(0, result["panel"]["total_delta_leads"]))
+
+
+def _render_admin_offer_stats(
+    viewer_id, offer_id, page, return_offer_page, return_admin_page, *,
+    force_refresh=False, previous_counts=None,
+):
+    snapshot_key = (int(viewer_id), int(offer_id))
     per_page = 15
+    if previous_counts is None:
+        with session() as revision_session:
+            _sync_lead_count_cache_revision(revision_session)
 
-    with session() as revision_session:
-        _sync_lead_count_cache_revision(revision_session)
-
-    cached_panel = None if is_refresh else _offer_stats_panel_cache.get(snapshot_key)
-
+    cached_panel = None if force_refresh else _offer_stats_panel_cache.get(snapshot_key)
     if cached_panel is None:
         with session() as s:
             _channel_admins.begin_report_snapshot(s)
             ofr = s.get(Offer, offer_id)
             if not ofr:
-                return await c.answer(OFFER_NOT_FOUND, show_alert=True)
-
+                return None
             offer_title = _md_escape(ofr.title)
             billing_basis = _billing_basis_of(ofr)
-            total_leads = _get_effective_offer_total_leads(s, offer_id)
-            workers_stats = []
-
-            counts_by_worker = _get_effective_offer_worker_counts(s, offer_id)
-            for worker_id, leads_count in counts_by_worker.items():
-                worker = s.get(Worker, int(worker_id))
-                if not worker:
-                    continue
-                workers_stats.append(
-                    (
-                        int(worker.id),
-                        (getattr(worker, "display_name", "") or ""),
-                        (getattr(worker, "username", "") or ""),
-                        int(getattr(worker, "tg_id", 0) or 0),
-                        int(leads_count or 0),
-                    )
+            if billing_basis == BILLING_SUBSCRIBER and ofr.is_open:
+                participant = SubscriberParticipation
+                counts_by_worker = dict(s.execute(
+                    select(participant.current_worker_id, func.count(participant.id))
+                    .where(participant.offer_id == offer_id, participant.is_billable.is_(True),
+                           participant.current_worker_id.is_not(None))
+                    .group_by(participant.current_worker_id)
+                ).all())
+            elif billing_basis == BILLING_SUBSCRIBER:
+                counts_by_worker = _get_effective_offer_worker_counts(s, offer_id)
+            else:
+                # One grouped ledger includes frozen totals and manual corrections.
+                counts_by_worker = {
+                    wid: count for (wid, _), count in
+                    _stats_get_effective_leads_by_pair(s, offer_id=offer_id).items()
+                }
+            total_leads = sum(counts_by_worker.values())
+            workers_stats = [
+                (wid, name or "", username or "", tg_id or 0, counts_by_worker[wid])
+                for wid, name, username, tg_id in s.execute(
+                    select(Worker.id, Worker.display_name, Worker.username, Worker.tg_id)
+                    .where(Worker.id.in_(counts_by_worker.keys()))
                 )
+            ] if counts_by_worker else []
             # Рейтинг обязан оставаться стабильным при равном числе заявок:
             # Сначала заявки по убыванию, затем неизменяемый внутренний ID траффера.
             workers_stats.sort(key=lambda row: (-int(row[4] or 0), int(row[0])))
@@ -23896,7 +24060,8 @@ async def adm_offer_stats(c: CallbackQuery):
                 wid: leads_count
                 for wid, _display_name, _username, _tg_id, leads_count in workers_stats
             }
-            prev_snapshot = _offer_stats_snapshot_cache.get(snapshot_key)
+            prev_snapshot = (previous_counts if previous_counts is not None
+                             else _offer_stats_snapshot_cache.get(snapshot_key))
             if prev_snapshot is None:
                 delta_map = {wid: 0 for wid in current_snapshot}
             else:
@@ -23921,18 +24086,17 @@ async def adm_offer_stats(c: CallbackQuery):
                 )
                 if prev_snapshot is not None else 0
             )
-            _offer_stats_snapshot_cache[snapshot_key] = current_snapshot
 
         cached_panel = {
             "offer_title": offer_title,
             "billing_basis": billing_basis,
             "workers_stats": workers_stats,
+            "counts": current_snapshot,
             "delta_map": delta_map,
             "total_leads": int(total_leads),
             "total_delta_leads": int(total_delta_leads),
             "departed_workers_delta": int(departed_workers_delta),
         }
-        _offer_stats_panel_cache[snapshot_key] = cached_panel
 
     offer_title = str(cached_panel.get("offer_title") or "")
     subscriber_basis = cached_panel.get("billing_basis") == BILLING_SUBSCRIBER
@@ -23943,13 +24107,22 @@ async def adm_offer_stats(c: CallbackQuery):
     total_delta_leads = int(cached_panel.get("total_delta_leads") or 0)
     departed_workers_delta = int(cached_panel.get("departed_workers_delta") or 0)
 
+    def result(text, markup, page):
+        screen = StatsScreen(
+            offer_id, page, cached_panel["counts"],
+            (offer_title, subscriber_basis, workers_stats, total_leads),
+            return_offer_page=return_offer_page, return_admin_page=return_admin_page,
+        )
+        return {"text": text, "kb": markup, "screen": screen, "panel": cached_panel}
+
     if not workers_stats:
-        _offer_stats_snapshot_cache[snapshot_key] = {}
         text = (
             f"▤ *Статистика по офферу*\n\n"
             f"▣ *{offer_title}*\n\n"
             f"∅ Пока нет учтённых {'подписчиков' if subscriber_basis else 'заявок'} по этому офферу."
         )
+        if total_delta_leads:
+            text += f"\n{unit_title}: *0* ({fmt_signed_count(total_delta_leads)})"
         kb = InlineKeyboardBuilder()
         kb.button(
             text="↻ Обновить",
@@ -23990,11 +24163,7 @@ async def adm_offer_stats(c: CallbackQuery):
             ),
         )
         kb.adjust(2, 1, 1)
-        w = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
-        await edit_panel(bot, w, text, kb.as_markup(), parse_mode="Markdown", message=c.message)
-        if is_refresh:
-            await c.answer(_refresh_feedback_text(0, total_delta_leads))
-        return
+        return result(text, kb.as_markup(), 0)
 
     total_pages = (len(workers_stats) + per_page - 1) // per_page
     page = max(0, min(page, total_pages - 1))
@@ -24091,10 +24260,7 @@ async def adm_offer_stats(c: CallbackQuery):
         ),
     ))
 
-    w = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
-    await edit_panel(bot, w, text, kb.as_markup(), parse_mode="Markdown", message=c.message)
-    if is_refresh:
-        await c.answer(_refresh_feedback_text(0, total_delta_leads))
+    return result(text, kb.as_markup(), page)
 
 
 @dp.callback_query(F.data.startswith("adm_offer_quality_refresh:"))
@@ -39212,8 +39378,6 @@ def _lead_ingest_health_snapshot_sync() -> dict[str, object]:
     return {"counts": counts, "oldest_pending": oldest_pending}
 
 
-_REALTIME_REFRESH_PENDING: set[tuple[int, int]] = set()
-_REALTIME_REFRESH_TASK: asyncio.Task | None = None
 _TRAFFIC_QUALITY_LAST_CHECK: dict[tuple[int, int, str], float] = {}
 _TRAFFIC_QUALITY_TASKS: set[asyncio.Task] = set()
 _TRAFFIC_QUALITY_TASK_BY_KEY: dict[tuple[int, int, str], asyncio.Task] = {}
@@ -39492,40 +39656,16 @@ def _schedule_traffic_quality_check(
     task.add_done_callback(_TRAFFIC_QUALITY_TASKS.discard)
 
 
-async def _flush_realtime_refreshes() -> None:
-    global _REALTIME_REFRESH_TASK
-    try:
-        while _REALTIME_REFRESH_PENDING:
-            await asyncio.sleep(2.0)
-            pending = set(_REALTIME_REFRESH_PENDING)
-            _REALTIME_REFRESH_PENDING.difference_update(pending)
-            # One refresh per affected offer/worker pair per debounce window;
-            # thousands of leads no longer create thousands of Telegram edits.
-            for offer_id, worker_id in sorted(pending):
-                await _update_realtime_stats(offer_id=offer_id, worker_id=worker_id)
-    finally:
-        _REALTIME_REFRESH_TASK = None
-
-
 async def _background_updates(
     offer_id: int,
     worker_id: int,
     previous_offer_id: int | None = None,
     previous_worker_id: int | None = None,
 ) -> None:
-    """Debounce visible refreshes while invalidation stays immediate."""
-    global _REALTIME_REFRESH_TASK
-    _REALTIME_REFRESH_PENDING.add((int(offer_id), int(worker_id)))
-    if (
-        previous_offer_id is not None
-        and previous_worker_id is not None
-        and (previous_offer_id != offer_id or previous_worker_id != worker_id)
-    ):
-        _REALTIME_REFRESH_PENDING.add((int(previous_offer_id), int(previous_worker_id)))
-    if _REALTIME_REFRESH_TASK is None or _REALTIME_REFRESH_TASK.done():
-        _REALTIME_REFRESH_TASK = asyncio.create_task(
-            _flush_realtime_refreshes(), name="realtime_stats_debounce"
-        )
+    """Signal the shared scheduler only after the ledger transaction commits."""
+    await _update_realtime_stats(int(offer_id), int(worker_id))
+    if previous_offer_id is not None and previous_worker_id is not None:
+        await _update_realtime_stats(int(previous_offer_id), int(previous_worker_id))
 
 
 async def _apply_lead_ingest_event(payload: dict[str, object]) -> None:
@@ -39710,6 +39850,8 @@ async def _membership_event_projection_dispatcher() -> None:
             logging.exception("[membership-inbox] Recovery scan failed")
             await asyncio.sleep(2.0)
             continue
+        for offer_id in result.get("affected_offer_ids", ()):
+            _live_stats.changed(offer_id)
         try:
             recovery_offer_ids = await asyncio.to_thread(
                 _pending_subscriber_auto_stop_completion_ids_sync,
@@ -39777,7 +39919,7 @@ async def _membership_reconcile_dispatcher() -> None:
                 member = await bot.get_chat_member(
                     int(job["channel_id"]), int(job["user_tg_id"])
                 )
-                await asyncio.to_thread(
+                result = await asyncio.to_thread(
                     _apply_membership_reconcile_result,
                     session,
                     job_id=int(job["job_id"]),
@@ -39785,6 +39927,8 @@ async def _membership_reconcile_dispatcher() -> None:
                     observed_is_member=getattr(member, "is_member", None),
                     observed_at=datetime.now(timezone.utc),
                 )
+                for offer_id in result.get("affected_offer_ids", ()):
+                    _live_stats.changed(offer_id)
             except asyncio.CancelledError:
                 raise
             except TelegramRetryAfter as exc:
@@ -47173,13 +47317,6 @@ async def offer_links_open_noid(c: CallbackQuery, state: FSMContext | None = Non
         return await c.answer(ACCESS_DENIED, show_alert=True)
     if state is not None:
         await _pause_hub_form(c.from_user.id, state)
-    _register_active_panel(
-        c.from_user.id,
-        "offer_links",
-        c.message.message_id,
-        c.message.chat.id,
-        {'offer_id': offer_id, 'page': page}
-    )
     await _reconcile_visible_offer_links(offer_id, int(w.id), force=False)
     res = _render_offer_links(
         bot,
@@ -47216,9 +47353,9 @@ async def cb_worker_links(c: CallbackQuery, state: FSMContext | None = None):
         result = await asyncio.to_thread(
             _render_offer_links, bot, worker, offer_id, offer_page=_LINKS_FROM_MAIN, force_refresh=True,
         )
-        panel, markup = result["text"], result["kb"]
-    await edit_panel(bot, worker, panel, markup, parse_mode="Markdown" if offer_id is not None else "HTML",
-                     message=c.message)
+        await _show_offer_stats(c, worker, result)
+    else:
+        await edit_panel(bot, worker, panel, markup, parse_mode="HTML", message=c.message)
     await c.answer("Данные обновлены" if parts[-1] == "refresh" else None)
 
 
@@ -47252,14 +47389,6 @@ async def offer_links_open(c: CallbackQuery, state: FSMContext | None = None):
     if quick_links and getattr(c.message.chat, "type", "private") != "private":
         return await c.answer("Открой этот раздел в личном чате.", show_alert=True)
     
-    # Регистрируем панель для обновление у реальному времени
-    _register_active_panel(
-        c.from_user.id,
-        "offer_links",
-        c.message.message_id,
-        c.message.chat.id,
-        {'offer_id': offer_id, 'page': page, 'offer_page': offer_page}
-    )
     w = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
     # Проверка одобрения
     if not w.is_approved:
@@ -47287,11 +47416,7 @@ async def offer_links_open(c: CallbackQuery, state: FSMContext | None = None):
         force_refresh=force_refresh,
         archive_from=archive_from,
     )
-    await edit_panel(
-        bot, w, res['text'], res['kb'],
-        parse_mode=res.get('parse', 'Markdown'), message=c.message,
-        photo=res.get('photo'),
-    )
+    await _show_offer_stats(c, w, res)
     await c.answer()
 
 @dp.callback_query(F.data == "offer_links_refresh")
@@ -47308,13 +47433,6 @@ async def offer_links_refresh_noid(c: CallbackQuery, state: FSMContext | None = 
         return await c.answer(ACCESS_DENIED, show_alert=True)
     if state is not None:
         await _pause_hub_form(c.from_user.id, state)
-    _register_active_panel(
-        c.from_user.id,
-        "offer_links",
-        c.message.message_id,
-        c.message.chat.id,
-        {'offer_id': offer_id, 'page': page}
-    )
     await _reconcile_visible_offer_links(offer_id, int(w.id), force=True)
     old_total = _extract_offer_links_total_from_text(getattr(c.message, "text", None) or getattr(c.message, "caption", None))
     res = _render_offer_links(
@@ -47388,13 +47506,6 @@ async def offer_links_refresh(c: CallbackQuery, state: FSMContext | None = None)
         await _pause_hub_form(c.from_user.id, state)
     if quick_links and not await asyncio.to_thread(_worker_link_screen_available, w, offer_id, offer_page):
         return await c.answer(OFFER_NOT_FOUND, show_alert=True)
-    _register_active_panel(
-        c.from_user.id,
-        "offer_links",
-        c.message.message_id,
-        c.message.chat.id,
-        {'offer_id': offer_id, 'page': page, 'offer_page': offer_page}
-    )
     if not quick_links:
         await _reconcile_visible_offer_links(offer_id, int(w.id), force=True)
     old_total = _extract_offer_links_total_from_text(getattr(c.message, "text", None) or getattr(c.message, "caption", None))
@@ -47411,7 +47522,7 @@ async def offer_links_refresh(c: CallbackQuery, state: FSMContext | None = None)
         archive_from=archive_from,
     )
     if quick_links:
-        await edit_panel(bot, w, res["text"], res["kb"], parse_mode=res["parse"], message=c.message)
+        await _show_offer_stats(c, w, res)
         return await c.answer("Данные обновлены")
     new_total = int(res.get('total_leads') or 0)
     res['text'] = _attach_refresh_delta_to_leads_text(res['text'], old_total, new_total)
@@ -48126,15 +48237,7 @@ async def offer_newlink(c: CallbackQuery, state: FSMContext):
                     offer_page=offer_page,
                     force_refresh=True,
                 )
-                await edit_panel(
-                    bot,
-                    w,
-                    res['text'],
-                    res['kb'],
-                    parse_mode=res.get('parse', 'Markdown'),
-                    message=c.message,
-                    photo=res.get('photo'),
-                )
+                await _show_offer_stats(c, w, res)
                 return await _notify_callback_query(c, "ⓘ Эта ссылка уже создана")
             ofr = sess.get(Offer, offer_id)
             if not ofr:
@@ -48288,11 +48391,7 @@ async def offer_newlink(c: CallbackQuery, state: FSMContext):
             force_refresh=True,
             focus_link_url=created_invite,
         )
-        await edit_panel(
-            bot, w, res['text'], res['kb'],
-            parse_mode=res.get('parse', 'Markdown'), message=c.message,
-            photo=res.get('photo'),
-        )
+        await _show_offer_stats(c, w, res)
         await _notify_callback_query(c)
     except Exception as e:
         if created_invite and not invite_persisted:
@@ -50325,6 +50424,7 @@ async def _wipe_all_data():
         await _AUDIENCE_CAPTURE_GATE.acquire()
         audience_gate_acquired = True
         _active_panels.clear()
+        await _live_stats.close()
         revocation_count = 0
         with engine.begin() as connection:
             # Preserve external Telegram cleanup before deleting the only local
@@ -51278,6 +51378,7 @@ if __name__ == "__main__":
                     await notifier_polling_task
                 except asyncio.CancelledError:
                     pass
+            await _live_stats.close()
             await _request_lead_ingest_stop(lead_ingest_task)
             for background_task in (
                 scheduler_task,
