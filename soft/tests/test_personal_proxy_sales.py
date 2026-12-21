@@ -259,7 +259,7 @@ def test_owner_prices_packs_and_gets_purchase_alert_again_after_delivery_failure
     asyncio.run(run())
 
 
-def test_owner_sees_manual_proxies_and_empty_balance_when_sales_are_blocked():
+def test_owner_sees_unconfirmed_mode_and_empty_balance_when_sales_are_blocked():
     class Gateway:
         testnet=False
 
@@ -283,7 +283,7 @@ def test_owner_sees_manual_proxies_and_empty_balance_when_sales_are_blocked():
             await app.callback(99,{'data':'traffic:sales:1'})
             assert not app.db.proxy_config()['sales_enabled']
             _,text,markup=app.tg.out[-1]
-            assert 'Прокси, добавленные вручную · <b>1</b>' in text
+            assert 'API не подтвердил режим работы с пакетными прокси' in text
             assert 'Доступный пакетный трафик · <b>0 Б</b>' in text
             assert 'password' not in text
             assert any(button['callback_data']=='ws:menu' for row in markup['inline_keyboard'] for button in row)

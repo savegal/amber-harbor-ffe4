@@ -20,7 +20,7 @@ from .api import ApiError, Tokora
 from .db import MAX_USER_ID, Store
 from .operations import VALID_ID, load_spec
 from .provider_alerts import request_diagnostic
-from .proxy_traffic import member_account_proxies, personal_binding_ready
+from .proxy_traffic import member_account_proxies, personal_binding_ready, tokora_account_ready
 
 
 MAX_UNPACKED_BYTES = 20 * 1024 * 1024
@@ -287,7 +287,7 @@ async def _write_entry(pacer: _ImportPacer, api: Tokora, entry: dict, *,
             raise ImportWriteUnconfirmed()
         if 'proxyId' in entry and not personal_binding_ready(account,{entry['proxyId']}):
             raise ImportWriteUnconfirmed()
-        if require_tokora and account.get('proxySource')!='tokora':
+        if require_tokora and not tokora_account_ready(account):
             raise ImportWriteUnconfirmed()
         result = {**result, 'account': account}
     return result
@@ -439,7 +439,8 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                     require_tokora=False
                     if self_service:
                         try:
-                            ready,existing=await member_account_proxies(api,db,uid,wave_aids)
+                            importing_new=any(check_meta[idx][0] is not True for idx in write_indices)
+                            ready,existing=await member_account_proxies(api,db,uid,wave_aids,importing_new=importing_new)
                         except ApiError as exc:
                             raise ValueError('Не удалось проверить прокси. Повтори импорт позже.') from exc
                         require_tokora=not ready and getattr(db,'paid_tokora_only',False)

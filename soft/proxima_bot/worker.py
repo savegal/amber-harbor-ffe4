@@ -26,7 +26,7 @@ from .presentation import h, keyboard, public_system_text
 from .provider_alerts import request_diagnostic
 from .proxy_traffic import (assign_personal_proxies, ensure_proxy_workspace_idle, personal_account_has_proxy, personal_proxy_inventory,
                             PROXY_BUDGET_HOLD, PROXY_FINDINGS, personal_binding_ready, proxy_row_status, shared_proxy_remaining,
-                            verify_shared_proxy_inventory, verify_tokora_accounts)
+                            tokora_account_ready, verify_shared_proxy_inventory, verify_tokora_accounts)
 
 if TYPE_CHECKING:
     from .flash_lite import ManagedLiteProxies
@@ -345,6 +345,8 @@ class Worker:
                 result, proxy_error = await managed.check_active_task(job, state, result, hold)
                 state = snapshot_state(result, state)
             issues={}
+            paid_run=(job['proxy_mode']=='purchased' or self.store.requires_paid_tokora(job['user_id'],job['proxy_mode']))
+            hold_code=''
             if own_run and (state in TERMINAL_STATES or state=='running' and (not deadline or now()<deadline)):
                 try:
                     inventory,_=await personal_proxy_inventory(self.tokora)
@@ -354,23 +356,45 @@ class Worker:
                         issues['unknown']=[]
                 except (ValueError,ApiError):
                     issues={'unknown':[]}
-                if state=='running' and issues.keys()-{'failed','changed'}:
+                if issues.keys()-{'failed','changed'}:
+                    hold_code='personal_proxy_required'
+            elif paid_run and state=='running':
+                previous=json.loads(job.get('snapshot_json') or '{}').get('proxyRebinds')
+                rebinds=result.get('proxyRebinds')
+                if (job['error_code']=='purchased_proxy_required'
+                        or type(rebinds) is int and rebinds>0 and (type(previous) is not int or rebinds>previous)):
+                    folder=verified_launch_folder(job)
+                    ids=payload_account_ids(json.loads(job.get('launch_payload_json') or '{}'))
                     try:
-                        stopped = await self.tokora.call('POST',f'/v1/tasks/{quote(job["upstream_id"],safe="")}/pause',retries=0)
-                        if stopped.get('id')!=job['upstream_id']:
-                            raise ApiError('invalid_response')
+                        accounts=await self.tokora.accounts_in_folder(folder,expected_count=len(ids)) if folder and ids else {}
+                        if not ids or set(accounts)!=set(ids):
+                            issues={'unknown':[]}
+                        else:
+                            bad=[aid for aid,row in accounts.items() if row.get('accountId')!=aid
+                                 or self.store.account_assignee(aid)!=job['user_id'] or not tokora_account_ready(row)]
+                            if bad:
+                                issues={'paid_source':bad}
                     except ApiError:
-                        self.store.transition(task_id,state,snapshot=result,error_code='personal_proxy_required',
-                            expected_state=job['state'],expected_snapshot=job['snapshot_json'])
-                        await self.report_bindings(job,issues,'unconfirmed')
-                        raise
-                    if 'proxyBytesAtLeast' in stopped and 'proxyBytes' not in stopped:
-                        result.pop('proxyBytes',None)
-                    result={**result,**stopped}
-                    state=snapshot_state(result,state)
-                    proxy_error='personal_proxy_required'
-            elif own_run and state=='paused' and job['error_code']=='personal_proxy_required':
-                proxy_error='personal_proxy_required'
+                        issues={'unknown':[]}
+                    if issues:
+                        hold_code='purchased_proxy_required'
+            if hold_code and state=='running' and (not deadline or now()<deadline):
+                try:
+                    stopped=await self.tokora.call('POST',f'/v1/tasks/{quote(job["upstream_id"],safe="")}/pause',retries=0)
+                    if stopped.get('id')!=job['upstream_id']:
+                        raise ApiError('invalid_response')
+                except ApiError:
+                    self.store.transition(task_id,state,snapshot=result,error_code=hold_code,
+                        expected_state=job['state'],expected_snapshot=job['snapshot_json'])
+                    await self.report_bindings(job,issues,'unconfirmed')
+                    raise
+                if 'proxyBytesAtLeast' in stopped and 'proxyBytes' not in stopped:
+                    result.pop('proxyBytes',None)
+                result={**result,**stopped}
+                state=snapshot_state(result,state)
+                proxy_error=hold_code
+            elif state=='paused' and job['error_code'] in ('personal_proxy_required','purchased_proxy_required'):
+                proxy_error=job['error_code']
             if deadline and now() >= deadline and state not in TERMINAL_STATES and state!='stopping':
                 result=await self.tokora.stop(job['upstream_id'])
                 result={**result,'stopRequested':True,'executionTimeLimit':True,'executionLimitSeconds':limit_seconds}
@@ -397,6 +421,7 @@ class Worker:
             if own_run:
                 if type(result.get('proxyRebinds')) is int and result['proxyRebinds']>0:
                     issues['rebind']=[]
+            if issues:
                 await self.report_bindings(job,issues,state)
             if changed and budget:
                 if state in ('running',*TERMINAL_STATES) and hold and hold['since']:

@@ -33,6 +33,7 @@ PROXY_BUDGET_HOLD = 'proxy_budget_exhausted'
 PROXY_FINDINGS = {
     'foreign':'Подтверждена привязка к прокси другого трафера',
     'tokora':'Вместо личного прокси назначен общий пакет Tokora',
+    'paid_source':'У аккаунта в платном заказе изменилась привязка к пакету Tokora',
     'outside':'Прокси за пределами личного списка. Владелец неизвестен',
     'unknown':'API не подтвердил привязку прокси',
     'changed':'Изменилась привязка внутри личного списка',
@@ -43,9 +44,7 @@ PROXY_FINDINGS = {
 
 
 class ProxySaleInventoryError(ValueError):
-    def __init__(self,message:str,personal_rows:int=0):
-        super().__init__(message)
-        self.personal_rows=personal_rows
+    pass
 
 
 def proxy_measurement(snapshot):
@@ -143,16 +142,18 @@ async def verify_shared_proxy_inventory(api):
     rows=inventory.get('items') if isinstance(inventory,dict) else None
     if not isinstance(rows,list) or any(not isinstance(row,dict) for row in rows):
         raise ProxySaleInventoryError('Не удалось подтвердить состав прокси кабинета.')
-    personal_rows=sum(bool(row.get('address') or row.get('hasCredentials')) for row in rows)
-    if personal_rows:
-        reason='В кабинете есть прокси, добавленные вручную.'
-        if type(inventory.get('ownOnly')) is not bool:
-            reason+=' Tokora также не подтвердила режим кабинета (ownOnly).'
-        raise ProxySaleInventoryError(reason,personal_rows)
-    if inventory.get('ownOnly') is True:
+    own_only=inventory.get('ownOnly')
+    if own_only is True:
         raise ProxySaleInventoryError('Для кабинета включён режим работы только со своими прокси.')
-    if inventory.get('ownOnly') is not False:
+    lines=inventory.get('tokoraLines')
+    # The engine backend lists manual proxies alongside the cabinet's package.
+    # Its legacy response has mode and tokoraLines instead of ownOnly. tokoraLines
+    # may be zero even when /proxies/balance reports a paid package.
+    engine_response=('ownOnly' not in inventory and inventory.get('mode')=='engine'
+                     and type(lines) is int and lines>=0)
+    if own_only is not False and not engine_response:
         raise ProxySaleInventoryError('API не подтвердил режим работы с пакетными прокси.')
+    return sum(bool(row.get('address') or row.get('hasCredentials')) for row in rows)
 
 
 async def verify_tokora_accounts(api, ids, *, accounts=None):
@@ -162,7 +163,7 @@ async def verify_tokora_accounts(api, ids, *, accounts=None):
     if accounts is None:
         accounts = await api.accounts_for(ids) if ids else {}
     if (not ids or set(accounts) != set(ids)
-            or any(row.get('accountId') != aid or row.get('proxySource') != 'tokora'
+            or any(row.get('accountId') != aid or not tokora_account_ready(row)
                    for aid, row in accounts.items())):
         return 'purchased_proxy_required'
     return ''
@@ -224,7 +225,11 @@ def personal_binding_ready(account, ready_ids):
             and account.get('proxySource') in (None,'own','personal'))
 
 
-async def member_account_proxies(api,db,uid,ids=()):
+def tokora_account_ready(account):
+    return account.get('proxySource')=='tokora' and not account.get('proxy') and not account.get('proxyId')
+
+
+async def member_account_proxies(api,db,uid,ids=(),*,importing_new=False):
     """Account imports and session checks can use a proxy before a task exists."""
     if not getattr(db,'owned_proxies_only',False) and not getattr(db,'paid_tokora_only',False):
         return (),{}
@@ -232,7 +237,10 @@ async def member_account_proxies(api,db,uid,ids=()):
     if not db.proxy_can_launch(uid,db.owner_id,mode):
         raise ValueError('Нет доступного трафика. Открой «Прокси» и проверь баланс или выбери свои прокси.')
     if mode=='shared':
-        await verify_shared_proxy_inventory(api)
+        manual=await verify_shared_proxy_inventory(api)
+        if manual and importing_new:
+            # Without an explicit proxy, Tokora may pick a manual line during import.
+            raise ValueError('Попроси владельца подготовить аккаунты с обычными прокси Tokora. Сейчас кабинет сам выбирает прокси при импорте.')
         if not shared_proxy_remaining(await api.call('GET',PROXY_BALANCE_PATH,retries=0)):
             raise ValueError('Общий запас закончился. Дождись пополнения кабинета.')
         ready=()
@@ -243,7 +251,7 @@ async def member_account_proxies(api,db,uid,ids=()):
             raise ValueError('Сначала добавь и проверь свои прокси.')
     accounts=await api.accounts_for(list(ids)) if ids else {}
     if set(accounts)!=set(ids) or any(db.account_assignee(aid)!=uid or row.get('accountId')!=aid or
-            (not personal_binding_ready(row,ready) if ready else row.get('proxySource')!='tokora')
+            (not personal_binding_ready(row,ready) if ready else not tokora_account_ready(row))
             for aid,row in accounts.items()):
         raise ValueError('Проверь привязки аккаунтов в разделе «Прокси».')
     return ready,accounts

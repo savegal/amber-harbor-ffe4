@@ -31,6 +31,15 @@ class TokoraStock(FundedTokora):
         return await super().call(method,path,**kwargs)
 
 
+class MixedTokora(TokoraStock):
+    inventory={'mode':'engine','tokoraLines':0,'items':[{'id':'bot-0','address':'hidden.example:8080'}]}
+
+    async def call(self,method,path,**kwargs):
+        if path=='/v1/proxies':
+            return self.inventory
+        return await super().call(method,path,**kwargs)
+
+
 def open_market(app):
     app.api = TokoraStock()
     app.db.paid_tokora_only = True
@@ -53,7 +62,10 @@ def queue(app, uid=7):
 def test_account_import_needs_balance_and_confirmed_tokora_source():
     class Provider(TokoraStock):
         source='own'
+        mixed=False
         async def call(self,method,path,**kwargs):
+            if self.mixed and path=='/v1/proxies':
+                return MixedTokora.inventory
             if path=='/v1/accounts/import/check':
                 return {'exists':False,'accountId':None,'uid':'123','hidden':False}
             if path=='/v1/accounts/import':
@@ -73,6 +85,10 @@ def test_account_import_needs_balance_and_confirmed_tokora_source():
             summary=await import_and_assign(api,db,7,[data],self_service=True)
             assert not api.actions and 'Нет доступного трафика' in summary.stopped
             db.grant_proxy_bytes(7,GB)
+            api.mixed=True
+            summary=await import_and_assign(api,db,7,[data],self_service=True)
+            assert not api.actions and 'сам выбирает прокси при импорте' in summary.stopped
+            api.mixed=False
             await import_and_assign(api,db,7,[data],self_service=True)
             assert api.actions==['POST'] and db.account_assignee('fresh') is None
             api.source='tokora'
@@ -81,33 +97,82 @@ def test_account_import_needs_balance_and_confirmed_tokora_source():
     asyncio.run(run())
 
 
-def test_mixed_or_unverified_cabinet_explains_block_and_prevents_checkout():
-    class Mixed(TokoraStock):
-        async def call(self,method,path,**kwargs):
-            if path=='/v1/proxies':
-                return {'mode':'engine','tokoraLines':0,'items':[{'address':'hidden.example:8080'}]}
-            return await super().call(method,path,**kwargs)
-
+def test_mixed_cabinet_can_enable_sales_and_issue_only_confirmed_stock(monkeypatch):
+    class Gateway:
+        testnet=False
+        async def request(self,*_args):
+            return {'id':'merchant'}
     async def run():
+        monkeypatch.delenv('XROCKET_TESTNET',raising=False)
         app=new_app()
-        with closing(app.db):
+        with closing(app.db) as db:
             open_market(app)
-            app.payment_client=lambda:SimpleNamespace(testnet=False)
+            db.conn.execute('UPDATE proxy_traffic_config SET sales_enabled=0')
+            app.payment_client=lambda:Gateway()
+            app.api=MixedTokora()
+            app.api.capacity=2_123_000_000
             app.cabinet_dispatch_allowed=lambda:False
-            assert not app.proxy_payment_available(7)
-            await app.proxy_stock_screen(99)
-            assert 'разным кабинетам' in app.tg.out[-1][1]
+            await app.proxy_traffic_callback(99,'traffic:sales:1')
+            assert not db.proxy_config()['sales_enabled']
             app.cabinet_dispatch_allowed=lambda:True
-            app.api=Mixed()
-            app.api.capacity=50*GB
+            await app.proxy_traffic_callback(99,'traffic:sales:1')
+            assert db.proxy_config()['sales_enabled']
             await app.proxy_stock_screen(99)
             msg=app.tg.out[-1][1]
-            assert 'Заблокирована' in msg and 'ownOnly' in msg and 'Личных записей · 1' in msg
-            assert 'hidden.example' not in msg
+            assert 'Свободно сверх оплаченного' in msg and 'Прокси, добавленные вручную' in msg
+            assert 'hidden.example' not in msg and 'Заблокирована' not in msg
+            await app.proxy_offer_screen(7,1)
+            assert 'pay:proxy:buy:1:1' in str(app.tg.out[-1][2])
+            assert 'Пакет под заказ' not in app.tg.out[-1][1]
+            first=confirm(app,7,1)
+            await app.reconcile_proxy_purchases()
+            assert db.proxy_overview(7)['credit']==GB
             await app.proxy_offer_screen(7,3)
-            assert 'Попробуй позже' in app.tg.out[-1][1] and 'pay:proxy:buy:' not in str(app.tg.out[-1][2])
+            assert 'Пакет под заказ' in app.tg.out[-1][1]
+            second=confirm(app,7,3)
+            await app.reconcile_proxy_purchases()
+            assert db.proxy_overview(7)['credit']==GB
+            assert dict(db.conn.execute('SELECT client_id,state FROM proxy_fulfillments'))=={first:'active',second:'waiting'}
+            app.api.inventory={**app.api.inventory,'ownOnly':True}
+            await app.proxy_stock_screen(99)
+            assert 'Заблокирована' in app.tg.out[-1][1]
             await app.payments_callback(7,'pay:proxy:buy:3:3')
             assert not app.pending_invoice(7,'proxy')
+    asyncio.run(run())
+
+
+def test_mixed_cabinet_rechecks_paid_account_bindings_on_launch_and_rebind():
+    class Provider(MixedTokora):
+        source='own'
+        async def accounts_for(self,ids):
+            rows=await super().accounts_for(ids)
+            for row in rows.values():
+                row['proxySource']=self.source
+            return rows
+    async def run():
+        app=new_app()
+        with closing(app.db) as db:
+            open_market(app)
+            app.api=api=Provider()
+            api.capacity=3*GB
+            db.grant_proxy_bytes(7,GB)
+            order=queue(app)
+            worker=Worker(db,api,app.tg,replace(app.cfg,dispatch_enabled=True))
+            await worker.tick()
+            assert not api.started and db.task(order)['error_code']=='purchased_proxy_required'
+            api.source='tokora'
+            db.conn.execute('UPDATE tasks SET target_retry_at=0 WHERE task_id=?',(order,))
+            await worker.tick()
+            assert len(api.started)==1 and db.task(order)['state']=='running'
+            folder=api.started[0]['accountFolder']
+            api.folders[folder]['acc7']['proxySource']='own'
+            api.final['job1']={'id':'job1','state':'running','proxyRebinds':1,'proxyBytes':300}
+            await worker.refresh()
+            assert api.actions==[('job1','pause')]
+            assert db.task(order)['error_code']=='purchased_proxy_required'
+            assert db.proxy_findings(order)[0]['reason']=='paid_source'
+            await worker.refresh()
+            assert api.actions==[('job1','pause')]
     asyncio.run(run())
 
 

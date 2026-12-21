@@ -247,12 +247,11 @@ class ProxyTrafficMixin:
         if not self.owner(uid):
             return
         blocker=''
+        manual=0
         try:
-            await verify_shared_proxy_inventory(self.api)
+            manual=await verify_shared_proxy_inventory(self.api)
         except ProxySaleInventoryError as exc:
             blocker=str(exc)
-            if exc.personal_rows:
-                blocker+=f' Личных записей · {exc.personal_rows}. Для продажи нужен отдельный кабинет без них.'
         except ApiError:
             blocker='Не удалось проверить режим кабинета. Проверь ключ и права доступа.'
         if not blocker and not getattr(self,'cabinet_dispatch_allowed',lambda:True)():
@@ -271,6 +270,8 @@ class ProxyTrafficMixin:
                 values.append(('Свободно сверх оплаченного',format_proxy_bytes(capacity-committed-waiting)))
         subtitle=('Не удалось подтвердить запас и режим кабинета.' if capacity is None else
                   'Требуется пополнение' if capacity<committed+waiting else '')
+        if manual and not blocker:
+            values.append(('Прокси, добавленные вручную',manual))
         rich,plain=screen('Общий запас прокси',values,subtitle=blocker or subtitle,
             caption='Оплаченные остатки включают пакеты, которые траферы ещё не израсходовали.')
         await self.tg.rich(uid,rich,plain,keyboard([('Проверить пополнение','traffic:stock:check','primary')],
@@ -426,6 +427,8 @@ class ProxyTrafficMixin:
                 except (PaymentError,ValueError):
                     return await self.say(uid,'Не удалось подтвердить приложение xRocket. Проверь подключение в разделе оплаты.',back)
                 try:
+                    if not getattr(self,'cabinet_dispatch_allowed',lambda:True)():
+                        raise ProxySaleInventoryError('Не удалось подтвердить подключение кабинета. Проверь ключи.')
                     await verify_shared_proxy_inventory(self.api)
                 except ApiError as exc:
                     return await self.say(uid,'<b>Не удалось проверить прокси для продажи</b>\n\n'
@@ -433,13 +436,14 @@ class ProxyTrafficMixin:
                 except ProxySaleInventoryError as exc:
                     capacity,_=await self.shared_proxy_stock()
                     values=[('Причина',str(exc)),('Доступный пакетный трафик',format_proxy_bytes(capacity))]
-                    if exc.personal_rows:
-                        values.insert(1,('Прокси, добавленные вручную',str(exc.personal_rows)))
                     rich,plain=screen('Продажа пакетов не включена',values,
-                        caption='Выбери отдельный кабинет с пакетными прокси. Для продажи в текущем кабинете сначала настрой его прокси.')
+                        caption='Проверь подключение пакетных прокси и повтори проверку.')
                     return await self.tg.rich(uid,rich,plain,keyboard(
                         [('Кабинеты и ключи','ws:menu',None),('Общий запас','traffic:stock',None)],
                         [('Проверить снова','traffic:sales:1','primary')],[('↶ Лимиты и цены','traffic:settings',None)]))
+                capacity,_=await self.shared_proxy_stock()
+                if capacity is None:
+                    return await self.say(uid,'Не удалось прочитать остаток Tokora. Проверь доступ к общему запасу и попробуй снова.',back)
                 with self.db._write_transaction():
                     if self.db.personal_proxy_config()['member_id'] or not self.proxy_pack_prices():
                         return

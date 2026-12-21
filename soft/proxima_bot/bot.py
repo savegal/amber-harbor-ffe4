@@ -755,7 +755,7 @@ class BotApp:
             result={**result,'executionTimeLimit':True}
             if 'executionLimitSeconds' in previous:result['executionLimitSeconds']=previous['executionLimitSeconds']
         error='execution_failed' if state=='failed' else ''
-        if state=='paused' and job['error_code'] in (PROXY_BUDGET_HOLD,'personal_proxy_required'):
+        if state=='paused' and job['error_code'] in (PROXY_BUDGET_HOLD,'personal_proxy_required','purchased_proxy_required'):
             error=job['error_code']
         if state in ('running','paused') and job['error_code']=='manual_stop_requested':
             error='manual_stop_requested'

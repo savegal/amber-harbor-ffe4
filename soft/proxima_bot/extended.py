@@ -2246,7 +2246,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             rows.append([('Проверить и выбрать замену','pp:lite-replace','primary')])
         if state=='queued' and t.get('error_code') == LITE_CHECKING:
             rows.append([('Мои прокси','pp:mine','primary')])
-        if state=='queued' and t.get('error_code')=='purchased_proxy_required':
+        if state in ('queued','paused') and t.get('error_code')=='purchased_proxy_required':
             rows.append([('Мои прокси','proxies','primary')])
         if started:
             secondary=('▥ Отчёт','report:'+task_id,None) if kind in PUBLICATION_REPORT_KINDS else ('⇩ Экспорт','exports:'+task_id,None)
