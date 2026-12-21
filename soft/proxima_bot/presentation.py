@@ -208,6 +208,8 @@ ERROR_LABELS={
     'external_pool_unknown':'Заказ ждёт повторной проверки очереди.',
     'hub_access_required':'Запуск ожидает подтверждения доступа к Soft в Proxima Hub.',
     'local_pool_unknown':'Бот уточняет пул незавершённого заказа другого пользователя.',
+    'accounts_reserved':'Эти аккаунты зарезервированы другим заказом. Для параллельного запуска нужна свободная папка.',
+    'accounts_reserved_paused':'Эти аккаунты зарезервированы заказом на паузе. Для параллельного запуска нужна свободная папка.',
     'invalid_target':'Не удалось принять цели заказа. Проверь выбранные видео или комментарии и подтверди заказ снова.',
     'invalid_source':'Исходный сбор недоступен или ещё не завершён.',
     'missing_source':'Для выбранных комментариев нужен исходный сбор.',
@@ -473,6 +475,10 @@ def task_metrics(t:dict,*,queue_paused:bool=False)->list[tuple[str,str]]:
                  'personal_proxy_checking':'Ожидание проверки прокси',
                  'personal_proxy_exhausted':'Ожидание трафика',
                  'personal_proxy_replacement':'Ожидание замены прокси'}.get(t.get('error_code'))
+        if not stage and (t.get('account_pool_wait') or t.get('error_code')) in ('accounts_reserved','accounts_reserved_paused'):
+            stage='Ожидание освобождения аккаунтов'
+        if not stage and t.get('error_code')=='queue_capacity_full':
+            stage='Ожидание свободного слота'
         if not stage and t.get('proxy_held'):
             stage = 'Ожидается пополнение трафика'
         if not stage and not queue_paused:
@@ -691,6 +697,8 @@ def task_notices(t:dict,queue_paused:bool)->list[str]:
             notices.append('Лимит трафика исчерпан. Бот ждёт подтверждения паузы.')
         else:
             notices.append(ERROR_LABELS.get(t['error_code'],'Состояние требует проверки.'))
+    if (wait:=t.get('account_pool_wait')) and wait!=t.get('error_code') and not queue_paused:
+        notices.append(ERROR_LABELS[wait])
     if empty_video_search(t):
         notices.append('Ничего не нашлось. Измени тему поиска и создай новый сбор.')
     return notices

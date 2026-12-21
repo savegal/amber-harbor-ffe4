@@ -158,6 +158,7 @@ def test_mixed_cabinet_rechecks_paid_account_bindings_on_launch_and_rebind():
             app.api=api=Provider()
             api.capacity=3*GB
             db.grant_proxy_bytes(7,GB)
+            db.assign(7,'second')
             order=queue(app)
             worker=Worker(db,api,app.tg,replace(app.cfg,dispatch_enabled=True))
             await worker.tick()
@@ -168,11 +169,16 @@ def test_mixed_cabinet_rechecks_paid_account_bindings_on_launch_and_rebind():
             assert len(api.started)==1 and db.task(order)['state']=='running'
             folder=api.started[0]['accountFolder']
             api.folders[folder]['acc7']['proxySource']='own'
+            api.folders[folder]['acc7']['status']='expired'
             api.final['job1']={'id':'job1','state':'running','proxyRebinds':1,'proxyBytes':300}
+            await worker.refresh()
+            assert not api.actions and db.task(order)['state']=='running'
+            assert [row['reason'] for row in db.proxy_findings(order)]==['paid_expired_source']
+            api.folders[folder]['acc7']['status']='active'
             await worker.refresh()
             assert api.actions==[('job1','pause')]
             assert db.task(order)['error_code']=='purchased_proxy_required'
-            assert db.proxy_findings(order)[0]['reason']=='paid_source'
+            assert {row['reason'] for row in db.proxy_findings(order)}=={'paid_source','paid_expired_source'}
             await worker.refresh()
             assert api.actions==[('job1','pause')]
     asyncio.run(run())

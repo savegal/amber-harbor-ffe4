@@ -1,5 +1,7 @@
 import asyncio
+import json
 from contextlib import closing
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -180,6 +182,49 @@ def test_owner_can_read_current_task_pool_with_pagination_without_exposing_secre
             assert calls[-1]==('/v1/accounts',{'task':'site-task','offset':12,'limit':12})
             assert 'account-13' in app.tg.out[-1][1] and 'account-0' not in app.tg.out[-1][1]
         finally:app.db.close()
+    asyncio.run(run())
+
+
+def test_paused_member_pool_explains_owner_wait_and_other_folder_can_start():
+    class Provider(FakeTokora):
+        async def task_slots(self,*,background=False):
+            return TaskSlotAvailability(TaskSlotCapacity(5,1,4),TaskSlotCapacity(5,1,4),4,'')
+
+        async def call(self,method,path,**kwargs):
+            assert (method,path)==('GET','/v1/account-folders')
+            return {'available':True,'unassigned':0,'items':[
+                {'id':'1234abcd','name':'Пул трафера','count':1,'active':1},
+                {'id':'abcd1234','name':'Пул владельца','count':1,'active':1}]}
+
+    async def run():
+        app=new_app()
+        with closing(app.db) as db:
+            app.cfg=replace(app.cfg,dispatch_enabled=True)
+            app.api=api=Provider()
+            first=db.queue_task(7,'Публикация','publish',{'assets':{'accountIds':['acc7']}})
+            assert db.claim_start(first,'queued',99,launch_payload={
+                'accountFolder':'1234abcd','assets':{'accountIds':['acc7']}})
+            api.final['earlier']={'id':'earlier','state':'paused'}
+            db.transition(first,'paused',upstream_id='earlier',snapshot=api.final['earlier'])
+            member={'acc7':{'accountId':'acc7','status':'active','folderId':'1234abcd'}}
+            owner={'own':{'accountId':'own','status':'active','folderId':'abcd1234'}}
+            api.folders.update({'1234abcd':member,'abcd1234':owner,'':{**member,**owner}})
+            order=db.queue_task(99,'Сбор','fetch',{'accountFolder':'','assets':{'accountIds':['acc7','own']}})
+            worker=Worker(db,api,app.tg,Config('fake','fake',99,dispatch_enabled=True))
+            await worker.tick()
+            assert not api.started
+            await app.task(99,order)
+            assert 'зарезервированы заказом на паузе' in app.tg.out[-1][1]
+            await app.callback(99,{'data':button_callback(app,'orderfolder:')})
+            choose_busy=button_callback(app,f'orderfolder:{order}:set:1234abcd')
+            choose_free=button_callback(app,f'orderfolder:{order}:set:abcd1234')
+            await app.callback(7,{'data':choose_free})
+            await app.callback(99,{'data':choose_busy})
+            assert json.loads(db.task(order)['payload_json'])['accountFolder']==''
+            await app.callback(99,{'data':choose_free})
+            await worker.tick()
+            assert [p['accountFolder'] for p in api.started]==['abcd1234']
+            assert db.task(order)['state']=='running' and db.task(first)['state']=='paused'
     asyncio.run(run())
 
 

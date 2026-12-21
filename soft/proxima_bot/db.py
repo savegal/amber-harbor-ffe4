@@ -298,12 +298,14 @@ class Store(ProxyTrafficStore):
             raise
 
     def _task_accounts(self, *, include_queued: bool = False, exclude_task: str = '',
-                       exclude_user_id: int | None = None) -> tuple[set[str], bool]:
+                       exclude_user_id: int | None = None, paused_only: bool = False) -> tuple[set[str], bool]:
         conditions = IN_FLIGHT_SQL
         if include_queued:
             conditions += " OR state='queued'"
         query = f'SELECT state,payload_json,launch_payload_json FROM tasks WHERE ({conditions}) AND task_id<>?'
         params=(*IN_FLIGHT_STATES,exclude_task)
+        if paused_only:
+            query+=" AND state='paused'"
         if exclude_user_id is not None:
             query+=' AND user_id<>?'
             params+= (exclude_user_id,)
@@ -319,6 +321,21 @@ class Store(ProxyTrafficStore):
                 unknown_pool = True
             accounts.update(ids)
         return accounts, unknown_pool
+
+    def account_pool_wait(self,task:dict,ids:Iterable[str]|None=None)->str:
+        if ids is None:
+            try:
+                ids=payload_account_ids(json.loads(task.get('launch_payload_json') or task['payload_json']))
+            except (KeyError,TypeError,ValueError):
+                return ''
+        used,unknown=self._task_accounts(exclude_user_id=task['user_id'])
+        if unknown:
+            return 'local_pool_unknown'
+        ids=set(ids)
+        if not used.intersection(ids):
+            return ''
+        paused,_=self._task_accounts(exclude_user_id=task['user_id'],paused_only=True)
+        return 'accounts_reserved_paused' if paused.intersection(ids) else 'accounts_reserved'
 
     def _leased_accounts(self) -> set[str]:
         return {row['account_id'] for row in self.conn.execute(
@@ -674,6 +691,7 @@ class Store(ProxyTrafficStore):
             limit=self.user_active_limit(task['user_id'],owner_id)
             if limit and self.user_active_orders(task['user_id'])>=limit:
                 task['active_limit_held']=limit
+            task['account_pool_wait']=self.account_pool_wait(task)
         return task
 
     def task_by_upstream(self, upstream_id: str, uid: int) -> dict | None:
@@ -754,6 +772,21 @@ class Store(ProxyTrafficStore):
                 target_retry_at=0,updated_at=? WHERE task_id=?''',
                 (json.dumps(payload,ensure_ascii=False),json.dumps(confirmed),now(),task_id))
             return True
+
+    def change_queued_owner_folder(self,task:dict,uid:int,folder:str,ids:list[str])->bool:
+        if (uid!=getattr(self,'owner_id',None) or uid!=task['user_id'] or not ids
+                or not valid_task_folder(folder,allow_workspace=True) or folder==''):
+            return False
+        payload=json.loads(task['payload_json'])
+        payload['accountFolder']=folder
+        payload['assets']={**payload.get('assets',{}),'accountIds':ids}
+        with self._write_transaction():
+            if self.account_pool_wait(task,ids) or self.account_actions_pending(ids):
+                return False
+            return self.conn.execute("""UPDATE tasks SET payload_json=?,error_code='',preflight_json='{}',
+                target_retry_at=0,updated_at=? WHERE task_id=? AND user_id=? AND state='queued'
+                AND upstream_id IS NULL AND launch_payload_json IS NULL AND payload_json=?""",
+                (json.dumps(payload,ensure_ascii=False),now(),task['task_id'],uid,task['payload_json'])).rowcount==1
 
     def unresolved_tasks(self) -> list[dict]:
         return [dict(row) for row in self.conn.execute(

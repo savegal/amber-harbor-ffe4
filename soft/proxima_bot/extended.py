@@ -2223,9 +2223,41 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         await self.tg.rich(uid,rich,plain,keyboard(
             [('✓ Подтвердить пул','orderpool:'+tid+':'+signature,'success')],back))
 
+    async def queued_owner_order_folder(self,uid:int,task_id:str,*,page:int=0,folder:str|None=None)->None:
+        if not self.owner(uid):
+            return
+        task=self.db.task(task_id,uid)
+        if not task or task['state']!='queued' or task['upstream_id'] or task['launch_payload_json']:
+            return await self.task(uid,task_id)
+        back=[('↶ К заказу','task:'+task_id,None)]
+        route='orderfolder:'+task_id
+        try:
+            if folder is not None:
+                accounts=await self.api.accounts_in_folder(folder)
+                if not any(session_state(a)=='active' for a in accounts.values()):
+                    return await self.say(uid,'В этой папке нет активных аккаунтов.',keyboard([('Выбрать другую',route,None)],back))
+                if not self.db.change_queued_owner_folder(task,uid,folder,sorted(accounts)):
+                    return await self.say(uid,'Аккаунты папки заняты или заказ уже изменился. Обнови карточку и выбери снова.',
+                                          keyboard([('Выбрать другую',route,None)],back))
+                return await self.task(uid,task_id)
+            data,folders=await self.read_account_folders()
+        except ApiError:
+            return await self.say(uid,'Не удалось проверить список аккаунтов. Попробуй ещё раз.',keyboard([('Открыть папки',route,None)],back))
+        choices=[(fid,row['name'],row['count']) for fid,row in folders.items() if row['active']] if data['available'] else []
+        if data['available'] and data['unassigned']:
+            choices.append(('none','Аккаунты без папки',data['unassigned']))
+        size=8
+        page=min(page,max(0,(len(choices)-1)//size))
+        buttons=[[(f'{name[:34]} · {number(count)}',f'{route}:set:{fid}',None)]
+                 for fid,name,count in choices[page*size:(page+1)*size]]
+        rich,plain=screen('Папка для заказа',caption='Выбери папку, аккаунты которой свободны. Изменится только этот заказ.'
+                          if choices else 'Нет папок с активными аккаунтами.')
+        await self.tg.rich(uid,rich,plain,keyboard(*buttons,pagination(route+':page:',page,(page+1)*size<len(choices)),back))
+
     def render_task(self,t:dict,*,report_route:str='')->tuple[str,str,dict]:
         if (t['state']=='queued' and self.dispatch_active() and t.get('fire_at',0)<=now()
                 and not t.get('error_code') and not t.get('proxy_held') and not t.get('active_limit_held')
+                and not t.get('account_pool_wait')
                 and self.db.dispatch_capacity_full(self.cfg.max_active_external,self.cfg.poll_seconds)):
             t={**t,'error_code':'queue_capacity_full'}
         task_id=t['task_id']
@@ -2236,6 +2268,9 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         videos=[('▷ Видео','videos:'+task_id,None)] if kind in ORDERS_WITH_VIDEOS else []
         if state=='queued' and t['error_code']==QUEUED_POOL_CHANGE:
             rows.append([('✓ Подтвердить новый пул','orderpool:'+task_id,'primary')])
+        if (state=='queued' and self.owner(t['user_id']) and not t.get('launch_payload_json')
+                and (t.get('account_pool_wait') or t.get('error_code')) in ('accounts_reserved','accounts_reserved_paused')):
+            rows.append([('Выбрать другую папку','orderfolder:'+task_id,'primary')])
         if state=='queued' and t.get('proxy_held'):
             rows.append([('Мой трафик','traffic','primary')])
         if state=='paused' and t.get('error_code')==PROXY_BUDGET_HOLD:
@@ -3846,6 +3881,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if action=='order_help':return await self.order_help(uid)
         if match:=re.fullmatch(r'orderpool:([0-9a-f]{8})(?::([0-9a-f]{16}))?',action):
             return await self.confirm_queued_pool(uid,match[1],match[2])
+        if match:=re.fullmatch(r'orderfolder:([0-9a-f]{8})(?::(?:page:([0-9]{1,6})|set:(none|[0-9a-f]{8})))?',action):
+            return await self.queued_owner_order_folder(uid,match[1],page=int(match[2] or 0),folder=match[3])
         if action=='templates':return await self.templates(uid)
         if action.startswith('templates_page:') and action[15:].isdigit():
             return await self.templates(uid,int(action[15:]))

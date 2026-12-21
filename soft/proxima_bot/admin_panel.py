@@ -956,6 +956,9 @@ class AdminPanelMixin:
             if t['kind']!='import' and ACC.fullmatch(t['upstream_id']):
                 rows.append([('◇ Аккаунты задания','task_accounts:'+t['upstream_id']+':0',None)])
         if t['state']=='queued':
+            if (self.owner(t['user_id']) and not t.get('launch_payload_json')
+                    and (t.get('account_pool_wait') or t.get('error_code')) in ('accounts_reserved','accounts_reserved_paused')):
+                rows.append([('Выбрать другую папку','orderfolder:'+job_id,'primary')])
             rows.append([('× Отменить очередь','adm:jobedit:cancel:'+job_id,'danger')])
         if t.get('proxy_held'):
             rows.append([('Проверить лимит трафера','traffic:member:'+str(t['user_id']),None)])

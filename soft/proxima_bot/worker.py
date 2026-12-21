@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 from urllib.parse import quote
-from .accounts import account_counts,account_health_summary,check_status,summary_from_preflight,valid_task_folder
+from .accounts import account_counts,account_health_summary,check_status,session_state,summary_from_preflight,valid_task_folder
 from .updates import HubUnavailable
 from .api import ACCOUNT_FOLDER_ID,ApiError,TASK_STATE_MAP,Tokora,Telegram,read_task_slots,task_finish_pending
 from .order_images import upload_order_images, valid_order_images
@@ -293,7 +293,7 @@ class Worker:
                 fresh.append((reason,PROXY_FINDINGS[reason]+(f' · {len(ids)} акк.' if ids else '')))
         if fresh:
             status={'paused':'На паузе','running':'В работе','unconfirmed':'Пауза не подтверждена'}.get(state,'Завершён')
-            fresh.sort(key=lambda item:item[0] not in ('foreign','tokora','outside','unknown'))
+            fresh.sort(key=lambda item:item[0] not in ('foreign','tokora','outside','unknown','paid_source'))
             await self.alert('binding_'+fresh[0][0],job['task_id'],
                              f'Трафер {job["user_id"]} · {status}\n'+'\n'.join(text for _,text in fresh))
 
@@ -361,22 +361,30 @@ class Worker:
             elif paid_run and state=='running':
                 previous=json.loads(job.get('snapshot_json') or '{}').get('proxyRebinds')
                 rebinds=result.get('proxyRebinds')
-                if (job['error_code']=='purchased_proxy_required'
+                watching_expired=self.store.conn.execute(
+                    "SELECT 1 FROM proxy_findings WHERE task_id=? AND reason='paid_expired_source'",(task_id,)
+                ).fetchone()
+                if (watching_expired or job['error_code']=='purchased_proxy_required'
                         or type(rebinds) is int and rebinds>0 and (type(previous) is not int or rebinds>previous)):
                     folder=verified_launch_folder(job)
                     ids=payload_account_ids(json.loads(job.get('launch_payload_json') or '{}'))
                     try:
                         accounts=await self.tokora.accounts_in_folder(folder,expected_count=len(ids)) if folder and ids else {}
-                        if not ids or set(accounts)!=set(ids):
+                        if (not ids or set(accounts)!=set(ids)
+                                or any(row.get('accountId')!=aid or self.store.account_assignee(aid)!=job['user_id']
+                                       for aid,row in accounts.items())):
                             issues={'unknown':[]}
                         else:
-                            bad=[aid for aid,row in accounts.items() if row.get('accountId')!=aid
-                                 or self.store.account_assignee(aid)!=job['user_id'] or not tokora_account_ready(row)]
-                            if bad:
-                                issues={'paid_source':bad}
+                            working=any(tokora_account_ready(row) and session_state(row) in ('active','web_only')
+                                        for row in accounts.values())
+                            for aid,row in accounts.items():
+                                if tokora_account_ready(row):
+                                    continue
+                                reason='paid_expired_source' if working and session_state(row)=='expired' else 'paid_source'
+                                issues.setdefault(reason,[]).append(aid)
                     except ApiError:
                         issues={'unknown':[]}
-                    if issues:
+                    if issues.keys()-{'paid_expired_source'}:
                         hold_code='purchased_proxy_required'
             if hold_code and state=='running' and (not deadline or now()<deadline):
                 try:
@@ -1063,9 +1071,10 @@ class Worker:
             self.store.transition(task_id,state,preflight={**stage,'phase':'waiting'},expected_state=state)
             return None
         if owner_cabinet:
-            used,unknown_pool=self.store._task_accounts(exclude_user_id=self.config.owner_id)
-            if unknown_pool or set(requested).intersection(used):
-                self.store.transition(task_id,state,preflight={**stage,'phase':'waiting'},expected_state=state)
+            wait=self.store.account_pool_wait(job,requested)
+            if wait:
+                self.store.transition(task_id,state,error_code=wait if state=='queued' else job['error_code'],
+                                      preflight={**stage,'phase':'waiting'},expected_state=state)
                 return None
         elif set(scoped)!=set(requested):
             self.store.defer_launch(task_id,state,'account_folder_mismatch',now()+FOLDER_RETRY_SECONDS,
