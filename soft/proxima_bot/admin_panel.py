@@ -13,6 +13,7 @@ import re
 import secrets
 import sqlite3
 from datetime import datetime, timezone
+from decimal import Decimal
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 from .accounts import ACCOUNT_STATUS, pool_burn_warnings, session_state
@@ -31,7 +32,7 @@ from .api import ACCOUNT_FOLDER_ID, ApiError, Telegram, TelegramError, read_task
 from .bot import PUBLICATION_REPORT_KINDS, safe_api_error
 from .provider_alerts import diagnostic_section, diagnostic_value, execution_diagnostics, report_diagnostics
 from .payments import amount_text
-from .proxy_traffic import PROXY_FINDINGS, format_proxy_bytes, personal_proxy_inventory, proxy_row_status, shared_proxy_remaining
+from .proxy_traffic import GB, PROXY_FINDINGS, format_proxy_bytes, personal_proxy_inventory, proxy_row_status, shared_proxy_remaining
 from .worker import marked_task_name, matches_reconciliation, remote_only_tasks, snapshot_state
 
 UID=re.compile(r'^[1-9][0-9]{0,18}$')
@@ -73,6 +74,7 @@ VOLUME_GROUPS={
 }
 VOLUME_GROUP_BY_KEY={key:group for group,(_,keys) in VOLUME_GROUPS.items() for key in keys}
 CABINET_AUDIT_LABELS={
+    'proxy_credit':'Остаток общего пула',
     'tokora_key_added':'Подключён ключ кабинета',
     'tokora_key_enable':'Включён ключ кабинета',
     'tokora_key_disable':'Выключен ключ кабинета',
@@ -85,7 +87,12 @@ CABINET_AUDIT_LABELS={
 def valid_member_id(value:str)->bool:
     return bool(UID.fullmatch(value)) and int(value)<=MAX_USER_ID
 
+def _gb(size):
+    return f'{Decimal(size)/GB:f}'.replace('.', ',')+' ГБ'
+
+
 ACCESS_ACTIONS={
+    'proxy_credit':('Изменить ГБ общего пула','primary'),
     'extend':('＋ Продлить подписку','success'),
     'replace':('◷ Установить срок','success'),
     'revoke':('× Отозвать подписку','danger'),
@@ -687,6 +694,11 @@ class AdminPanelMixin:
             'Лимиты и права', policy_rows, policy,
         )
 
+    def _pool_credit_row(self,target,route='edit'):
+        if self.owner(target) or self.db.proxy_mode_for(target)!='shared':return []
+        balance=_gb(self.db.proxy_overview(target)['credit'])
+        return [(f'✎ Общий пул · {balance} · Изменить',f'adm:{route}:proxy_credit:{target}:custom',None)]
+
     async def admin_user_access(self, uid: int, target: int, *, hub_return: str | None = None):
         if not self.owner(uid) or target == uid:
             return
@@ -713,6 +725,7 @@ class AdminPanelMixin:
         rows = [[(label, route.replace('adm:edit:', 'adm:ae:', 1)
                   .replace('adm:toggle_photo:', 'adm:aphoto:', 1), style)
                  for label, route, style in row] for row in [*access[1], *limits[1]]]
+        rows.append(self._pool_credit_row(target,'ae'))
         if hasattr(self, 'proxy_import_policy'):
             rows.append([('Личные прокси и импорт', f'ws:proxy-policy:{target}', None)])
         await self.tg.rich(uid, rich, plain, keyboard(*rows, [back]))
@@ -738,6 +751,7 @@ class AdminPanelMixin:
         tid=str(target)
         main=[
             [('▣ Заказы','adm:utasks:'+tid+':0',None),('◇ Аккаунты','adm:uaccounts:'+tid,None)],
+            self._pool_credit_row(target),
             [('Расход и лимит трафика','traffic:member:'+tid,None)],
         ]
         if not is_owner and hasattr(self,'proxy_import_policy'):
@@ -1051,8 +1065,12 @@ class AdminPanelMixin:
             return await self.say(uid,'Главного администратора изменить нельзя.')
         if action not in ACCESS_ACTIONS:return
         label,style=ACCESS_ACTIONS[action]
-        self.db.register(target)
         draft_data = {'action': action, 'target': target, 'return_access': return_access}
+        if action=='proxy_credit':
+            if not self.db.user(target) or self.db.proxy_mode_for(target)!='shared':return
+            draft_data['before']=self.db.proxy_overview(target)['credit']
+        else:
+            self.db.register(target)
         if value=='custom':
             self.db.save_draft(uid,'admin_edit','input',draft_data)
             prompts={'extend':'Введи количество дней, которое нужно ДОБАВИТЬ (1–36500).',
@@ -1063,6 +1081,9 @@ class AdminPanelMixin:
                      'limit_daily':'Лимит задач в сутки (0 — без лимита).',
                      'limit_open':'Лимит заказов в очереди (0 — без лимита).',
                      'limit_active':'Введи число от 1 до 5. Введи «общий», чтобы использовать настройку кабинета, или 0 для доступа до лимита кабинета.'}
+            if action=='proxy_credit':
+                prompts[action]=(f'Сейчас · <b>{_gb(draft_data["before"])}</b>\n'
+                                 'Введи новый остаток в ГБ, например 2 или 2,5. Чтобы обнулить, отправь 0.')
             return await self.say(uid,f'<b>{h(label)}</b>\nТрафер · <code>{target}</code>\n\n'+prompts.get(action,'Введи значение.'),
                                   keyboard([('↶ Отмена','adm:discard',None)]))
         try:
@@ -1073,12 +1094,21 @@ class AdminPanelMixin:
         value_label=days_label(val) if action in ('extend','replace') else str(val) if val is not None else ''
         if action=='limit_active' and val is None:value_label='По настройке кабинета'
         text=f'<b>{h(label)}</b>\n\n├ Трафер · <code>{target}</code>'
+        if action=='proxy_credit':
+            before=draft_data['before']
+            if (name:=self._member_label(target))!=str(target):text+=' · '+h(name)
+            value_label=f'{_gb(before)} → {_gb(val)}'
+            label,style=('Списать '+_gb(before-val),'danger') if val<before else ('Установить '+_gb(val),'success')
         if value_label:text+='\n└ Значение · <code>'+h(value_label)+'</code>'
         return await self.say(uid,text,keyboard([(label,'adm:apply:'+nonce,style)],
                                                 [('↶ Отмена','adm:discard',None)]))
 
     @staticmethod
     def _validate_edit(action:str,value:str):
+        if action=='proxy_credit':
+            if not re.fullmatch(r'[0-9]{1,6}([.,][0-9]{1,3})?',value):
+                raise ValueError('Введи остаток в ГБ от 0, до трёх знаков после запятой.')
+            return int(Decimal(value.replace(',','.'))*GB)
         if action=='limit_active':
             if value.casefold()=='общий':return None
             if re.fullmatch('[0-5]',value):return int(value)
@@ -1151,6 +1181,23 @@ class AdminPanelMixin:
             if action in ('extend','replace','revoke','block','unblock'):
                 expiry=self.db.modify_access(target,uid,action,int(val or 0))
                 message='✓ Доступ изменён. Новый срок: <code>'+h(self.format_date(expiry))+'</code>.'
+            elif action=='proxy_credit':
+                before=data['before']
+                if val>before:
+                    capacity,_=await self.shared_proxy_stock(verified=True)
+                    if capacity is None or not getattr(self,'cabinet_dispatch_allowed',lambda:True)():
+                        raise ValueError('Не удалось проверить общий запас прокси.')
+                with self.db._write_transaction():
+                    if (not self.db.user(target) or self.db.proxy_mode_for(target)!='shared'
+                            or self.db.proxy_overview(target)['credit']!=before):
+                        raise ValueError('Остаток или источник прокси изменился. Открой карточку заново.')
+                    if val>before:
+                        free=max(0,capacity-self.db.outstanding_proxy_credit()-self.proxy_waiting_totals()[0])
+                        if val-before>free:raise ValueError('В общем пуле свободно только '+_gb(free)+'.')
+                    self.db.conn.execute('''INSERT INTO proxy_traffic_wallets(user_id,balance) VALUES (?,?)
+                        ON CONFLICT(user_id) DO UPDATE SET balance=excluded.balance''',(target,val))
+                    self.db.log(uid,action,f'{target} · {_gb(before)} → {_gb(val)}')
+                message=f'✓ Общий пул · {h(self._member_label(target))}\n{_gb(before)} → <b>{_gb(val)}</b>'
             elif action in ('limit_daily','limit_open','limit_active'):
                 self.db.change_limit(target,uid,action.removeprefix('limit_'),val)
                 message='✓ Лимит сохранён.'
@@ -1586,6 +1633,8 @@ class AdminPanelMixin:
                 self.db.clear_draft(uid)
                 if draft and draft['mode']=='admin_edit' and draft['data'].get('return_access') is True:
                     await self.admin_user_access(uid, int(draft['data']['target']))
+                elif draft and draft['mode']=='admin_edit' and draft['data'].get('action')=='proxy_credit':
+                    await self.admin_user(uid,draft['data']['target'])
                 else:
                     await self.admin_dashboard(uid)
             elif data=='adm:readiness':

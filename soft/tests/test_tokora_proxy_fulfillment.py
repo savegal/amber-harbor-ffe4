@@ -9,7 +9,7 @@ from proxima_bot.api import ApiError
 from proxima_bot.imports import import_and_assign
 from proxima_bot.proxy_traffic import GB, PROXY_BUDGET_HOLD
 from proxima_bot.worker import Worker
-from test_extended import new_app
+from test_extended import button_callback, new_app
 from test_workspaces import FundedTokora, make_app
 
 
@@ -368,4 +368,64 @@ def test_tokora_pauses_other_order_even_when_its_status_read_fails():
             await Worker(db,api,app.tg,replace(app.cfg,dispatch_enabled=True)).refresh()
             assert set(api.actions)=={('spent','pause'),('other','pause')}
             assert db.task(first)['state']==db.task(second)['state']=='paused'
+    asyncio.run(run())
+
+
+def test_owner_sets_exact_shared_balance_from_member_card():
+    async def run():
+        app=new_app()
+        with closing(app.db) as db:
+            open_market(app)
+            db.grant_proxy_bytes(7,5*GB)
+            db.grant_proxy_bytes(8,GB)
+            await app.admin_user(99,7)
+            edit=button_callback(app,'adm:edit:proxy_credit:')
+            await app.callback(7,{'data':edit})
+            assert not db.draft(7)
+            for old,text,new in [(5*GB,'2',2*GB),(2*GB,'0',0),(0,'2,5',2_500_000_000)]:
+                if new>old:app.api.capacity=4*GB
+                await app.callback(99,{'data':edit})
+                await app.input_draft(99,text)
+                assert '→' in app.tg.out[-1][1]
+                apply=button_callback(app,'adm:apply:')
+                await app.callback(7,{'data':apply})
+                assert db.proxy_overview(7)['credit']==old
+                await app.callback(99,{'data':apply})
+                await app.callback(99,{'data':apply})
+                assert db.proxy_overview(7)['credit']==new
+                assert db.proxy_budget_depleted(7,99,'purchased')==(new==0)
+                assert db.outstanding_proxy_credit()==GB+new
+            assert len([e for e in db.audit_entries() if e['action']=='proxy_credit'])==3
+            assert db.proxy_overview(7)['paid']==0 and not db.proxy_debt(7)
+    asyncio.run(run())
+
+
+def test_shared_balance_preserves_pending_sales_and_rejects_stale_changes():
+    async def run():
+        app=new_app()
+        with closing(app.db) as db:
+            open_market(app)
+            app.api.capacity=5*GB
+            confirm(app,7,3)
+            await app.admin_user_access(99,7)
+            edit=button_callback(app,'adm:ae:proxy_credit:')
+            await app.callback(99,{'data':edit})
+            for invalid in ('-1','0.0001','NaN'):
+                await app.input_draft(99,invalid)
+                assert db.draft(99)['step']=='input'
+            await app.input_draft(99,'3')
+            await app.callback(99,{'data':button_callback(app,'adm:apply:')})
+            assert not db.outstanding_proxy_credit() and app.proxy_waiting_totals()==(3*GB,1)
+            await app.callback(99,{'data':edit})
+            await app.input_draft(99,'2')
+            db.grant_proxy_bytes(7,GB)
+            await app.callback(99,{'data':button_callback(app,'adm:apply:')})
+            assert db.proxy_overview(7)['credit']==GB
+            await app.callback(99,{'data':edit})
+            await app.input_draft(99,'0')
+            db.conn.execute('INSERT INTO proxy_trials(user_id) VALUES(7)')
+            await app.callback(99,{'data':button_callback(app,'adm:apply:')})
+            await app.admin_user(99,7)
+            assert 'proxy_credit' not in str(app.tg.out[-1][2])
+            assert db.proxy_overview(7)['credit']==GB
     asyncio.run(run())
