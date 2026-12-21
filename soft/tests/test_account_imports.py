@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import sys
+from contextlib import closing
 from zipfile import ZipFile
 
 import pytest
@@ -120,6 +121,56 @@ def test_rate_limit_waits_and_retries_only_the_throttled_record(monkeypatch):
     asyncio.run(run())
 
 
+def test_two_hundred_member_accounts_survive_long_and_generic_rate_limits(monkeypatch):
+    async def run():
+        check_attempts={}
+        written=set()
+        delays=[]
+        progress=[]
+        class API:
+            async def call(self,method,path,*,payload,retries,background):
+                identifier=payload['cookies'][0]['value']
+                if path=='/v1/accounts/import/check':
+                    check_attempts[identifier]=check_attempts.get(identifier,0)+1
+                    if check_attempts[identifier]==1 and identifier in ('1','120'):
+                        if identifier=='1':
+                            raise ApiError('upstream_error',429,3,from_provider=True)
+                        raise ApiError('rate_limited',429,75,from_provider=True)
+                    return {'exists':False,'accountId':None,'uid':identifier,'hidden':False}
+                assert identifier not in written
+                written.add(identifier)
+                return {'account':{'accountId':'account_'+identifier,'folderId':'01234567'},
+                        'created':True,'ready':True}
+        async def sleep(delay):
+            delays.append(delay)
+        monkeypatch.setattr('proxima_bot.imports.asyncio.sleep',sleep)
+        with closing(Store(':memory:')) as db:
+            data=[{**account(str(i)),'folderId':'01234567'} for i in range(1,201)]
+            result=await import_and_assign(API(),db,7,data,self_service=True,concurrency=8,
+                on_progress=lambda summary:progress.append(summary.retry_at))
+            assert result.total==result.assigned==result.attempted==len(written)==200
+            assert result.retry_at==0 and not result.rejected and not result.unverified
+            assert delays==[30,75] and len([stamp for stamp in progress if stamp])==2
+    asyncio.run(run())
+
+
+def test_long_provider_throttle_keeps_unwritten_accounts_unprocessed():
+    async def run():
+        class API:
+            async def call(self,method,path,*,payload,retries,background):
+                if path=='/v1/accounts/import/check':
+                    return {'exists':False,'accountId':None,'uid':'123','hidden':False}
+                raise ApiError('rate_limited',429,301,from_provider=True)
+        entries=[]
+        with closing(Store(':memory:')) as db:
+            result=await import_and_assign(API(),db,7,[account('123'),account('456')],self_service=True,
+                on_entry=lambda number,outcome,_:entries.append((number,outcome)))
+            assert result.total==2 and result.attempted==result.rejected==result.assigned==0
+            assert entries==[(1,'unprocessed')]
+            assert 'ограничил число запросов' in result.stopped
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('case',['old_account','wrong_pool','revoked_during_request'])
 def test_member_import_requires_confirmed_new_account_in_owned_pool(case):
     async def run():
@@ -202,6 +253,7 @@ def test_concurrent_wave_import_overlaps_writes_and_shares_rate_limit_backoff(mo
                 import_calls.append(value)
                 if not throttled_once and value == 'a1':
                     throttled_once = True
+                    await asyncio.sleep(0)
                     raise ApiError('rate_limited', 429, 2)
                 in_flight += 1
                 max_in_flight = max(max_in_flight, in_flight)

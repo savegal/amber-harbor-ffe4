@@ -39,6 +39,7 @@ IMPORT_ERRORS={
     'invalid_proxy':'Не удалось использовать назначенный прокси.',
     'missing_proxies':'Нет рабочих прокси.',
     'plan_account_limit':'Достигнут лимит аккаунтов.',
+    'rate_limited':'Лимит запросов сервиса. Запись можно повторить позже.',
     'invalid_response':'Сервис не подтвердил результат записи.',
 }
 
@@ -267,6 +268,13 @@ class AccountImportUI:
         rows=[('Получатель',self.target_label(target)[:100]),('Telegram ID',target)] if self.app.owner(uid) else []
         rows.extend([('Получено файлов',len(preview.fingerprints)),('Найдено записей',number(len(preview.accounts))),
                      ('Кабинет',getattr(self.app,'cabinet_name','') or 'Мой пул аккаунтов')])
+        if not self.app.owner(uid):
+            required={'multi_sids','sessionid'}
+            missing=sum(not required.issubset({cookie.get('name') for cookie in entry['cookies'] if cookie.get('value')})
+                        for entry in preview.accounts)
+            if missing:
+                rows.append(('Без полной пары cookies',number(missing)))
+                notice=(notice+' ' if notice else '')+'Для проверки UID нужен полный экспорт сессии с multi_sids и sessionid.'
         if self.app.owner(uid):
             rows.append(('Импорт в',import_folder_label(data)))
         rich,plain=table_html('▤ Проверка импорта',rows,
@@ -467,6 +475,8 @@ class AccountImportUI:
             reason='Процесс перезапустился. Номера необработанных записей и записей для сверки есть в отчёте.'
         elif status=='running' and self.stop_requested and self.running_id==job['import_id']:
             reason='Остановка после завершения уже отправленных запросов.'
+        elif status=='running' and summary.get('retry_at',0)>now():
+            reason=f'Сервис ограничил число запросов. Импорт продолжится автоматически примерно через {summary["retry_at"]-now()} сек.'
         if summary.get('uncertain'):
             reason=(reason+' Не отправляй записи, требующие сверки, до уточнения их результата.').strip()
         if not reason and status=='finished' and summary['rejected']:
@@ -498,7 +508,7 @@ class AccountImportUI:
         if not job or job['state']=='running' or job['summary'].get('journal_version')!=1:
             return
         recorded={row[0] for row in self.db.conn.execute(
-            "SELECT number FROM account_import_details WHERE import_id=? AND outcome!='stopped'",(import_id,))}
+            "SELECT number FROM account_import_details WHERE import_id=? AND outcome NOT IN ('stopped','unprocessed')",(import_id,))}
         numbers=[str(i) for i in range(1,job['summary']['total']+1) if i not in recorded]
         if not numbers:
             return await self.app.say(uid,'Необработанных записей нет.')
@@ -727,8 +737,18 @@ class AccountImportUI:
             final_summary=saved['summary'] if saved else asdict(summary)
             title,_=import_result(state,final_summary)
             _,remaining=import_progress(final_summary)
-            text=(f'<b>{title}</b>\n\nДобавлено новых · {final_summary["created"]}\nОбновлено · {final_summary["updated"]}\n'
-                  f'Отклонено · {final_summary["rejected"]}\nТребуют сверки · {final_summary["uncertain"]}\nНе обработано · {remaining}')
+            text=(f'<b>{title}</b>\n\nЗаписей в файле · {final_summary["total"]}\n'
+                  f'Добавлено новых · {final_summary["created"]}\nОбновлено · {final_summary["updated"]}')
+            for field,label in [('duplicates','Дубли'),('conflicts','Вне пула'),('unverified','UID не определён'),
+                                ('rejected','Отклонено'),('uncertain','Требуют сверки')]:
+                if final_summary.get(field):
+                    text+=f'\n{label} · {final_summary[field]}'
+            if remaining:
+                text+=f'\nНе обработано · {remaining}'
+            if reason:=import_stop_reason(final_summary,self.app.owner(uid)):
+                text+='\n\n'+h(reason)
+            elif final_summary.get('unverified'):
+                text+='\n\nНужен полный экспорт сессии с cookies multi_sids и sessionid.'
             outbox=getattr(self.app,'notification_outbox',None)
             workspace=getattr(self.app,'notification_workspace','')
             if outbox and workspace:

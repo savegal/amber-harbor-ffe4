@@ -7,6 +7,7 @@ import io
 import json
 import math
 import tarfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -159,6 +160,7 @@ def parse_account_file(content:bytes,suffix:str)->list[dict]:
 
 
 MAX_IMPORT_CONCURRENCY = 8
+MAX_IMPORT_RETRY_AFTER = 300
 _FATAL_CODES = ('missing_proxies', 'plan_account_limit')
 _STOP_MESSAGES = {
     'missing_proxies': 'в кабинете нет рабочих прокси',
@@ -179,6 +181,7 @@ class ImportSummary:
     created:int=0
     updated:int=0
     uncertain:int=0
+    retry_at:int=0
     stopped:str=''
     diagnostic:dict=field(default_factory=dict)
 
@@ -189,40 +192,62 @@ class ImportWriteUnconfirmed(ApiError):
 
 
 class _ImportPacer:
-    """Coordinate 429 backoff across concurrent import workers without extra sleeps."""
+    """After a 429, drain the current wave and retry one request at a time."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_wait) -> None:
         self._lock = asyncio.Lock()
-        self._wait_future: asyncio.Future[None] | None = None
+        self._limited = False
+        self._blocked_until = 0.0
+        self._on_wait = on_wait
+        self.renew = None
 
     async def call(self, api: Tokora, method: str, path: str, *, payload: dict | None = None) -> dict:
-        for attempt in range(4):
-            waiter = self._wait_future
-            if waiter is not None and not waiter.done():
-                await waiter
+        return await self.run(lambda: api.call(method,path,payload=payload,retries=0,background=True))
+
+    def defer(self, exc:ApiError, attempt:int) -> None:
+        delay=max(1,exc.retry_after)
+        if exc.from_provider and exc.code=='upstream_error' and not exc.rate_scope:
+            # A throttled gateway may return HTTP 429 with no usable body or
+            # Retry-After. Wait long enough for its rolling limit to recover.
+            delay=max(delay,min(30 * 2**attempt,120))
+        if delay>MAX_IMPORT_RETRY_AFTER:
+            raise exc
+        self._limited=True
+        self._blocked_until=max(self._blocked_until,time.monotonic()+delay)
+
+    async def run(self, request):
+        if not self._limited:
             try:
-                return await api.call(method, path, payload=payload, retries=0, background=True)
+                return await request()
             except ApiError as exc:
-                if exc.status != 429 or attempt >= 3 or exc.retry_after > 60:
+                if exc.status!=429:
                     raise
-                delay = max(1, exc.retry_after)
-                owner = False
-                async with self._lock:
-                    waiter = self._wait_future
-                    if waiter is None or waiter.done():
-                        waiter = asyncio.get_running_loop().create_future()
-                        self._wait_future = waiter
-                        owner = True
-                if owner:
+                self.defer(exc,0)
+        async with self._lock:
+            for attempt in range(6):
+                while self._blocked_until:
+                    deadline=self._blocked_until
+                    delay=math.ceil(deadline-time.monotonic())
+                    if delay<=0:
+                        self._blocked_until=0.0
+                        break
+                    if self.renew is not None:
+                        self.renew()
+                    self._on_wait(delay)
                     try:
                         await asyncio.sleep(delay)
                     finally:
-                        self._wait_future = None
-                        if not waiter.done():
-                            waiter.set_result(None)
-                else:
-                    await waiter
-        raise ApiError('rate_limited', 429, 1)
+                        self._on_wait(0)
+                    if self._blocked_until==deadline:
+                        self._blocked_until=0.0
+                if self.renew is not None:
+                    self.renew()
+                try:
+                    return await request()
+                except ApiError as exc:
+                    if exc.status!=429 or attempt==5:
+                        raise
+                    self.defer(exc,attempt+1)
 
 
 def _cookie_identity_key(entry: dict) -> bytes:
@@ -344,17 +369,20 @@ def _record_api_failure(summary: ImportSummary, exc: ApiError) -> tuple[str, dic
         actual = exc.__cause__ if isinstance(exc.__cause__, ApiError) else exc
         summary.diagnostic = request_diagnostic(actual)
         return 'uncertain', {'error': exc.code, 'diagnostic': summary.diagnostic}, True
-    code = exc.code
+    code = 'rate_limited' if exc.status==429 else exc.code
     detail = {
         'error': (code if isinstance(code, str) and code.isascii() and 1 <= len(code) <= 64
                   and code.replace('_', 'a').isalnum() else 'invalid_response'),
         'diagnostic': request_diagnostic(exc),
     }
-    summary.rejected += 1
     fatal = _is_fatal_import_error(exc)
     if fatal:
-        summary.stopped = _STOP_MESSAGES.get(exc.code) or 'Импорт временно недоступен. Обратись к владельцу.'
+        summary.stopped = ('Сервис ограничил число запросов. Оставшиеся записи можно загрузить позже.'
+                           if exc.status==429 else _STOP_MESSAGES.get(code) or 'Импорт временно недоступен. Обратись к владельцу.')
         summary.diagnostic = detail['diagnostic']
+    if exc.status==429:
+        return 'unprocessed',detail,True
+    summary.rejected += 1
     return 'rejected', detail, fatal
 
 
@@ -370,7 +398,11 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
     summary=ImportSummary(len(accounts))
     seen:set[str]=set()
     seen_cookies:set[bytes]=set()
-    pacer=_ImportPacer()
+    def wait_progress(delay):
+        summary.retry_at=int(time.time())+delay if delay else 0
+        if on_progress:
+            on_progress(summary)
+    pacer=_ImportPacer(wait_progress)
     batch_size=max(1,min(concurrency,MAX_IMPORT_CONCURRENCY))
 
     for start in range(0,len(accounts),batch_size):
@@ -383,7 +415,8 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
         outcomes:list[tuple[str,object]]=[('unstarted',None)]*len(batch)
         aborted_value_error:ValueError|None=None
         try:
-            with db.account_action(None,user_id=uid):
+            with db.account_action(None,user_id=uid) as renew:
+                pacer.renew=renew
                 if allowed and not allowed():
                     raise ValueError('Доступ или пул аккаунтов изменился. Открой импорт заново.')
                 if db.account_check_pending():
@@ -440,8 +473,13 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                     if self_service:
                         try:
                             importing_new=any(check_meta[idx][0] is not True for idx in write_indices)
-                            ready,existing=await member_account_proxies(api,db,uid,wave_aids,importing_new=importing_new)
+                            ready,existing=await pacer.run(lambda:member_account_proxies(
+                                api,db,uid,wave_aids,importing_new=importing_new))
                         except ApiError as exc:
+                            if exc.status==429:
+                                summary.stopped='Сервис ограничил число запросов. Оставшиеся записи можно загрузить позже.'
+                                summary.diagnostic=request_diagnostic(exc)
+                                break
                             raise ValueError('Не удалось проверить прокси. Повтори импорт позже.') from exc
                         require_tokora=not ready and getattr(db,'paid_tokora_only',False)
                         for idx in write_indices:
@@ -456,6 +494,7 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                         break
                     if allowed and not allowed():
                         raise ValueError('Доступ или пул аккаунтов изменился. Открой импорт заново.')
+                    renew()
                     if on_write:
                         on_write([batch[idx][0] for idx in write_indices])
                     writes=await asyncio.gather(*[
@@ -493,7 +532,8 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                     summary.attempted += 1
                     outcome, detail, _ = _record_api_failure(summary, val)
                     if on_entry:on_entry(batch[idx][0], outcome, detail)
-            summary.attempted += 1
+            if fatal_exc.status!=429:
+                summary.attempted += 1
             outcome, detail, _ = _record_api_failure(summary, fatal_exc)
             if on_entry:on_entry(batch[fatal_idx][0], outcome, detail)
             if on_progress:on_progress(summary)
@@ -517,6 +557,8 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                         seen_cookies.add(signatures[idx])
                 elif kind=='err':
                     outcome,detail,fatal=_record_api_failure(summary,val)
+                    if outcome=='unprocessed':
+                        summary.attempted-=1
                     if fatal:fatal_stop=True
             except ImportWriteUnconfirmed as exc:
                 outcome,detail,fatal=_record_api_failure(summary,exc)
