@@ -28,7 +28,7 @@ from .likes_api import CP_TOKEN_RE
 from .likes_service import LikesService
 from .likes_store import LikesStore
 from .likes_ui import BOOST_KEY_PROMPT, CP_KEY_PROMPT
-from .message_privacy import neutral_telegram_payload, neutral_text
+from .message_privacy import FLASH_PROVIDER_URL, PROXY_IMPORT_TIP, neutral_telegram_payload, neutral_text
 from .payments import ROCKET_KEY_COMMAND, ROCKET_KEY_PROMPT, ROCKET_JWT, ROCKET_TOKEN
 from .config import TOKORA_TASK_SLOTS
 from .db import MAX_USER_ID, now
@@ -63,7 +63,7 @@ _READ_SCREEN = re.compile(
 )
 RICH_CALLBACK_DATA = re.compile(r'(?<=\s)data="([^"]*)"')
 IMPORT_STATES = {
-    'ready':'Готово',
+    'import':'Импорт доступен',
     'permission':'Импорт выключен',
     'access':'Нужен доступ',
     'attach':'Нужно подключить пул',
@@ -239,6 +239,11 @@ class WorkspaceApp:
         app.bot_admission = None if self.cfg.hub_mode else self.admission
         app.cabinet_name = workspace['name']
         app.proxy_stock_route = f'ws:proxy-stock:{workspace_id}'
+        app.proxy_workspace_id = workspace_id
+        app.proxy_source_selected = lambda uid: self.registry.selected(uid,config.owner_id)==workspace_id
+        app.flash_store_hidden = True
+        store.paid_tokora_only = True
+        store.owned_proxies_only = True
         app.order_alert_route = f'ws:adm-job:{workspace_id}'
         app.template_notice_route = f'ws:template-review:{workspace_id}'
         app.notification_home_route = f'ws:open:{workspace_id}'
@@ -255,12 +260,14 @@ class WorkspaceApp:
             member=store.personal_proxy_config()['member_id']
             return app.personal_proxy_target_allowed(member) if member is not None else self.can_dispatch(workspace_id)
         app.cabinet_dispatch_allowed = dispatch_allowed
+        app.member_dispatch_allowed = self.hub_entitled if self.cfg.hub_mode else None
         app.can_switch_cabinet = lambda uid: workspace_id != PRIMARY_WORKSPACE or any(
             row['id'] != PRIMARY_WORKSPACE and self.registry.can_open(row['id'], uid, config.owner_id)
             for row in self.registry.workspaces()
         )
         app.proxy_workspace_for = partial(self.proxy_workspace_for,workspace_id)
         app.open_personal_import = self.open_personal_import
+        app.close_personal_import = self.close_personal_upload
         app.proxy_import_policy = self.registry.proxy_import_allowed
         app.proxy_upload_enabled_for = lambda uid,workspace: (
             self.can_open_proxy_workspace(uid,workspace,'personal')
@@ -480,9 +487,12 @@ class WorkspaceApp:
             return await self.proxy_sources(uid,parts[0] if parts else None)
         if action=='proxy-import' and not is_owner and not parts:
             return await self.open_personal_import(uid)
+        if action=='proxy-request' and not is_owner and not parts:
+            return await self.request_personal_cabinet(uid)
         if action=='proxy-help' and not is_owner and not parts:
             return await self.personal_import_help(uid)
         if action=='proxy-home' and not is_owner and not parts:
+            self.close_personal_upload(uid)
             return await self.cabinets[self.registry.selected(uid,self.cfg.owner_id)].app.proxies(uid)
         if action == 'menu' and not parts:
             return await self.menu(uid)
@@ -491,15 +501,29 @@ class WorkspaceApp:
         if not parts or not self.registry.can_open(parts[0], uid, self.cfg.owner_id):
             return await self.tg.send(uid, "Этот экран больше недоступен. Открой «Рабочие пулы» заново.")
         workspace = parts[0]
+        if action in ('proxy-use-own','proxy-confirm-own','proxy-ready') and not is_owner and len(parts)==1:
+            target=self.cabinets[workspace].app
+            if action=='proxy-ready':
+                if target.db.proxy_mode_for(uid)=='shared' and target.db.is_active(uid,self.cfg.owner_id):
+                    if workspace != self.registry.selected(uid,self.cfg.owner_id):
+                        return await self.proxy_sources(uid)
+                    return await target.create(uid)
+                return
+            if not target.personal_proxy_access(uid):
+                return await self.personal_import_help(uid)
+            if action=='proxy-use-own':
+                count=len(target.db.account_ids(uid))
+                rich,plain=screen('Использовать свои прокси',[
+                    ('Кабинет',neutral_text(target.cabinet_name)),('Назначенные аккаунты',count)],
+                    caption='Новые заказы будут брать аккаунты из этого кабинета. Уже созданные заказы сохранят источник.')
+                return await target.tg.rich(uid,rich,plain,keyboard(
+                    [('Использовать свои',f'ws:proxy-confirm-own:{workspace}','success')],
+                    [('Оставить текущий источник','ws:proxy-home',None)]))
+            return await self.proxy_sources(uid,workspace)
         if action=='proxy-return' and not is_owner and len(parts)==1:
-            app=self.cabinets[workspace].app
-            if not app.db.is_active(uid,self.cfg.owner_id) or app.db.proxy_mode_for(uid) is None:
-                return await self.proxy_sources(uid)
             current=self.registry.selected(uid,self.cfg.owner_id)
-            store=self.cabinets[current].app.db
-            if (draft:=store.draft(uid)) and draft['mode']=='personal_proxy_upload':
-                store.clear_draft(uid)
-            self.registry.select(uid,workspace)
+            self.close_personal_upload(uid)
+            app=self.cabinets[current].app
             return await app.proxies(uid)
         if action=='personal-view' and is_owner and len(parts)==1:
             if self.cabinets[workspace].app.db.personal_proxy_config()['member_id'] is not None:
@@ -508,6 +532,9 @@ class WorkspaceApp:
             return
         if action=='proxy-stock' and is_owner:
             app=self.cabinets[workspace].app
+            if len(parts)==2 and parts[1] in ('check','queue'):
+                self.registry.select(uid,workspace)
+                return await app.proxy_traffic_callback(uid,'traffic:stock:check' if parts[1]=='check' else 'traffic:fulfill:0')
             if len(parts)==1:
                 self.registry.select(uid,workspace)
                 return await app.proxy_stock_screen(uid)
@@ -538,7 +565,9 @@ class WorkspaceApp:
             mode=app.db.proxy_mode_for(uid)
             if not self.can_open_proxy_workspace(uid,workspace,mode):
                 return await self.tg.send(uid,'Раздел прокси сейчас недоступен. Открой «Прокси» заново.')
-            self.registry.select(uid,workspace)
+            if mode=='personal':
+                return await app.personal_proxy_screen(uid,listing=False,
+                    return_workspace=self.registry.selected(uid,self.cfg.owner_id))
             return await app.proxies(uid)
         if action == 'open' and len(parts) == 1:
             if is_owner:
@@ -655,6 +684,7 @@ class WorkspaceApp:
                 await live.leave_message(actor, card.message_id)
 
     def leave_section(self, actor: int) -> None:
+        self.close_personal_upload(actor)
         selected = self.registry.selected(actor, self.cfg.owner_id)
         self.cabinets[selected].app.leave_for_home(actor)
         if actor == self.cfg.owner_id:
@@ -694,7 +724,8 @@ class WorkspaceApp:
         if mode=='personal':
             return app.personal_proxy_access(uid)
         return mode=='shared' and bool(app.proxy_payment_available(uid) and app.payment_client()
-                                       or app.pending_invoice(uid,'proxy'))
+                                       or app.pending_invoice(uid,'proxy') or app.pending_proxy_purchases(uid)
+                                       or app.db.proxy_overview(uid)['credit'])
 
     def flash_shop_workspace(self, current, uid):
         sellers = [(workspace,cabinet.app) for workspace,cabinet in self.cabinets.items() if workspace!=current
@@ -836,7 +867,7 @@ class WorkspaceApp:
             elif not app.personal_proxy_uploads_enabled(member):
                 status='permission'
             else:
-                status='ready'
+                status='import'
             states.setdefault(member,[]).append((workspace,status))
         for pools in states.values():
             pools.sort(key=lambda pair:IMPORT_PRIORITY.index(pair[1]))
@@ -848,7 +879,7 @@ class WorkspaceApp:
         pools=self.personal_import_states().get(uid,[])
         state=pools[0][1] if pools else 'missing'
         hints = {
-            'ready':'Выбери «Импортировать прокси» и отправь TXT, CSV или список одним сообщением.',
+            'import':'Импорт доступен. Готовность заказов проверяется отдельно в разделе «Свои прокси».',
             'permission':'Владелец выключил загрузку для твоего аккаунта. Попроси разрешить импорт.',
             'access':'Попроси владельца выдать доступ в личном кабинете.',
             'missing':'Попроси владельца открыть твою карточку и нажать «Подключить личные прокси».',
@@ -856,20 +887,59 @@ class WorkspaceApp:
         values=[('Импорт',MEMBER_IMPORT_STATES[state]),
                 ('Сейчас для заказов',PROXY_SOURCE_LABELS.get(app.db.order_proxy_mode(uid),'Прокси кабинета'))]
         rows=[]
-        if state=='ready':
+        if state=='import':
             rows.append([('↑ Импортировать прокси','ws:proxy-import','primary')])
-        if state in ('ready','permission'):
+        elif state in ('missing','key','attach','access','configuration','verify'):
+            rows.append([('Запросить подключение','ws:proxy-request','primary')])
+        if state in ('import','permission'):
             rows.extend([[('Личные прокси · '+neutral_text(self.cabinets[workspace].app.cabinet_name)[:25],
-                           f'ws:proxy:{workspace}',None)] for workspace,status in pools if status in ('ready','permission')])
+                           f'ws:proxy:{workspace}',None)] for workspace,status in pools if status in ('import','permission')])
         rows.append([('Выбрать источник','ws:proxy-source',None),('↶ Прокси','proxies',None)])
         rich,plain=screen('Личные прокси и импорт',values,subtitle=notice,
             caption=hints.get(state,'Попроси владельца открыть твою карточку и завершить настройку личного кабинета.'))
-        await app.tg.rich(uid,rich,plain,keyboard(*rows))
+        markup=keyboard(*rows)
+        markup['inline_keyboard'].insert(-1,[{'text':'🌐 Сайт Flash','url':FLASH_PROVIDER_URL}])
+        await app.tg.rich(uid,rich+'<p>'+PROXY_IMPORT_TIP+'</p>',plain+'\n\n'+PROXY_IMPORT_TIP,markup)
+
+    async def request_personal_cabinet(self,uid):
+        current=self.registry.selected(uid,self.cfg.owner_id)
+        app=self.cabinets[current].app
+        if not app.db.is_active(uid,self.cfg.owner_id):
+            return await app.access(uid)
+        if any(status=='import' for _,status in self.personal_import_states().get(uid,())):
+            return await self.open_personal_import(uid)
+        day=int(time.time())//86400
+        key=f'personal-cabinet-request:{uid}'
+        saved=self.db.conn.execute('SELECT value FROM metadata WHERE key=?',(key,)).fetchone()
+        if not saved or saved[0]!=str(day):
+            text=f'<b>Запрос на свои прокси</b>\nТрафер · {uid}\nНужно подключить его отдельный кабинет Tokora.'
+            markup=keyboard([('Настроить личный кабинет',f'ws:personal-setup:{uid}','primary')])
+            if self.cfg.hub_mode:
+                self.notification_outbox.enqueue(f'{key}:{day}',self.cfg.owner_id,'operations',
+                    'Запрос на свои прокси',text=text,markup=markup,workspace=current)
+            else:
+                await self.tg.send(self.cfg.owner_id,text,markup)
+            self.db.conn.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',(key,str(day)))
+        return await self.personal_import_help(uid,notice='Запрос отправлен. После подключения кабинета откроется загрузка.')
+
+    def personal_upload_workspace(self,uid):
+        row=self.db.conn.execute("SELECT value FROM metadata WHERE key=?",(f'personal_upload:{uid}',)).fetchone()
+        return row[0] if row else None
+
+    def close_personal_upload(self,uid):
+        workspace=self.personal_upload_workspace(uid)
+        if workspace is None:
+            return
+        self.db.conn.execute("DELETE FROM metadata WHERE key=?",(f'personal_upload:{uid}',))
+        if workspace in self.cabinets:
+            db=self.cabinets[workspace].app.db
+            if (draft:=db.draft(uid)) and draft['mode']=='personal_proxy_upload':
+                db.clear_draft(uid)
 
     async def open_personal_import(self, uid, *, choice=None):
         current=self.registry.selected(uid,self.cfg.owner_id)
         app=self.cabinets[current].app
-        allowed=[workspace for workspace,status in self.personal_import_states().get(uid,[]) if status=='ready']
+        allowed=[workspace for workspace,status in self.personal_import_states().get(uid,[]) if status=='import']
         if choice is not None:
             if choice not in allowed:
                 return await self.personal_import_help(uid,notice='Этот кабинет сейчас недоступен для загрузки.')
@@ -878,9 +948,10 @@ class WorkspaceApp:
             allowed=[current]
         if len(allowed)==1:
             workspace=allowed[0]
-            self.registry.select(uid,workspace)
-            return await self.cabinets[workspace].app.personal_proxy_callback(
-                uid,'pp:upload',return_workspace=current if workspace!=current else '')
+            if self.personal_upload_workspace(uid)!=workspace:
+                self.close_personal_upload(uid)
+            self.db.conn.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',(f'personal_upload:{uid}',workspace))
+            return await self.cabinets[workspace].app.personal_proxy_callback(uid,'pp:upload',return_workspace=current)
         back=[('↶ Прокси','proxies',None)]
         if allowed:
             rows=[[(neutral_text(self.cabinets[workspace].app.cabinet_name)[:36],f'ws:proxy-import:{workspace}',None)]
@@ -998,7 +1069,7 @@ class WorkspaceApp:
                 self.registry.set_proxy_import_default(parts[0]=='on')
                 self.db.log(uid,'proxy_import_default',parts[0])
             default=self.registry.proxy_import_default()
-            current='Разрешён' if default is True else 'Запрещён' if default is False else 'Прежние настройки траферов'
+            current='Запрещён' if default is False else 'Разрешён'
             rich,plain=screen('Общее правило импорта',[('Доступ по умолчанию',current)],
                 caption='Чтобы подключить личный пул или проверить доступ конкретного человека, нажми «Выбрать трафера».')
             rows=[
@@ -1017,16 +1088,16 @@ class WorkspaceApp:
                     WHERE state='approved' AND user_id<>? ORDER BY first_name COLLATE NOCASE,last_name,user_id""",(uid,)).fetchall()
             states=self.personal_import_states()
             current_filter=parts[2] if len(parts)==3 else 'all'
-            ready_count=sum(bool(states.get(member['user_id']) and states[member['user_id']][0][1]=='ready')
+            ready_count=sum(bool(states.get(member['user_id']) and states[member['user_id']][0][1]=='import')
                             for member in members)
             if current_filter!='all':
                 members=[member for member in members
-                         if bool(states.get(member['user_id']) and states[member['user_id']][0][1]=='ready')
+                         if bool(states.get(member['user_id']) and states[member['user_id']][0][1]=='import')
                          == (current_filter=='ready')]
             page=min(page,max(0,(len(members)-1)//8))
             rich,plain=screen('Личные прокси команды',
                 subtitle='Открой карточку трафера, чтобы увидеть статус и следующий шаг.' if members else 'В этой группе траферов нет.')
-            filters=[('Все','all'),('Нужно настроить','issues'),(f'Готово · {ready_count}','ready')]
+            filters=[('Все','all'),('Нужно настроить','issues'),(f'Импорт открыт · {ready_count}','ready')]
             rows=[[(label,'ws:proxy-policy:members:0:'+key,'primary' if key==current_filter else None)
                    for label,key in filters]]
             for member in members[page*8:(page+1)*8]:
@@ -1063,14 +1134,14 @@ class WorkspaceApp:
             rule=self.registry.proxy_import_exception(target)
             pools=self.personal_import_states().get(target,[])
             current,state=pools[0] if pools else ('','missing')
-            ready=state=='ready'
+            ready=state=='import'
             status='Разрешён' if rule is True else 'Запрещён' if rule is False else 'По общему правилу'
             label = apps[0]._member_label(target) if apps else str(target)
             if self.cfg.hub_mode and not apps:
                 label = profile['first_name'] or profile['username'] or label
             next_steps={
                 'missing':'Подключи личный пул, чтобы трафер мог загружать прокси.',
-                'ready':'Трафер может нажать «Импортировать прокси» в разделе «Прокси».',
+                'import':'Трафер может нажать «Импортировать прокси» в разделе «Прокси».',
                 'permission':'Личный кабинет готов. Нажми «Разрешить импорт».',
                 'access':'Выдай траферу доступ в личном кабинете.',
             }
@@ -1087,7 +1158,7 @@ class WorkspaceApp:
                 setup+=':'+current
             if state=='access' and can_set_up:
                 primary=[('Выдать доступ',setup+':access','primary')]
-            elif state=='ready':
+            elif state=='import':
                 primary=[('Открыть личные прокси',f'ws:personal-view:{current}','primary')]
             elif state=='permission':
                 primary=[]
@@ -1130,6 +1201,14 @@ class WorkspaceApp:
         notice=''
         if choice is not None:
             if choice in options:
+                if options[choice]=='personal':
+                    try:
+                        await personal_proxy_inventory(self.cabinets[choice].app.api)
+                    except (ApiError,ValueError):
+                        return await self.personal_import_help(uid,notice='Режим «Только свои прокси» пока не подтверждён. Источник не изменён.')
+                    if not self.can_open_proxy_workspace(uid,choice,'personal'):
+                        return await self.personal_import_help(uid)
+                self.close_personal_upload(uid)
                 if options[choice]=='shared':
                     self.registry.select(uid,choice)
                 else:
@@ -1377,7 +1456,7 @@ class WorkspaceApp:
         return not draft or draft['mode']=='suspended_order'
 
     def is_personal_proxy_upload_waiting(self, uid: int) -> bool:
-        cabinet=self.cabinets.get(self.registry.selected(uid,self.cfg.owner_id))
+        cabinet=self.cabinets.get(self.personal_upload_workspace(uid) or self.registry.selected(uid,self.cfg.owner_id))
         draft=cabinet.app.db.draft(uid) if cabinet else None
         return bool(draft and draft['mode'] in ('personal_proxy_upload',FLASH_DELIVERY,UPLOAD))
 
@@ -1466,11 +1545,20 @@ class WorkspaceApp:
             if actor==self.cfg.owner_id:
                 return await app.tg.send(actor,'Загрузка прервалась. Отправь файл повторно.',
                     keyboard([('↑ Импортировать прокси','px:import',None)]))
+            self.close_personal_upload(actor)
             return await app.tg.send(actor,
                 'Данные загрузки не сохранились после перезапуска. Открой «Прокси» и отправь список заново.',
                 keyboard([('Личные прокси','pp:mine',None),('Главное меню','home',None)]))
         if not query:
             text = message.get('text') or ''
+            if actor!=self.cfg.owner_id and (upload:=self.personal_upload_workspace(actor)) is not None:
+                if text.startswith('/') or text==MAIN_MENU_TEXT:
+                    self.close_personal_upload(actor)
+                elif upload in self.cabinets and self.registry.can_open(upload,actor,self.cfg.owner_id):
+                    target=self.cabinets[upload].app
+                    draft=target.db.draft(actor)
+                    if draft and draft['mode']=='personal_proxy_upload' and (text or message.get('document')):
+                        return await target.personal_proxy_message(actor,message,draft)
             if actor==self.cfg.owner_id and (update.get('_flash_key_input') is True or self.is_flash_key_message(actor,message)):
                 return await self.receive_flash_key(actor,message)
             if actor==self.cfg.owner_id and (update.get('_likes_key_input') is True or self.is_likes_key_message(actor,message)):
@@ -1513,7 +1601,7 @@ class WorkspaceApp:
                 restoring = update.get('_hub_back') is True and data.startswith('wc:r:')
                 route = self.registry.callback_route(data)
                 origin, data = route if route else (None, '')
-                if (restoring and origin and origin != selected and _READ_SCREEN.fullmatch(data)
+                if (restoring and origin and origin != selected and data not in ('proxies','traffic') and _READ_SCREEN.fullmatch(data)
                         and self.registry.can_open(origin, actor, self.cfg.owner_id)):
                     self.leave_section(actor)
                     self.registry.select(actor, origin)
@@ -1533,12 +1621,21 @@ class WorkspaceApp:
                 notification_routes.update(('adm-job','template-review','proxy-stock'))
             opens_origin=(len(route)>=3 and route[0]=='ws' and route[1] in notification_routes and route[2]==origin)
             opens_personal_proxy=actor!=self.cfg.owner_id and (
-                (len(route)==3 and route[:2]==['ws','proxy']) or data=='ws:proxy-home')
-            if (origin != selected and origin in self.cabinets and data=='pp:lite-replace'
-                    and self.can_open_proxy_workspace(actor,origin,'personal')):
-                self.leave_section(actor)
-                self.registry.select(actor,origin)
-                selected=origin
+                (len(route)==3 and route[:2]==['ws','proxy']) or data in ('ws:proxy-home','ws:proxy-source','ws:proxy-help')
+                or (len(route)==3 and route[:2]==['ws','proxy-return'] and route[2]==selected)
+                or (len(route)==3 and route[0]=='ws' and route[2]==origin
+                    and route[1] in ('proxy-use-own','proxy-confirm-own','proxy-ready','proxy-import','proxy-source')))
+            proxy_view = data in ('proxies','traffic') or data.startswith(('traffic:report','traffic:mine:','traffic:orders:','traffic:orderstop:'))
+            personal_route = (actor!=self.cfg.owner_id and origin in self.cabinets
+                              and (data.startswith('pp:') or proxy_view)
+                              and self.can_open_proxy_workspace(actor,origin,'personal'))
+            tokora_purchase_route = (actor!=self.cfg.owner_id and origin in self.cabinets
+                                     and (data=='pay:proxy' or data.startswith('pay:proxy:') or proxy_view)
+                                     and self.registry.can_open(origin,actor,self.cfg.owner_id)
+                                     and self.cabinets[origin].app.db.proxy_mode_for(actor)=='shared')
+            if data=='pp:upload' and personal_route:
+                await self.acknowledge(query)
+                return await self.open_personal_import(actor,choice=origin)
             flash_shop_route=bool(actor!=self.cfg.owner_id and origin in self.cabinets
                 and self.registry.can_open(origin,actor,self.cfg.owner_id)
                 and (data=='pay:budget' or data.startswith(('pay:budget:','flash:mine:','flash:order:','flash:file:','flash:extendcheck:'))))
@@ -1546,12 +1643,15 @@ class WorkspaceApp:
                 data.startswith(('pl:o:', 'pl:oref:', 'pl:ocxl:', 'pl:wallet', 'pl:ledger:', 'pl:inv:', 'pl:invchk:', 'pl:quote', 'pl:intro', 'pl:menu'))
                 or (actor == self.cfg.owner_id and data.startswith('pl:adm:'))
             )
-            if origin != selected and not (opens_origin or opens_personal_proxy or global_likes_route or flash_shop_route):
+            if origin != selected and not (opens_origin or opens_personal_proxy or personal_route
+                                           or tokora_purchase_route or global_likes_route or flash_shop_route):
                 try:
                     await self.tg.answer_callback(query['id'], 'Открой экран в текущем пуле через /workspaces.')
                 except TelegramError:
                     pass
                 return
+            if actor!=self.cfg.owner_id and not data.startswith(('pp:','ws:proxy-')):
+                self.close_personal_upload(actor)
             if data.startswith('ws:'):
                 return await self.callback(actor, {**query, 'data': data})
             preserve_message = self.cfg.hub_mode and self.notification_outbox.is_notification_message(
@@ -1570,7 +1670,8 @@ class WorkspaceApp:
                 or (actor == self.cfg.owner_id and data.startswith('pl:adm:'))
             )
         )
-        if flash_shop_route or (is_global_likes and origin and origin in self.cabinets and self.registry.can_open(origin, actor, self.cfg.owner_id)):
+        if (flash_shop_route or (query and (personal_route or tokora_purchase_route)) or
+                (is_global_likes and origin and origin in self.cabinets and self.registry.can_open(origin, actor, self.cfg.owner_id))):
             app = self.cabinets[origin].app
         if album:
             if album_route is None:

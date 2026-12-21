@@ -31,6 +31,7 @@ ROCKET_TOKEN = re.compile(r'[A-Za-z0-9_.-]{16,2048}')
 ROCKET_JWT = re.compile(r'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+')
 PLAN_TERMS = {1:'1 день',3:'3 дня',7:'7 дней',30:'1 месяц (30 дней)'}
 PROXY_PACKS = (1, 5, 10)
+TOKORA_PACKS = (1, 3, 5, 10, 15)
 ROCKET_HOSTS = {False: 'https://pay.api.xrocket.exchange', True: 'https://pay.api.testnet.xrocket.exchange'}
 MONEY = re.compile(r'[0-9]{1,9}(?:\.[0-9]{1,9})?')
 INVOICE_TTL = 30 * 60
@@ -176,6 +177,8 @@ def invoice_link(invoice, *, testnet=False):
 class PaymentsMixin:
     def init_payments(self):
         self.invoice_locks = WeakValueDictionary()
+        self.proxy_fulfillment_lock = asyncio.Lock()
+        self.proxy_notice_lock = asyncio.Lock()
         self.db.conn.executescript('''
             CREATE TABLE IF NOT EXISTS payment_config (
                 id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
@@ -196,6 +199,15 @@ class PaymentsMixin:
                 client_id TEXT PRIMARY KEY REFERENCES payment_invoices(client_id),
                 sent_at INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS proxy_fulfillments (
+                client_id TEXT PRIMARY KEY REFERENCES payment_invoices(client_id),
+                state TEXT NOT NULL DEFAULT 'waiting',
+                allocated_bytes INTEGER NOT NULL DEFAULT 0,
+                repaid_bytes INTEGER NOT NULL DEFAULT 0,
+                member_notice TEXT NOT NULL DEFAULT '',
+                owner_notice TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS proxy_fulfillments_state ON proxy_fulfillments(state);
             CREATE INDEX IF NOT EXISTS payment_check ON payment_invoices(state,checked_at);
         ''')
         with self.db._write_transaction():
@@ -241,7 +253,8 @@ class PaymentsMixin:
         return bool(self.payment_config()['enabled']), prices
 
     def payment_totals(self,*,since:int|None=None, until:int|None=None, product=None, user_id=None):
-        conditions=["state='paid'",'testnet=0']
+        conditions=["state='paid'",'testnet=0',
+                    "NOT EXISTS (SELECT 1 FROM proxy_fulfillments f WHERE f.client_id=payment_invoices.client_id AND f.state='refunded')"]
         params=[]
         for condition,value in (('paid_at>=?',since),('paid_at<?',until),('product=?',product),('user_id=?',user_id)):
             if value is not None:
@@ -271,7 +284,7 @@ class PaymentsMixin:
             [('Выключить приём' if enabled else 'Включить приём',f'bill:toggle:{int(not enabled)}',None)],
             [('Счета','bill:invoices:open:0',None)],
             [('API-токен xRocket','bill:key',None),('Продажа трафика','traffic:settings',None)],
-            [(FLASH_STORE_TITLE,'flash:admin',None)],
+            [('Расход и остатки Flash','flash:usage:0',None)],
             [('↶ Панель','admin',None)]))
 
     async def payment_invoices(self,uid:int,view:str,page:int)->None:
@@ -281,6 +294,7 @@ class PaymentsMixin:
         size=7
         page=max(0,min(page,(total-1)//size))
         rows=self.db.conn.execute(f'''SELECT user_id,days,product,proxy_bytes,amount,state,
+            (SELECT f.state FROM proxy_fulfillments f WHERE f.client_id=payment_invoices.client_id) fulfillment,
             created_at,checked_at,received,expiration_verified FROM payment_invoices WHERE {condition}
             ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?''',(size,page*size))
         rich,plain=screen('Счета',[('Всего',number(total))],subtitle=title)
@@ -288,6 +302,8 @@ class PaymentsMixin:
         for row in rows:
             item,quantity=invoice_item(row)
             status={'open':'Открыт','paid':'Оплачен','cancelled':'Отменён','expired':'Истёк'}.get(row['state'],'Уточняется')
+            status={'waiting':'Оплачен · ждёт пополнения','active':'Зачислен','refund_requested':'Запрошен возврат',
+                    'refunded':'Возвращён'}.get(row['fulfillment'],status)
             if row['state']=='expired' and not row['expiration_verified']:
                 status='Истёк · ждёт сверки'
             name=self._member_label(row['user_id'])
@@ -356,6 +372,7 @@ class PaymentsMixin:
         cfg=self.db.proxy_config()
         return (cfg['sales_enabled'] and self.proxy_pack_prices() and self.db.proxy_mode_for(uid)=='shared'
                 and self.db.is_active(uid,self.cfg.owner_id)
+                and getattr(self,'cabinet_dispatch_allowed',lambda:True)()
                 and free_proxy_allowance(self.db.proxy_overview(uid),'purchased') is not None)
 
     def has_paid_proxy_package(self,uid):
@@ -366,7 +383,7 @@ class PaymentsMixin:
         default=self.db.proxy_config()['price_gb']
         custom=dict(self.db.conn.execute('SELECT gb,amount FROM proxy_pack_prices'))
         prices={}
-        for gb in PROXY_PACKS:
+        for gb in TOKORA_PACKS:
             if gb in custom:
                 cost=money(custom[gb])
             else:
@@ -376,6 +393,8 @@ class PaymentsMixin:
         return prices
 
     async def payment_screen(self,uid,product='subscription'):
+        if product==FLASH_STORE_PRODUCT and getattr(self,'flash_store_hidden',False):
+            return await self.proxies(uid)
         if not self.member_payable(uid):return await self.access(uid)
         enabled,prices=self.payment_settings()
         proxy=product=='proxy'
@@ -390,7 +409,12 @@ class PaymentsMixin:
                          ('Проверить оплату',prefix+':check'+invoice_ref,None)])
         elif proxy:
             if self.proxy_payment_available(uid) and self.payment_client():
-                rich,plain=screen('Трафик кабинета',subtitle='Пакет расходуется после месячного лимита. Остаток переносится на следующий месяц.')
+                stats=self.db.proxy_overview(uid)
+                info=[('Доступно',format_proxy_bytes(stats['credit']))]
+                if stats['debt']:
+                    info.append(('К погашению',format_proxy_bytes(stats['debt'])))
+                rich,plain=screen('Обычные прокси',info,subtitle='Выбери объём трафика.',
+                    caption='До оплаты покажем, какой пакет доступен сразу, а какой придётся подождать.')
                 rows=[[(f'{gb} ГБ · {price} USDT',f'{prefix}:offer:{gb}:{price}',None)] for gb,price in self.proxy_pack_prices().items()]
             else:
                 rich,plain=screen('Трафик кабинета',subtitle='Покупка пакетов сейчас недоступна.')
@@ -451,12 +475,32 @@ class PaymentsMixin:
             values.extend([('Было',previous+' USDT'),('Сейчас',price+' USDT')])
         else:
             values.append(('К оплате',price+' USDT'))
-        rich,plain=screen('Трафик кабинета',values,subtitle='Стоимость изменилась' if changed else 'Подтверждение покупки')
+        capacity, reserved = await self.shared_proxy_stock(verified=True)
+        if capacity is None:
+            return await self.say(uid,'Не удалось проверить доступность обычных прокси. Попробуй позже.',
+                                  keyboard([('↶ Мои прокси','proxies',None)]))
+        waiting, _ = self.proxy_waiting_totals()
+        earlier=self.db.conn.execute("""SELECT COALESCE(SUM(p.proxy_bytes),0) FROM payment_invoices p
+            JOIN proxy_fulfillments f USING(client_id) WHERE p.user_id=? AND f.state='waiting'""",(uid,)).fetchone()[0]
+        debt=max(0,self.db.proxy_debt(uid)-earlier)
+        needed = max(0, gb*GB-debt)
+        if debt:
+            values.extend([('На перерасход',format_proxy_bytes(min(debt,gb*GB))),
+                           ('К зачислению',format_proxy_bytes(needed))])
+        under_order = max(0,capacity-reserved)<waiting+needed
+        values.append(('Выдача','После пополнения общего запаса' if under_order else 'После проверки оплаты'))
+        rich,plain=screen('Обычные прокси',values,subtitle='Стоимость изменилась' if changed else
+            ('Пакет под заказ' if under_order else 'Подтверждение покупки'),
+            caption='Покупка полностью пойдёт на погашение перерасхода.' if not needed else
+                    'Пока пакет не зачислен, можно запросить возврат.' if under_order else
+                    'Проверим запас ещё раз после оплаты. Если его не хватит, пакет встанет в очередь.')
         label=f'Продолжить за {price} USDT' if changed else 'Создать счёт'
         await self.tg.rich(uid,rich,plain,keyboard([(label,f'{prefix}:buy:{gb}:{price}','primary' if changed else 'success')],
-                                                 [('Отмена',prefix,None)]))
+            [('Выбрать меньший пакет' if under_order and any(size<gb for size in self.proxy_pack_prices()) else 'Назад',prefix,None)]))
 
     def reserve_invoice(self,uid,quantity,client,product='subscription',*,offer_fingerprint='',proxy_price='',verified_flash_target=''):
+        if product==FLASH_STORE_PRODUCT and getattr(self,'flash_store_hidden',False):
+            return None
         with self.db._write_transaction():
             if row:=self.pending_invoice(uid,product):
                 return row
@@ -500,8 +544,7 @@ class PaymentsMixin:
             if not saved or row['testnet']:return
             uid=row['user_id']
             if row['product']=='proxy':
-                self.db.grant_proxy_bytes(uid,row['proxy_bytes'])
-                self.db.conn.execute('INSERT INTO proxy_sale_alerts(client_id) VALUES (?)',(row['client_id'],))
+                self.db.conn.execute('INSERT INTO proxy_fulfillments(client_id) VALUES (?)',(row['client_id'],))
                 return
             if row['product']==FLASH_STORE_PRODUCT:
                 self.db.conn.execute('INSERT INTO flash_orders(client_id) VALUES (?)',(row['client_id'],))
@@ -582,6 +625,8 @@ class PaymentsMixin:
             state=invoice.get('status')
             if state=='paid':
                 self.confirm_receipt(row,await client.receipt(client_id,money(row['amount'])))
+                if row['product']=='proxy' and not row['testnet']:
+                    await self.reconcile_proxy_purchases()
             elif state in ('expired','cancelled'):
                 self.db.conn.execute("""UPDATE payment_invoices SET state=?,expiration_verified=1
                     WHERE client_id=? AND state IN ('open','expired')""",(state,client_id))
@@ -592,7 +637,7 @@ class PaymentsMixin:
     async def run_payment_checks(self):
         while True:
             await asyncio.sleep(20)
-            await self.notify_proxy_sales()
+            await self.reconcile_proxy_purchases()
             client=self.payment_client()
             if client:
                 rows=self.db.conn.execute("""SELECT * FROM payment_invoices
@@ -608,8 +653,57 @@ class PaymentsMixin:
                         if exc.status==429:
                             break
                         continue
+            await self.notify_proxy_sales()
             await self.notify_subscription_payments()
             await self.notify_flash_sales()
+
+    def proxy_waiting_totals(self):
+        rows = self.db.conn.execute("""SELECT p.user_id,p.proxy_bytes FROM proxy_fulfillments f
+            JOIN payment_invoices p USING(client_id) WHERE f.state='waiting' ORDER BY p.paid_at,p.rowid""")
+        debts = {}
+        total = count = 0
+        for uid, amount in rows:
+            if uid not in debts:
+                debts[uid] = self.db.proxy_debt(uid)
+            repaid = min(amount,debts[uid])
+            debts[uid] -= repaid
+            total += amount-repaid
+            count += 1
+        return total,count
+
+    async def reconcile_proxy_purchases(self):
+        if not self.db.conn.execute("SELECT 1 FROM proxy_fulfillments WHERE state='waiting' LIMIT 1").fetchone():
+            return
+        async with self.proxy_fulfillment_lock:
+            if self.db.personal_proxy_config()['member_id'] is not None:
+                return
+            try:
+                await verify_shared_proxy_inventory(self.api)
+                requested_at=now()
+                raw = shared_proxy_remaining(await self.api.call('GET','/v1/proxies/balance',retries=0))
+            except (ApiError,ValueError):
+                return
+            distinct = getattr(self,'cabinet_dispatch_allowed',lambda:True)
+            if not distinct():
+                return
+            with self.db._write_transaction():
+                capacity = self.db.verified_tokora_capacity(raw,requested_at)
+                free = max(0,capacity-self.db.outstanding_proxy_credit())
+                waiting = self.db.conn.execute("""SELECT p.client_id,p.user_id,p.proxy_bytes
+                    FROM proxy_fulfillments f JOIN payment_invoices p USING(client_id)
+                    WHERE f.state='waiting' ORDER BY p.paid_at,p.rowid LIMIT 50""").fetchall()
+                for client_id, uid, amount in waiting:
+                    repaid = min(amount,self.db.proxy_debt(uid))
+                    needed = amount-repaid
+                    if needed>free:
+                        break
+                    if repaid:
+                        self.db.conn.execute('UPDATE proxy_traffic_debts SET bytes=bytes-? WHERE user_id=?',(repaid,uid))
+                    if needed:
+                        self.db.grant_proxy_bytes(uid,needed)
+                    self.db.conn.execute("""UPDATE proxy_fulfillments SET state='active',allocated_bytes=?,repaid_bytes=?
+                        WHERE client_id=?""",(needed,repaid,client_id))
+                    free -= needed
 
     async def subscription_payment_message(self, row, *, interactive=False):
         client_id = row['client_id']
@@ -652,15 +746,112 @@ class PaymentsMixin:
         for row in rows:
             await self.subscription_payment_message(row)
 
-    async def shared_proxy_stock(self):
+    async def shared_proxy_stock(self, *, verified=False):
         try:
+            if verified:
+                await verify_shared_proxy_inventory(self.api)
+            requested_at=now()
             upstream=await self.api.call('GET','/v1/proxies/balance',retries=0)
-            capacity=shared_proxy_remaining(upstream)
+            raw=shared_proxy_remaining(upstream)
+            capacity=self.db.verified_tokora_capacity(raw,requested_at)
         except (ApiError,ValueError):
             capacity=None
         return capacity,self.db.outstanding_proxy_credit()
 
     async def notify_proxy_sales(self):
+        async with self.proxy_notice_lock:
+            await self.notify_proxy_fulfillments()
+            await self.notify_legacy_proxy_sales()
+
+    async def notify_proxy_fulfillments(self):
+        if not self.db.conn.execute("""SELECT 1 FROM proxy_fulfillments
+                WHERE member_notice<>state OR owner_notice<>state LIMIT 1""").fetchone():
+            return
+        capacity,reserved = await self.shared_proxy_stock(verified=True)
+        rows = self.db.conn.execute("""SELECT f.*,p.user_id,p.proxy_bytes,p.amount FROM proxy_fulfillments f
+            JOIN payment_invoices p USING(client_id) WHERE
+            f.member_notice<>f.state OR f.owner_notice<>f.state ORDER BY p.paid_at,p.rowid LIMIT 30""").fetchall()
+        waiting,count = self.proxy_waiting_totals()
+        free = None if capacity is None else max(0,capacity-reserved)
+        missing = None if capacity is None else max(0,reserved+waiting-capacity)
+        for row in rows:
+            state,cid,uid = row['state'],row['client_id'],row['user_id']
+            if state!=row['member_notice']:
+                title = {'waiting':'Оплата получена', 'active':'Трафик зачислен',
+                         'refund_requested':'Запрос на возврат принят','refunded':'Возврат отмечен владельцем'}[state]
+                body = self.proxy_purchase_text(row)
+                await self.deliver_proxy_notice(row,'member_notice',uid,title,body,self.proxy_purchase_controls(row))
+            if state!=row['owner_notice']:
+                always = self.db.conn.execute("SELECT value FROM metadata WHERE key='proxy_notify_all'").fetchone()
+                owner_needed = (state=='refund_requested' or (state=='waiting' and (missing is None or missing>0))
+                                or (state=='active' and always and always[0]=='1'))
+                if not owner_needed:
+                    self.db.conn.execute('UPDATE proxy_fulfillments SET owner_notice=? WHERE client_id=? AND state=?',(state,cid,state))
+                    continue
+                title = {'waiting':'Требуется пополнение','active':'Куплены обычные прокси',
+                         'refund_requested':'Запрос на возврат'}[state]
+                cabinet = getattr(self,'cabinet_name','')
+                location = f'Кабинет · {h(cabinet)}\n' if cabinet else ''
+                body = (f'<b>{title}</b>\n{location}Трафер · {h(self._member_label(uid))}\n'
+                        f'Оплачено · {format_proxy_bytes(row["proxy_bytes"])} · {h(row["amount"])} USDT')
+                route = getattr(self,'proxy_stock_route','')
+                actions = [[('Ожидающие покупки',route+':queue' if route else 'traffic:fulfill:0',None)]]
+                if state=='refund_requested':
+                    body+=f'\nСчёт · …{h(cid[-6:])}\nЗачисление остановлено. Верни оплату вручную и отметь возврат в списке.'
+                else:
+                    body+=f'\nСвободно · {format_proxy_bytes(free)}' if free is not None else '\nОстаток Tokora уточняется.'
+                    if missing:
+                        body+=f'\nТребуется докупить · {proxy_refill_amount(missing)}'
+                    if count:
+                        body+=f'\nОжидают подключения · {count}'
+                    actions.insert(0,[('Проверить пополнение',route+':check' if route else 'traffic:stock:check','primary')])
+                await self.deliver_proxy_notice(row,'owner_notice',self.cfg.owner_id,title,body,keyboard(*actions))
+
+    async def deliver_proxy_notice(self,row,column,uid,title,body,markup):
+        state,cid = row['state'],row['client_id']
+        outbox = getattr(self,'notification_outbox',None)
+        if outbox is not None:
+            outbox.enqueue(f'proxy-fulfillment:{cid}:{column}:{state}',uid,'access',title,
+                           text=soft_notice(body),markup=markup,workspace=self.notification_workspace)
+        else:
+            try:
+                await self.tg.send(uid,soft_notice(body),markup)
+            except TelegramError:
+                return
+        self.db.conn.execute(f'UPDATE proxy_fulfillments SET {column}=? WHERE client_id=? AND state=?',(state,cid,state))
+
+    def proxy_purchase_text(self,row):
+        state = row['state']
+        if state=='active':
+            amount = format_proxy_bytes(row['proxy_bytes'])
+            available = format_proxy_bytes(self.db.proxy_overview(row['user_id'])['credit'])
+            repaid = f'\nПогашен перерасход · {format_proxy_bytes(row["repaid_bytes"])}' if row['repaid_bytes'] else ''
+            title='Трафик зачислен' if row['allocated_bytes'] else 'Покупка пошла на погашение перерасхода'
+            return f'<b>{title}</b>\nКуплено · {amount}{repaid}\nДоступно · <b>{available}</b>'
+        if state=='refund_requested':
+            return '<b>Запрос на возврат принят.</b> Владелец получил заявку.'
+        if state=='refunded':
+            return '<b>Владелец подтвердил возврат.</b> Гигабайты по этому счёту больше не ожидают подключения.'
+        return ('<b>Оплата получена</b>\n'
+                f'Пакет под заказ · {format_proxy_bytes(row["proxy_bytes"])}\n'
+                'Сообщим, когда пополним запас и прокси станут доступны.')
+
+    def proxy_purchase_controls(self,row):
+        cid,state=row['client_id'],row['state']
+        workspace = getattr(self,'proxy_workspace_id','')
+        if state=='active' and self.db.proxy_overview(row['user_id'])['credit']:
+            route = f'ws:proxy-ready:{workspace}' if workspace else 'create'
+            return keyboard([('Новый заказ',route,'primary')],[('Мои прокси','proxies',None)])
+        return keyboard([('Запросить возврат',f'pay:proxy:refund:{cid}',None)] if state=='waiting' else [],
+                        [('Мои прокси','proxies',None)])
+
+    def pending_proxy_purchases(self,uid):
+        return self.db.conn.execute("""SELECT f.*,p.proxy_bytes,p.user_id
+            FROM proxy_fulfillments f JOIN payment_invoices p USING(client_id)
+            WHERE p.user_id=? AND f.state IN ('waiting','refund_requested')
+            ORDER BY p.paid_at,p.rowid""",(uid,)).fetchall()
+
+    async def notify_legacy_proxy_sales(self):
         invoices=self.db.conn.execute('''SELECT p.client_id,p.user_id,p.proxy_bytes,p.amount
             FROM proxy_sale_alerts a JOIN payment_invoices p ON p.client_id=a.client_id
             WHERE a.delivery_state='pending' AND a.retry_at<=? ORDER BY p.paid_at,p.client_id LIMIT 10''',(now(),)).fetchall()
@@ -708,6 +899,30 @@ class PaymentsMixin:
         proxy=product=='proxy'
         budget=product==FLASH_STORE_PRODUCT
         prefix=INVOICE_PREFIXES[product]
+        if budget and getattr(self,'flash_store_hidden',False) and not re.fullmatch(
+                r'pay:budget:(?:check|invoice):[A-Za-z0-9_-]{1,46}',action):
+            return await self.proxies(uid)
+        if proxy and (refund := re.fullmatch(r'pay:proxy:refund:([A-Za-z0-9_-]{1,46})',action)):
+            changed=self.db.conn.execute("""UPDATE proxy_fulfillments SET state='refund_requested'
+                WHERE client_id=? AND state='waiting' AND EXISTS (
+                    SELECT 1 FROM payment_invoices WHERE client_id=? AND user_id=? AND state='paid' AND testnet=0)""",
+                (refund[1],refund[1],uid)).rowcount
+            back=keyboard([('Ожидающие покупки','pay:proxy:waiting',None),('Мои прокси','proxies',None)])
+            if changed:
+                return await self.say(uid,'Запрос на возврат принят. Зачисление по этому счёту остановлено.',back)
+            return await self.say(uid,'Возврат доступен до зачисления пакета. Проверь статус покупки.',back)
+        if proxy and (match:=re.fullmatch(r'pay:proxy:waiting(?::([0-9]{1,6}))?',action)):
+            purchases=self.pending_proxy_purchases(uid)
+            page=min(int(match[1] or 0),max(0,(len(purchases)-1)//8))
+            visible=purchases[page*8:page*8+8]
+            rich,plain=screen('Ожидающие покупки',[
+                (format_proxy_bytes(row['proxy_bytes'])+' · №'+row['client_id'][-6:],
+                 'Оплачено · ждём пополнения' if row['state']=='waiting' else 'Запрошен возврат') for row in visible],
+                subtitle='' if purchases else 'Ожидающих покупок нет.')
+            rows=[[(f'Возврат · {format_proxy_bytes(row["proxy_bytes"])} · №{row["client_id"][-6:]}',
+                    f'pay:proxy:refund:{row["client_id"]}',None)] for row in visible if row['state']=='waiting']
+            return await self.tg.rich(uid,rich,plain,keyboard(*rows,pagination('pay:proxy:waiting:',page,len(purchases)>(page+1)*8),
+                [('Назад','proxies',None)]))
         if action==prefix:
             return await self.payment_screen(uid,product)
         if action.startswith('bill:'):
@@ -778,6 +993,14 @@ class PaymentsMixin:
                 if row['testnet']:
                     return await self.say(uid,'Тестовый платёж подтверждён.',keyboard([('↶ Назад',prefix,None)]))
                 if proxy:
+                    await self.reconcile_proxy_purchases()
+                    fulfillment = self.db.conn.execute("""SELECT f.*,p.proxy_bytes,p.user_id FROM proxy_fulfillments f
+                        JOIN payment_invoices p USING(client_id) WHERE f.client_id=?""",(row['client_id'],)).fetchone()
+                    if fulfillment:
+                        await self.say(uid,self.proxy_purchase_text(fulfillment),self.proxy_purchase_controls(fulfillment))
+                        self.db.conn.execute("""UPDATE proxy_fulfillments SET member_notice=state
+                            WHERE client_id=? AND state=?""",(row['client_id'],fulfillment['state']))
+                        return
                     return await self.proxy_traffic_member(uid,uid,credited=row['proxy_bytes'])
                 if budget:
                     return await self.flash_order_screen(uid,row['client_id'])
@@ -792,7 +1015,7 @@ class PaymentsMixin:
             if invoice and state=='active':
                 markup['inline_keyboard'].insert(0,[{'text':'Оплатить в USDT','url':invoice_link(invoice,testnet=client.testnet),'style':'success'}])
                 caption={
-                    'proxy':'Трафик зачислится после подтверждения оплаты.',
+                    'proxy':'После оплаты проверим запас. Если трафика не хватит, сообщим, когда пакет будет зачислен.',
                     FLASH_STORE_PRODUCT:'После оплаты начнём подготовку прокси и сообщим, когда они будут готовы.',
                     'subscription':'Доступ продлится после подтверждения оплаты.',
                 }[product]

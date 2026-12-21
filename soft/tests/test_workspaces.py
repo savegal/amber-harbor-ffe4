@@ -24,6 +24,20 @@ KEY_ONE = 'tk_test_first_key_12345'
 KEY_TWO = 'tk_test_second_key_12345'
 KEY_OTHER = 'tk_test_other_key_12345'
 
+class FundedTokora(FakeTokora):
+    async def call(self,method,path,**kwargs):
+        if path=='/v1/proxies':
+            return {'items':[],'ownOnly':False}
+        if path=='/v1/proxies/balance':
+            return {'hasPackage':True,'status':'ok','remainingBytes':10_000_000_000}
+        raise AssertionError((method,path))
+
+    async def accounts_for(self,ids):
+        rows=await super().accounts_for(ids)
+        for row in rows.values():
+            row['proxySource']='tokora'
+        return rows
+
 
 class Transport:
     def __init__(self):
@@ -135,7 +149,7 @@ def test_proxy_screen_can_open_only_the_members_own_personal_workspace():
             cabinet.api.clients={'personal':object()}
             cabinet.app.db.grant(7,30)
             cabinet.app.db.conn.execute('UPDATE personal_proxy_config SET member_id=7,uploads_enabled=1')
-            cabinet.app.proxies=AsyncMock()
+            cabinet.app.personal_proxy_screen=AsyncMock()
             for uid in (7,8):
                 await app.admission.request(uid,{'first_name':'Tester'})
                 await app.admission.decide(uid,'pending',True)
@@ -148,13 +162,13 @@ def test_proxy_screen_can_open_only_the_members_own_personal_workspace():
             await app.handle_chat_update(query(8,1,import_route))
             assert cabinet.app.db.draft(8) is None
             await app.handle_chat_update(query(7,1,route))
-            cabinet.app.proxies.assert_awaited_once_with(7)
-            assert app.registry.selected(7,99)==personal
+            cabinet.app.personal_proxy_screen.assert_awaited_once_with(7,listing=False,return_workspace='main')
+            assert app.registry.selected(7,99)=='main'
             assert app.registry.selected(8,99)=='main'
             app.registry.select(7,'main')
             await app.handle_chat_update(query(7,1,import_route))
             assert cabinet.app.db.draft(7)['mode']=='personal_proxy_upload'
-            assert app.registry.selected(7,99)==personal
+            assert app.registry.selected(7,99)=='main'
         finally:
             await app.close()
             app.db.close()
@@ -178,14 +192,14 @@ def test_proxy_import_rule_inherits_default_and_allows_per_member_exceptions():
                 await app.admission.decide(uid,'pending',True)
                 apps[uid]=(workspace,cabinet.app)
             await app.callback(7,{'id':'x','data':'ws:proxy-policy:on'})
-            assert not apps[7][1].personal_proxy_uploads_enabled(7)
+            assert apps[7][1].personal_proxy_uploads_enabled(7)
             await app.callback(99,{'id':'x','data':'ws:proxy-policy:on'})
             assert all(cabinet.personal_proxy_uploads_enabled(uid) for uid,(_,cabinet) in apps.items())
             await app.callback(99,{'id':'x','data':'ws:proxy-policy:7:deny'})
             await app.callback(99,{'id':'x','data':'ws:proxy-policy:members:0'})
             rows=app.tg.calls[-1][1]['reply_markup']['inline_keyboard']
             assert [row[0]['text'].removeprefix('◇ ') for row in rows[1:3]]==[
-                'Трафер 7 · Импорт выключен','Трафер 8 · Готово']
+                'Трафер 7 · Импорт выключен','Трафер 8 · Импорт доступен']
             assert [app.registry.callback_route(row[0]['callback_data'])[1] for row in rows[1:3]]==[
                 'ws:proxy-policy:7','ws:proxy-policy:8']
             await app.callback(99,{'id':'x','data':'ws:proxy-policy:members:0:issues'})
@@ -264,11 +278,11 @@ def test_owner_sets_up_personal_import_from_member_card_without_typing_ids():
             assert app.registry.selected(member,owner)==workspace
             await click(member,'ws:proxy-source:main')
             assert app.registry.selected(member,owner)=='main'
-            assert app.db.order_proxy_mode(member)=='shared'
+            assert app.db.order_proxy_mode(member)=='purchased'
 
             assert app.is_personal_proxy_upload_action('ws:proxy-import')
             await click(member,'ws:proxy-import')
-            assert app.registry.selected(member,owner)==workspace
+            assert app.registry.selected(member,owner)=='main'
             upload=cabinet.app.db.draft(member)
             assert upload['mode']=='personal_proxy_upload' and upload['data']['return_workspace']=='main'
             assert 'Куда загрузим' in app.tg.calls[-1][1]['rich_message']['html']
@@ -286,11 +300,14 @@ def test_owner_sets_up_personal_import_from_member_card_without_typing_ids():
 
 
 def test_proxy_source_selection_routes_new_orders_and_preserves_queued_source():
+    from test_personal_proxy_sales import PersonalProvider
     async def run():
         app=make_app()
         try:
             workspace=app.registry.create_workspace('Личные прокси')
             cabinet=app.open_cabinet(app.registry.workspace(workspace))
+            await app.admission.request(7,{'first_name':'Трафер'})
+            await app.admission.decide(7,'pending',True)
             app.registry.allow_member(workspace,7)
             cabinet.api.clients={'personal':object()}
             cabinet.app.db.grant(7,30)
@@ -303,6 +320,10 @@ def test_proxy_source_selection_routes_new_orders_and_preserves_queued_source():
             await app.callback(7,{'id':'proxy','data':'ws:proxy-source:main'})
             assert app.registry.proxy_source(7,'main')=='purchased'
             paid=app.db.queue_task(7,'Купленные прокси','fetch',{'assets':{'accountIds':['package-account']}})
+            cabinet.app.api=PersonalProvider()
+            await app.callback(7,{'id':'proxy','data':f'ws:proxy-source:{workspace}'})
+            assert app.registry.selected(7,99)=='main'
+            cabinet.app.api.only=True
             await app.callback(7,{'id':'proxy','data':f'ws:proxy-source:{workspace}'})
             assert app.registry.selected(7,99)==workspace
             assert app.registry.proxy_source(7,workspace)=='personal'
@@ -535,7 +556,7 @@ def test_stale_callback_and_cross_cabinet_route_are_rejected():
 
 @pytest.mark.parametrize('configured_limit, slots', [(None, 5), (2, 2), (7, 5)])
 def test_cabinets_fill_available_slots_independently(configured_limit, slots):
-    class Executor(FakeTokora):
+    class Executor(FundedTokora):
         async def start(self, payload):
             self.started.append(payload)
             result = {'id': f'job-{len(self.started)}', 'state': 'running'}
@@ -552,6 +573,7 @@ def test_cabinets_fill_available_slots_independently(configured_limit, slots):
                 cabinet.worker.tokora = Executor()
                 for user in range(7, 13):
                     cabinet.app.db.grant(user, 10)
+                    cabinet.app.db.grant_proxy_bytes(user,1_000_000_000)
                     cabinet.app.db.assign(user, f'account-{user}')
                     cabinet.app.db.queue_task(user, 'Сбор', 'fetch', {
                         'assets': {'accountIds': [f'account-{user}']},
@@ -675,8 +697,9 @@ def test_old_duplicate_registrations_wait_for_verification_before_launching(monk
             app.cabinets['main'].api.set_keys({'first': KEY_ONE})
             app.cabinets[other].api.set_keys({'second': KEY_TWO})
             for cabinet in app.cabinets.values():
-                cabinet.worker.tokora = FakeTokora()
+                cabinet.worker.tokora = FundedTokora()
                 cabinet.app.db.grant(7, 10)
+                cabinet.app.db.grant_proxy_bytes(7,1_000_000_000)
                 cabinet.app.db.assign(7, 'account-7')
                 cabinet.app.db.queue_task(7, 'Сбор', 'fetch', {'assets': {'accountIds': ['account-7']}})
 

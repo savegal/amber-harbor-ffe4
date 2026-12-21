@@ -257,7 +257,7 @@ def test_orders_accounts_and_admin_keep_the_same_actions_in_both_message_formats
                  ('tasks',99,{'tasks_active:0','adm:jobs:all:0','home'}),
                  ('accounts',7,{'acctimp:self','ac:list','home'}),
                  ('admin',99,{'adm:liveq:0','adm:section:billing','adm:section:accounts'}),
-                 ('adm:section:billing',99,{'bill:menu','flash:admin','admin'}),
+                 ('adm:section:billing',99,{'bill:menu','flash:usage:0','admin'}),
                  ('adm:section:accounts',99,{'ac:folders:0','proxies','admin'}),
                  ('pay',7,{'pay:invoice:'+invoice['client_id'],'pay:check:'+invoice['client_id'],'access'}))
         try:

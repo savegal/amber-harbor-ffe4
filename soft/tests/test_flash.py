@@ -378,7 +378,7 @@ def test_flash_order_notice_opens_the_right_workspace_for_owner_and_buyer():
             purchase_route=app.registry.pack_callback(workspace,'flash:mine:0')
             await app.handle_chat_update(query(7,3,f'ws:proxy-purchases:{workspace}'))
             await app.handle_chat_update(query(7,4,purchase_route))
-            assert [call.args for call in seller.flash_orders_screen.await_args_list]==[(7,0),(7,0)]
+            assert [call.args for call in seller.flash_orders_screen.await_args_list]==[(7,0)]
             assert app.registry.selected(7,99)=='main'
         finally:
             await app.close()

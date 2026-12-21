@@ -24,8 +24,7 @@ from .rich_ui import HOME_BACK, screen
 
 PROXY_MENU = 'proxies'
 FLASH_USAGE = ('Трафик Flash', 'flash:usage:0', None)
-FLASH_STORE = ('Продажа и выдача', 'flash:admin', None)
-OWNER_REPORTS = [FLASH_USAGE, FLASH_STORE]
+OWNER_REPORTS = [FLASH_USAGE]
 OWNER_TRAFFIC = [('Баланс кабинета','px:balance',None), ('Трафик команды','traffic:admin:0',None)]
 OWNER_TOOLS = [('↑ Импортировать','px:import','primary'), ('Личные прокси','pp:admin',None)]
 SELECTION_LIMIT = 50
@@ -233,6 +232,8 @@ async def ensure_proxies_unbound(api, inventory:dict[str,dict], ids:list[str])->
 
 class ProxyConsoleMixin(CabinetProxyUploadMixin):
     def proxy_store_controls(self, uid:int, *, purchase_source:str|None=None)->list[tuple[str,str,str|None]]:
+        if getattr(self,'flash_store_hidden',False):
+            return []
         controls=self.flash_shop_controls(uid)
         if not purchase_source:
             return controls
@@ -268,12 +269,19 @@ class ProxyConsoleMixin(CabinetProxyUploadMixin):
         available = [row for aid,row in accounts.items() if aid in assigned]
         mode = self.db.order_proxy_mode(uid)
         source = PROXY_SOURCE_LABELS.get(mode, 'Прокси кабинета')
-        rows = [('Для новых заказов', source), ('Назначено аккаунтов',number(len(assigned)))]
+        selected = getattr(self,'proxy_source_selected',lambda _uid:True)(uid)
+        strict = self.db.requires_paid_tokora(uid,mode)
+        rows = [('Для новых заказов' if selected else 'Просмотр', source), ('Назначено аккаунтов',number(len(assigned)))]
         workspace_aware=hasattr(self,'open_personal_import')
         if workspace_aware:
             rows.insert(1,('Кабинет',neutral_text(self.cabinet_name)))
         hints = []
-        if available:
+        if available and strict:
+            connected=sum(row.get('proxySource')=='tokora' for row in available)
+            rows.append(('С обычными прокси',f'{connected} из {len(assigned)}'))
+            if connected<len(available):
+                hints.append('Часть аккаунтов без обычных прокси. Попроси владельца проверить привязки.')
+        elif available:
             bound = sum(has_proxy_binding(row) for row in available)
             rows.append(('С привязкой прокси',number(bound)))
             if bound < len(available):
@@ -286,6 +294,8 @@ class ProxyConsoleMixin(CabinetProxyUploadMixin):
         allowance = free_proxy_allowance(stats,mode)
         credit = stats['credit']
         pending = self.pending_invoice(uid,'proxy')
+        purchases = self.pending_proxy_purchases(uid)
+        waiting = sum(row['proxy_bytes'] for row in purchases if row['state']=='waiting')
         can_buy = pending or (self.proxy_payment_available(uid) and self.payment_client())
         if allowance is None and mode == 'purchased':
             rows.append(('Трафик на месяц','Без лимита'))
@@ -293,21 +303,36 @@ class ProxyConsoleMixin(CabinetProxyUploadMixin):
             remaining = max(0,allowance-(stats['used']-stats['personal']))
             if allowance:
                 rows.append(('Остаток на месяц',f'{format_proxy_bytes(remaining)} из {format_proxy_bytes(allowance)}'))
-            if not remaining and not credit:
+            if waiting:
+                hints.append('Оплата получена. Сообщим, когда пакет станет доступен.')
+            elif not remaining and not credit and not purchases:
                 hints.append('Трафик закончился. ' + ('Открой счёт для пополнения.' if pending else
                     'Пополни трафик для новых заказов.' if can_buy else 'Обратись к владельцу для пополнения.'))
         if credit or can_buy or mode == 'purchased':
-            rows.append(('Купленный трафик',format_proxy_bytes(credit)))
+            rows.insert(1,('Доступно' if strict else 'Купленный трафик',format_proxy_bytes(credit)))
+        if strict:
+            rows.insert(2,('Расход за месяц',format_proxy_bytes(stats['used']-stats['personal'])))
+        if stats['debt']:
+            rows.append(('К погашению',format_proxy_bytes(stats['debt'])))
+        if waiting:
+            rows.append(('Ждёт зачисления',format_proxy_bytes(waiting)))
+        if any(row['state']=='refund_requested' for row in purchases):
+            rows.append(('Возврат','Заявка принята'))
         controls = []
-        if workspace_aware:
-            controls.append([('Выбрать источник','ws:proxy-source','primary')])
+        if purchases:
+            controls.append([('Ожидающие покупки','pay:proxy:waiting','primary')])
         if can_buy:
-            controls.append([('Открыть счёт за трафик' if pending else 'Трафик кабинета','pay:proxy',None)])
+            controls.append([('Открыть счёт за трафик' if pending else 'Купить обычные прокси','pay:proxy',None if purchases else 'success')])
+        if not selected:
+            hints.append('Покупка не меняет источник новых заказов.')
+            controls.append([('Использовать обычные',f'ws:proxy-source:{self.proxy_workspace_id}','primary')])
         personal = getattr(self,'proxy_workspace_for',lambda _uid,_mode:None)(uid,'personal')
         allowed = (self.proxy_upload_enabled_for(uid,personal) if personal and hasattr(self,'proxy_upload_enabled_for')
                    else getattr(self,'proxy_import_policy',lambda _uid:True)(uid))
-        if personal:
-            controls.append([('Личные прокси',f'ws:proxy:{personal}','primary')] +
+        if not selected:
+            controls.append([('↶ Мои прокси','ws:proxy-home',None)])
+        elif personal:
+            controls.append([('Свои прокси',f'ws:proxy:{personal}',None)] +
                             ([('↑ Добавить свои',f'ws:proxy-import:{personal}',None)] if allowed else []))
         elif hasattr(self,'open_personal_import'):
             controls.append([('↑ Добавить свои','ws:proxy-import',None)])
@@ -321,12 +346,12 @@ class ProxyConsoleMixin(CabinetProxyUploadMixin):
         if can_buy and any(label==FLASH_STORE_TITLE for label,_,_ in shop):
             hints.append('Пакет прокси добавляет свои подключения. Пополнение трафика действует в этом кабинете.')
         controls.append(shop)
-        controls.append([('▥ Расход','traffic:report',None),('Мои аккаунты','accounts',None)])
-        options = [('Источник прокси','ws:proxy-source',None)] if hasattr(self,'proxy_import_policy') and not workspace_aware else []
+        controls.append([('▥ Расход','traffic:report',None)]+([('Мои аккаунты','accounts',None)] if selected else []))
+        options = [('Выбрать источник','ws:proxy-source',None)] if selected and (workspace_aware or hasattr(self,'proxy_import_policy')) else []
         controls.append(options + [('↻ Обновить','proxies',None)])
         rich,plain = table_html('◈ Мои прокси',rows,'\n'.join(hints))
         navigation=[('↶ Назад','hub:back',None),('⌂ Главная','hub:main',None)] if self.cfg.hub_mode else [HOME_BACK]
-        await self.section_screen(uid,'proxies',rich,plain,keyboard(*controls,navigation))
+        await self.section_screen(uid,'proxies',rich,plain,keyboard(*controls,navigation if selected or self.cfg.hub_mode else []))
 
     async def _proxy_list(self, uid:int, status:str, page:int, selection:dict|None = None, *, mark='')->None:
         inventory = await proxy_inventory(self.api)

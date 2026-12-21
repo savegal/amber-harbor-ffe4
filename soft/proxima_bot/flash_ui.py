@@ -136,6 +136,8 @@ class FlashMixin:
         return dict(self.db.conn.execute('SELECT gb,amount FROM flash_prices ORDER BY gb'))
 
     def flash_sales_active(self, uid):
+        if getattr(self,'flash_store_hidden',False):
+            return False
         return (self.flash_config()['shop_enabled'] and self.flash_prices() and self.member_payable(uid)
                 and self.db.is_active(uid, self.cfg.owner_id))
 
@@ -181,6 +183,8 @@ class FlashMixin:
         return True
 
     def flash_shop_visible(self, uid):
+        if getattr(self,'flash_store_hidden',False):
+            return False
         if self.owner(uid) or not self.member_payable(uid):
             return False
         return bool(self.flash_sales_active(uid) and self.payment_client() or self.pending_invoice(uid, FLASH_STORE_PRODUCT)
@@ -210,6 +214,13 @@ class FlashMixin:
         if not self.owner(uid):
             return
         cfg = self.flash_config()
+        if getattr(self,'flash_store_hidden',False):
+            rich,plain=screen('Flash · расход и остатки',[
+                ('API','Подключён' if self.flash_client() else 'Нужен ключ')],subtitle=note)
+            return await self.tg.rich(uid,rich,plain,keyboard(
+                [('Расход и остатки Flash','flash:usage:0','primary')],
+                [('Заменить API-ключ' if cfg['api_key'] else 'Добавить API-ключ','flash:key',None)],
+                [('Назад','proxies',None)]))
         pending = self.db.conn.execute(f'SELECT count(*) FROM {FLASH_ORDERS} WHERE {WAITING_DELIVERY}').fetchone()[0]
         values = [
             ('API', 'Подключён' if self.flash_client() else 'Нужен ключ'),
@@ -517,8 +528,8 @@ class FlashMixin:
                              subtitle=f'Оплачено · {total}' if total else 'Оплаченных покупок пока нет.')
         await self.tg.rich(uid, rich, plain, keyboard(*buttons, pagination(prefix, page, (page+1)*PAGE_SIZE<total),
             [('↶ Flash', 'flash:admin', None)] if owner else
-            [('↶ Прокси', 'ws:proxy-home' if hasattr(self,'flash_shop_workspace') else 'proxies', None),
-             (FLASH_STORE_TITLE, 'pay:budget', None)]))
+            [('↶ Прокси', 'ws:proxy-home' if hasattr(self,'flash_shop_workspace') else 'proxies', None)]
+            + ([(FLASH_STORE_TITLE, 'pay:budget', None)] if not getattr(self,'flash_store_hidden',False) else [])))
 
     async def flash_order_screen(self, uid, client_id, *, note=''):
         order = self.flash_order(client_id)
@@ -552,7 +563,7 @@ class FlashMixin:
                 if balance_status:=self.flash_balance_status(usage):
                     values[0] = ('Статус',balance_status)
                 queued = usage and usage.status=='active' and bool(usage.queued)
-                if not owner and usage and usage.remaining==0 and not queued:
+                if not owner and not getattr(self,'flash_store_hidden',False) and usage and usage.remaining==0 and not queued:
                     buttons.append([('Выбрать новый пакет','pay:budget','primary')])
                 if order['plan_id'] and not queued:
                     buttons.append([('Проверить пополнение','flash:extendcheck:'+client_id,None)])
@@ -928,6 +939,10 @@ class FlashMixin:
 
     async def flash_callback(self, uid, action):
         owner = self.owner(uid)
+        if getattr(self,'flash_store_hidden',False) and action.startswith(('flash:toggle:','flash:product','flash:price')):
+            if owner:
+                return await self.flash_dashboard(uid)
+            return
         if match:=re.fullmatch(r'flash:(dest|destset):('+INVOICE_ID.pattern+r')(?::(main|[a-f0-9]{12}))?',action):
             if owner and (match[1]=='dest' or match[3]):
                 return await self.flash_destination(uid,match[2],match[3],apply=match[1]=='destset')

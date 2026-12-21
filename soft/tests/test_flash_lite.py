@@ -139,6 +139,7 @@ def test_purchase_delivers_only_in_buyers_isolated_workspace_after_health_check(
         ws = make_app()
         try:
             seller = ws.cabinets['main'].app
+            seller.flash_store_hidden = False
             seller.tg = FakeTG()
             seller.db.grant(7, 30)
             cid = await pay_for_budget_proxies(seller)
@@ -172,6 +173,7 @@ def test_purchase_delivers_only_in_buyers_isolated_workspace_after_health_check(
             target.api.clients = {'test':object()}
             ws.registry.allow_member(wid, 7)
             app = target.app
+            app.db.owned_proxies_only = False
             api = target.api = app.api = app.flash_lite.api = LiteProvider()
             target.api.clients = {'test':object()}
             ws.registry.confirm_distinct('main',wid)
@@ -274,6 +276,7 @@ def test_lite_checkout_waits_for_verified_private_pool_and_remembers_offer(monke
         ws = make_app()
         try:
             seller = ws.cabinets['main'].app
+            seller.flash_store_hidden = False
             seller.tg = FakeTG()
             seller.db.grant(7,30)
             await ws.admission.request(7, {'first_name':'Test'})
@@ -347,6 +350,7 @@ def test_prepared_invoice_is_recreated_only_for_its_original_workspace():
     async def run():
         ws = make_app()
         seller = ws.cabinets['main'].app
+        seller.flash_store_hidden = False
         rocket = FakeRocket()
 
         def workspace(name):

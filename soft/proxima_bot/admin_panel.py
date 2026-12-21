@@ -394,7 +394,7 @@ class AdminPanelMixin:
         elif section=='billing':
             rows=[[('Оплата и выручка','bill:menu','primary'),('Трафик команды','traffic:admin:0',None)],
                   [('Лимиты и продажа трафика','traffic:settings',None),('Общий запас','traffic:stock',None)],
-                  [('Flash · учёт и продажи','flash:admin',None),('♡ Boost Likes','pl:adm:dash',None)]]
+                  [('Flash · расход и остатки','flash:usage:0',None),('♡ Boost Likes','pl:adm:dash',None)]]
         else:
             rows=[[('Кабинет API','adm:api',None),('Диагностика API','admin_health',None)],
                   [('Кабинеты и ключи','ws:menu',None)] if getattr(self,'cabinet_name','') else [],

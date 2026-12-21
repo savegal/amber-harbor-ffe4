@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from .api import ApiError
 from .db import MAX_USER_ID
-from .payments import PROXY_PACKS, PaymentError, amount_text, money
+from .payments import TOKORA_PACKS, PaymentError, amount_text, money
 from .presentation import h, keyboard, pagination, state_label
 from .proxy_traffic import (GB, ProxySaleInventoryError, format_proxy_bytes, free_proxy_allowance, proxy_amount,
                             proxy_refill_amount, verify_shared_proxy_inventory)
@@ -19,6 +19,7 @@ REPORT_MONTHS = (
 METERING_NOTE = 'Здесь показан расход прокси по заказам Proxima. Остаток пакетов смотри в разделе «Прокси».'
 SOURCE_NOTE = 'Для каждого заказа показан общий расход трафика по всем прокси.'
 QUOTA_NOTE = 'Лимит действует на новые запуски. Уже начатые заказы могут его превысить. Очередь продолжится после пополнения, увеличения лимита или начала нового месяца.'
+PAID_NOTE = 'При нулевом балансе заказы приостанавливаются. Подтверждённый перерасход вычитается из следующей покупки.'
 
 
 def allowance_text(value):
@@ -73,7 +74,9 @@ class ProxyTrafficMixin:
             values.append(('Замеры «не менее»', minimum))
         if missing:
             values.append(('Заказы без замера', missing))
-        note = 'Только трафик заказов, запущенных через бота.'
+        selected = getattr(self,'proxy_source_selected',lambda _uid:True)(uid)
+        note = ('Это расход по заказам. Остаток своих прокси смотри у поставщика.'
+                if self.db.proxy_mode_for(uid)=='personal' else 'Только трафик заказов, запущенных через бота.')
         if not exact and not minimum and not stats['used']:
             note += ' Замеров за этот месяц нет: фактический расход неизвестен.'
         elif minimum or missing:
@@ -85,7 +88,7 @@ class ProxyTrafficMixin:
             [('Этот месяц','traffic:report',None if previous else 'primary'),
              ('Прошлый месяц','traffic:report:prev','primary' if previous else None)],
             [('Расход по заказам',f'traffic:report:orders:0:{period}:date',None)] if any(coverage) else [],
-            [('↶ Отчёты','tools',None)]))
+            [('↶ Прокси','proxies',None)]+([('Отчёты','tools',None)] if selected else [])))
 
     async def proxy_traffic_member(self, uid, target, *, credited=None, previous=False):
         if not self.can_view_proxy_traffic(uid,target):
@@ -97,6 +100,7 @@ class ProxyTrafficMixin:
         used=metered_amount(stats['used'],coverage)
         orders_paid, gross, net = self.proxy_month_sales(month,target)
         personal = self.db.proxy_mode_for(target)=='personal'
+        strict = self.db.requires_paid_tokora(target,self.db.proxy_mode_for(target))
         allowance = None if self.owner(target) or personal else free_proxy_allowance(stats,self.db.order_proxy_mode(target))
         remaining = max(0, allowance-(stats['used']-stats['personal'])) if allowance is not None else None
         title = f'Расход прокси · {self._member_label(target)}' if uid != target else 'Расход прокси'
@@ -112,21 +116,29 @@ class ProxyTrafficMixin:
                 [('Расход по заказам',f'traffic:orders:{target}:0:prev',None)],
                 [('Этот месяц',f'traffic:member:{target}' if owner else 'traffic',None),
                  ('↶ Трафик команды','traffic:previous:0',None) if owner else ('↶ Прокси','proxies',None)]))
-        values = [('Месяц',month),('Подтверждённый расход',used),
-                  ('Бесплатно в месяц',allowance_text(allowance)),('Оплаченный остаток',format_proxy_bytes(stats['credit'])),
-                  ('Списано из пакетов',format_proxy_bytes(stats['paid'])),('Оплачено за месяц',amount_text(gross)+' USDT')]
+        values = [('Месяц',month),('Подтверждённый расход',used)]
         if personal:
-            values = values[:2]+[('Источник','Личные прокси')]
-        elif stats['personal']:
-            values.insert(2,('Через личные прокси',format_proxy_bytes(stats['personal'])))
-        if remaining is not None:
-            values.insert(3,('Остаток по лимиту',format_proxy_bytes(remaining)))
+            values.append(('Источник','Личные прокси'))
+        else:
+            if stats['personal']:
+                values.append(('Через личные прокси',format_proxy_bytes(stats['personal'])))
+            if not strict:
+                values.append(('Бесплатно в месяц',allowance_text(allowance)))
+                if remaining is not None:
+                    values.append(('Остаток по лимиту',format_proxy_bytes(remaining)))
+            values.extend([('Оплаченный остаток',format_proxy_bytes(stats['credit'])),
+                           ('Списано из пакетов',format_proxy_bytes(stats['paid'])),('Оплачено за месяц',amount_text(gross)+' USDT')])
         if stats['excess']:
             values.append(('Расход сверх лимита и пакетов',format_proxy_bytes(stats['excess'])))
+        if stats['debt']:
+            values.append(('Перерасход к погашению',format_proxy_bytes(stats['debt'])))
         if any(coverage):
             values.append(('Точность замеров',metering_summary(coverage)))
         subtitle = f'Пополнение зачислено · {format_proxy_bytes(credited)}' if credited else ''
-        if allowance is not None and not remaining and not stats['credit']:
+        purchases=self.pending_proxy_purchases(target)
+        if any(row['state']=='waiting' for row in purchases):
+            subtitle='Оплата получена. Пакет ждёт пополнения общего запаса.'
+        elif allowance is not None and not remaining and not stats['credit'] and not purchases:
             subtitle = (subtitle+'\n' if subtitle else '')+'Лимит исчерпан. Новые заказы ждут доступного трафика.'
         shop = self.proxy_store_controls(uid) if personal and not owner else []
         notes = ['В отчёте учтены замеры по заказам. Остаток каждого пакета виден в «Мои покупки».'
@@ -134,18 +146,23 @@ class ProxyTrafficMixin:
         if owner and any(coverage):
             notes.append(SOURCE_NOTE)
         if allowance is not None:
-            notes.append(QUOTA_NOTE)
+            notes.append(PAID_NOTE if strict else QUOTA_NOTE)
         rich,plain = screen(title,values,subtitle=subtitle,caption=' '.join(notes))
         rows = [[('Расход по заказам',f'traffic:orders:{target}:0:month',None),
                  ('Прошлый месяц',f'traffic:prev_member:{target}' if owner else 'traffic:mine:previous',None)]]
         if owner and uid != target:
-            edit=('Личные прокси','pp:admin',None) if personal else ('Бесплатный доступ',f'traffic:limit:{target}','primary')
-            rows.append([edit,('Карточка трафера',f'adm:u:{target}',None)])
+            rows.append([('Карточка трафера',f'adm:u:{target}',None)])
+            if personal:
+                rows[-1].insert(0,('Свои прокси','pp:admin',None))
+            elif not getattr(self.db,'paid_tokora_only',False):
+                rows[-1].insert(0,('Бесплатный доступ',f'traffic:limit:{target}','primary'))
         if not owner and (self.pending_invoice(uid,'proxy') or (allowance is not None and
                 self.proxy_payment_available(uid) and self.payment_client())):
             rows.insert(0,[('Пополнить трафик','pay:proxy','success')])
         if personal and not owner:
             rows.append(shop)
+        if not owner and purchases:
+            rows.insert(0,[('Ожидающие покупки','pay:proxy:waiting','primary')])
         rows.append([('↶ Трафик команды','traffic:admin:0',None) if owner else ('↶ Прокси','proxies',None)])
         await self.tg.rich(uid,rich,plain,keyboard(*rows))
 
@@ -173,8 +190,8 @@ class ProxyTrafficMixin:
             values.append((f'{index}. '+order['display_name'][:48],volume+
                            (' · личные' if order['proxy_mode']=='personal' else '')))
             action=('adm:job:' if self.owner(uid) else 'task:')+order['task_id']
-            if from_reports:
-                action=route(page).replace('traffic:report:orders:',f'traffic:report:task:{order["task_id"]}:',1)
+            if from_reports or (not self.owner(uid) and not getattr(self,'proxy_source_selected',lambda _uid:True)(uid)):
+                action=f'traffic:report:task:{order["task_id"]}:{page}:{period}:{"usage" if largest else "date"}'
             rows.append([(f'Открыть {index} · {state_label(order["state"])} · {volume}',action,None)])
         subtitle=month or 'Всё время'
         if from_reports and month:
@@ -229,19 +246,52 @@ class ProxyTrafficMixin:
     async def proxy_stock_screen(self, uid):
         if not self.owner(uid):
             return
+        blocker=''
+        try:
+            await verify_shared_proxy_inventory(self.api)
+        except ProxySaleInventoryError as exc:
+            blocker=str(exc)
+            if exc.personal_rows:
+                blocker+=f' Личных записей · {exc.personal_rows}. Для продажи нужен отдельный кабинет без них.'
+        except ApiError:
+            blocker='Не удалось проверить режим кабинета. Проверь ключ и права доступа.'
+        if not blocker and not getattr(self,'cabinet_dispatch_allowed',lambda:True)():
+            blocker='Не удалось подтвердить, что ключи подключены к разным кабинетам. Проверь подключение.'
         capacity,committed=await self.shared_proxy_stock()
-        values=[('Доступно в общем пакете',format_proxy_bytes(capacity)),
-                ('Оплаченные остатки траферов',format_proxy_bytes(committed))]
-        if capacity is not None:
-            if capacity<committed:
-                values.append(('Минимум к пополнению',proxy_refill_amount(committed-capacity)))
+        waiting,count=self.proxy_waiting_totals()
+        values=[('Запас с учётом недавнего расхода',format_proxy_bytes(capacity)),
+                ('Выдано траферам',format_proxy_bytes(committed)),
+                ('Ожидающие покупки',f'{count} · {format_proxy_bytes(waiting)}')]
+        if blocker:
+            values.insert(0,('Выдача','Заблокирована'))
+        elif capacity is not None:
+            if capacity<committed+waiting:
+                values.append(('Минимум к пополнению',proxy_refill_amount(committed+waiting-capacity)))
             else:
-                values.append(('Свободно сверх оплаченного',format_proxy_bytes(capacity-committed)))
-        subtitle='Требуется пополнение' if capacity is not None and capacity<committed else ''
-        rich,plain=screen('Общий запас прокси',values,subtitle=subtitle,
+                values.append(('Свободно сверх оплаченного',format_proxy_bytes(capacity-committed-waiting)))
+        subtitle=('Не удалось подтвердить запас и режим кабинета.' if capacity is None else
+                  'Требуется пополнение' if capacity<committed+waiting else '')
+        rich,plain=screen('Общий запас прокси',values,subtitle=blocker or subtitle,
             caption='Оплаченные остатки включают пакеты, которые траферы ещё не израсходовали.')
-        await self.tg.rich(uid,rich,plain,keyboard([('Обновить','traffic:stock','primary')],
+        await self.tg.rich(uid,rich,plain,keyboard([('Проверить пополнение','traffic:stock:check','primary')],
+              [('Ожидающие покупки','traffic:fulfill:0',None)],
               [('↶ Трафик команды','traffic:admin:0',None)]))
+
+    async def proxy_fulfillment_screen(self, uid, page):
+        rows = self.db.conn.execute("""SELECT f.client_id,f.state,p.user_id,p.proxy_bytes,p.amount
+            FROM proxy_fulfillments f JOIN payment_invoices p USING(client_id)
+            WHERE f.state IN ('waiting','refund_requested') ORDER BY p.paid_at,p.rowid LIMIT 9 OFFSET ?""",(page*8,)).fetchall()
+        values = []
+        buttons = []
+        for row in rows[:8]:
+            label = self._member_label(row['user_id'])
+            values.append((label,format_proxy_bytes(row['proxy_bytes']) + ' · ' +
+                           ('Запрошен возврат' if row['state']=='refund_requested' else 'Ждёт пополнения')))
+            if row['state']=='refund_requested':
+                buttons.append([(f'Возврат · {label[:24]} · №{row["client_id"][-6:]}',f'traffic:refund:{row["client_id"]}',None)])
+        rich,plain = screen('Ожидающие покупки',values,subtitle='' if rows else 'Заявок нет.')
+        await self.tg.rich(uid,rich,plain,keyboard(*buttons,pagination('traffic:fulfill:',page,len(rows)>8),
+            [('Проверить пополнение','traffic:stock:check','primary'),('Назад','traffic:stock',None)]))
 
     async def proxy_traffic_settings(self, uid):
         if not self.owner(uid):
@@ -254,13 +304,18 @@ class ProxyTrafficMixin:
             return await self.personal_proxy_admin(uid)
         enabled = bool(cfg['sales_enabled'])
         prices=self.proxy_pack_prices()
-        values = [('Лимит по умолчанию',allowance_text(cfg['default_limit'])),
+        strict = getattr(self.db,'paid_tokora_only',False)
+        notify = self.db.conn.execute("SELECT value FROM metadata WHERE key='proxy_notify_all'").fetchone()
+        always = bool(notify and notify[0]=='1')
+        values = [('Лимит по умолчанию','Только купленные ГБ' if strict else allowance_text(cfg['default_limit'])),
                   ('Цена за 1 ГБ',cfg['price_gb']+' USDT' if cfg['price_gb'] else 'Не задана'),
                   ('Продажа пакетов','Включена' if enabled else 'Выключена')]
-        rich,plain = screen('Лимиты и цены',values,caption='Пакеты пополняют баланс трафера внутри бота. Общий пакет прокси пополняется отдельно. '+QUOTA_NOTE)
+        rich,plain = screen('Лимиты и цены',values,caption='Общий пакет прокси пополняется отдельно. '+(PAID_NOTE if strict else QUOTA_NOTE))
         await self.tg.rich(uid,rich,plain,keyboard(
-            [('Лимит по умолчанию','traffic:limit:default','primary'),('Цена за 1 ГБ','traffic:price',None)],
-            *[[(f'{gb} ГБ · {prices[gb]} USDT' if gb in prices else f'{gb} ГБ · скрыт',f'traffic:pack:{gb}',None)] for gb in PROXY_PACKS],
+            [('Лимит по умолчанию','traffic:limit:default','primary')] if not strict else [],
+            [('Цена за 1 ГБ','traffic:price',None)],
+            *[[(f'{gb} ГБ · {prices[gb]} USDT' if gb in prices else f'{gb} ГБ · скрыт',f'traffic:pack:{gb}',None)] for gb in TOKORA_PACKS],
+            [('Уведомлять при дефиците' if always else 'Уведомлять о каждой покупке',f'traffic:notify:{int(not always)}',None)],
             [('Выключить продажу' if enabled else 'Включить продажу',f'traffic:sales:{int(not enabled)}',None)],
             [('↶ Трафик команды','traffic:admin:0',None)]))
 
@@ -328,8 +383,34 @@ class ProxyTrafficMixin:
             return
         if action == 'traffic:settings':
             return await self.proxy_traffic_settings(uid)
+        if action == 'traffic:stock:check':
+            await self.reconcile_proxy_purchases()
+            await self.notify_proxy_sales()
+            return await self.proxy_stock_screen(uid)
         if action == 'traffic:stock':
             return await self.proxy_stock_screen(uid)
+        if action in ('traffic:notify:0','traffic:notify:1'):
+            self.db.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('proxy_notify_all',?)",(action[-1],))
+            return await self.proxy_traffic_settings(uid)
+        if match := re.fullmatch(r'traffic:fulfill:([0-9]{1,6})',action):
+            return await self.proxy_fulfillment_screen(uid,int(match[1]))
+        if match := re.fullmatch(r'traffic:(refund|refunded):(px_[0-9a-f]{32})',action):
+            cid=match[2]
+            row=self.db.conn.execute("""SELECT p.user_id,p.amount,p.paid_at FROM proxy_fulfillments f
+                JOIN payment_invoices p USING(client_id) WHERE f.client_id=? AND f.state='refund_requested'""",(cid,)).fetchone()
+            if not row:
+                return await self.proxy_fulfillment_screen(uid,0)
+            if match[1]=='refunded':
+                changed=self.db.conn.execute("""UPDATE proxy_fulfillments SET state='refunded'
+                    WHERE client_id=? AND state='refund_requested'""",(cid,)).rowcount
+                if changed:
+                    self.db.log(uid,'tokora_refund_confirmed',cid)
+                return await self.proxy_fulfillment_screen(uid,0)
+            rich,plain=screen('Возврат за обычные прокси',[
+                ('Покупатель',self._member_label(row['user_id'])),('Оплачено',row['amount']+' USDT'),('Счёт',cid)],
+                caption='Оформи возврат отдельно и отметь его здесь после фактического перевода.')
+            return await self.tg.rich(uid,rich,plain,keyboard(
+                [('Возврат уже отправлен',f'traffic:refunded:{cid}','danger')],[('Назад','traffic:fulfill:0',None)]))
         if self.db.personal_proxy_config()['member_id']:
             return await self.personal_proxy_admin(uid)
         back = keyboard([('↶ Лимиты и цены','traffic:settings',None)])
@@ -372,11 +453,13 @@ class ProxyTrafficMixin:
             self.db.save_draft(uid,'traffic_setting','price',{})
             return await self.say(uid,'Введи цену за 1 ГБ в USDT, например 1,50. Ноль убирает базовую цену. '
                                   'Пакеты со своей ценой останутся доступны.',back)
-        if match := re.fullmatch(r'traffic:pack:(1|5|10)',action):
+        if match := re.fullmatch(r'traffic:pack:(1|3|5|10|15)',action):
             self.db.save_draft(uid,'traffic_setting','pack',{'gb':int(match[1])})
             return await self.say(uid,f'Введи цену за пакет {match[1]} ГБ в USDT. Ноль скрывает пакет. '
                                   'Введи «общая», чтобы считать цену по ГБ.',back)
         if match := re.fullmatch(r'traffic:limit:(default|[1-9][0-9]{0,18})(?::(unlimited|paid|default))?',action):
+            if getattr(self.db,'paid_tokora_only',False):
+                return await self.proxy_traffic_settings(uid)
             target = None if match[1]=='default' else int(match[1])
             if target is not None and (target > MAX_USER_ID or self.owner(target) or not self.db.user(target)):
                 return
@@ -405,7 +488,7 @@ class ProxyTrafficMixin:
                 self.db.log(uid,'proxy_price',amount_text(amount))
             elif draft['step']=='pack':
                 gb=draft['data'].get('gb')
-                if gb not in PROXY_PACKS:
+                if gb not in TOKORA_PACKS:
                     return await self.proxy_traffic_settings(uid)
                 if text=='общая':
                     self.db.conn.execute('DELETE FROM proxy_pack_prices WHERE gb=?',(gb,))

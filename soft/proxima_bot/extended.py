@@ -2240,7 +2240,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             rows.append([('Мой трафик','traffic','primary')])
         if state=='paused' and t.get('error_code')==PROXY_BUDGET_HOLD:
             rows.append([('Трафик кабинета','traffic','primary')])
-        if state=='queued' and t.get('error_code')=='personal_proxy_required':
+        if state in ('queued','paused') and t.get('error_code')=='personal_proxy_required':
             rows.append([('Проверить личные прокси','pp:mine','primary')])
         if state in ('queued', 'paused') and t.get('error_code') in (LITE_EXHAUSTED, LITE_FAILED):
             rows.append([('Проверить и выбрать замену','pp:lite-replace','primary')])

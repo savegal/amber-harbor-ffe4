@@ -1,6 +1,7 @@
 import json
 from collections import Counter
 from heapq import heapify, heappop, heappush
+from hashlib import sha256
 import re
 import time
 from datetime import datetime
@@ -17,11 +18,12 @@ GB = 1_000_000_000
 MAX_BYTES = (1 << 63) - 1
 PROXY_LIST = '/v1/proxies'
 PROXY_BALANCE_PATH = '/v1/proxies/balance'
+TOKORA_STOCK_DELAY = 35
 PROXY_CHECK = '/v1/proxies/check'
 ACCOUNT_CHECK = '/v1/accounts/check'
 BIND_BATCH = 50
 BIND_PROGRESS_BATCH = 10
-PROXY_SOURCE_LABELS = {'personal':'Личные прокси','purchased':'Трафик из пакетов'}
+PROXY_SOURCE_LABELS = {'personal':'Свои прокси','purchased':'Обычные прокси'}
 LITE_CHECKING = 'personal_proxy_checking'
 LITE_EXHAUSTED = 'personal_proxy_exhausted'
 LITE_FAILED = 'personal_proxy_replacement'
@@ -133,14 +135,32 @@ async def verify_shared_proxy_inventory(api):
         raise ProxySaleInventoryError('Не удалось подтвердить состав прокси кабинета.')
     personal_rows=sum(bool(row.get('address') or row.get('hasCredentials')) for row in rows)
     if personal_rows:
-        raise ProxySaleInventoryError('В кабинете есть прокси, добавленные вручную.',personal_rows)
+        reason='В кабинете есть прокси, добавленные вручную.'
+        if type(inventory.get('ownOnly')) is not bool:
+            reason+=' Tokora также не подтвердила режим кабинета (ownOnly).'
+        raise ProxySaleInventoryError(reason,personal_rows)
     if inventory.get('ownOnly') is True:
         raise ProxySaleInventoryError('Для кабинета включён режим работы только со своими прокси.')
     if inventory.get('ownOnly') is not False:
         raise ProxySaleInventoryError('API не подтвердил режим работы с пакетными прокси.')
 
 
-async def personal_proxy_inventory(api, *, require_only=True):
+async def verify_tokora_accounts(api, ids, *, accounts=None):
+    await verify_shared_proxy_inventory(api)
+    if not shared_proxy_remaining(await api.call('GET', PROXY_BALANCE_PATH, retries=0)):
+        return 'shared_proxy_stock_empty'
+    if accounts is None:
+        accounts = await api.accounts_for(ids) if ids else {}
+    if (not ids or set(accounts) != set(ids)
+            or any(row.get('accountId') != aid or row.get('proxySource') != 'tokora'
+                   for aid, row in accounts.items())):
+        return 'purchased_proxy_required'
+    return ''
+
+
+async def personal_proxy_inventory(api, *, require_only=True, require_idle=False):
+    if require_idle:
+        require_check_idle(await api.call('GET',PROXY_CHECK,retries=0),'прокси')
     inventory = await api.call('GET','/v1/proxies',retries=0)
     balance = await api.call('GET','/v1/proxies/balance',retries=0)
     shared_proxy_remaining(balance)
@@ -186,6 +206,37 @@ async def ensure_proxy_workspace_idle(api, *, include_proxy_check:bool=True, pau
 
 def personal_account_has_proxy(account):
     return has_proxy_binding(account) or bool(account.get('proxySource') not in (None,'','none'))
+
+
+def personal_binding_ready(account, ready_ids):
+    pid=account.get('proxyId')
+    return (isinstance(pid,str) and pid in ready_ids
+            and account.get('proxySource') in (None,'own','personal'))
+
+
+async def member_account_proxies(api,db,uid,ids=()):
+    """Account imports and session checks can use a proxy before a task exists."""
+    if not getattr(db,'owned_proxies_only',False) and not getattr(db,'paid_tokora_only',False):
+        return (),{}
+    mode=db.proxy_mode_for(uid)
+    if not db.proxy_can_launch(uid,db.owner_id,mode):
+        raise ValueError('Нет доступного трафика. Открой «Прокси» и проверь баланс или выбери свои прокси.')
+    if mode=='shared':
+        await verify_shared_proxy_inventory(api)
+        if not shared_proxy_remaining(await api.call('GET',PROXY_BALANCE_PATH,retries=0)):
+            raise ValueError('Общий запас закончился. Дождись пополнения кабинета.')
+        ready=()
+    else:
+        rows,_=await personal_proxy_inventory(api,require_idle=True)
+        ready=sorted(pid for pid,row in db.owned_personal_proxies(uid,rows).items() if proxy_row_status(row)=='valid')
+        if not ready:
+            raise ValueError('Сначала добавь и проверь свои прокси.')
+    accounts=await api.accounts_for(list(ids)) if ids else {}
+    if set(accounts)!=set(ids) or any(db.account_assignee(aid)!=uid or row.get('accountId')!=aid or
+            (not personal_binding_ready(row,ready) if ready else row.get('proxySource')!='tokora')
+            for aid,row in accounts.items()):
+        raise ValueError('Проверь привязки аккаунтов в разделе «Прокси».')
+    return ready,accounts
 
 
 async def assign_personal_proxies(api,db,uid,inventory,allowed,*,protected=(),on_bound=None,limit=BIND_BATCH,
@@ -246,7 +297,7 @@ async def assign_personal_proxies(api,db,uid,inventory,allowed,*,protected=(),on
                     failed_ids.update(ids[position:])
                 break
             row={}
-        if row.get('accountId')==aid and row.get('proxyId')==pid:
+        if row.get('accountId')==aid and personal_binding_ready(row,{pid}):
             bound+=1
             if on_bound:
                 on_bound(aid,pid)
@@ -274,6 +325,12 @@ class ProxyTrafficStore:
             CREATE TABLE IF NOT EXISTS proxy_traffic_wallets (
                 user_id INTEGER PRIMARY KEY, balance INTEGER NOT NULL DEFAULT 0 CHECK(balance>=0)
             );
+            CREATE TABLE IF NOT EXISTS proxy_traffic_debts (
+                user_id INTEGER PRIMARY KEY, bytes INTEGER NOT NULL CHECK(bytes>=0)
+            );
+            CREATE TABLE IF NOT EXISTS tokora_stock_usage (
+                observed_at INTEGER PRIMARY KEY, bytes INTEGER NOT NULL CHECK(bytes>=0)
+            );
             CREATE TABLE IF NOT EXISTS proxy_task_usage (
                 task_id TEXT PRIMARY KEY REFERENCES tasks(task_id), bytes INTEGER NOT NULL,
                 exact INTEGER NOT NULL
@@ -294,6 +351,9 @@ class ProxyTrafficStore:
             CREATE TABLE IF NOT EXISTS personal_proxy_imports (
                 id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL,
                 received INTEGER NOT NULL, added INTEGER NOT NULL, duplicates INTEGER NOT NULL, invalid INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS personal_proxy_lines (
+                proxy_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, identity TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS ix_personal_proxy_imports_member ON personal_proxy_imports(user_id,id);
             CREATE TABLE IF NOT EXISTS flash_lite_imports (
@@ -397,9 +457,39 @@ class ProxyTrafficStore:
 
     def order_proxy_mode(self,user_id):
         mode=self.proxy_mode_for(user_id)
-        if mode=='shared' and getattr(self,'uses_proxy_packages',lambda _uid:False)(user_id):
+        if mode=='shared' and (self.requires_paid_tokora(user_id, mode)
+                              or getattr(self,'uses_proxy_packages',lambda _uid:False)(user_id)):
             return 'purchased'
         return mode
+
+    def requires_paid_tokora(self, uid, mode):
+        return (mode in ('shared','purchased') and uid != getattr(self,'owner_id',None)
+                and getattr(self,'paid_tokora_only',False))
+
+    def proxy_debt(self, uid):
+        row = self.conn.execute('SELECT bytes FROM proxy_traffic_debts WHERE user_id=?',(uid,)).fetchone()
+        return row[0] if row else 0
+
+    def verified_tokora_capacity(self, amount, requested_at):
+        # The provider refreshes the cabinet balance every 30s. A task debit may
+        # arrive earlier. Reserve those bytes for a full refresh window, even if
+        # an earlier decrease in the cabinet balance could explain some of them.
+        recent = self.conn.execute('SELECT COALESCE(SUM(bytes),0) FROM tokora_stock_usage WHERE observed_at>=?',
+                                   (requested_at-TOKORA_STOCK_DELAY,)).fetchone()[0]
+        return max(0,amount-recent)
+
+    @staticmethod
+    def personal_line_identity(row):
+        # Tokora masks credentials. Retain only a hash of its stable row identity.
+        value = (proxy_endpoint(row.get('address')), row.get('createdAt'))
+        return sha256(repr(value).encode()).hexdigest()
+
+    def owned_personal_proxies(self, uid, rows):
+        if not getattr(self,'owned_proxies_only',False):
+            return rows
+        owned = dict(self.conn.execute('SELECT proxy_id,identity FROM personal_proxy_lines WHERE user_id=?',(uid,)))
+        return {pid:row for pid,row in rows.items()
+                if pid in owned and owned[pid] == self.personal_line_identity(row)}
 
     def outstanding_proxy_credit(self):
         return self.conn.execute('SELECT COALESCE(SUM(balance),0) FROM proxy_traffic_wallets').fetchone()[0]
@@ -438,7 +528,11 @@ class ProxyTrafficStore:
             LEFT JOIN proxy_traffic_wallets w ON w.user_id=?
             LEFT JOIN proxy_monthly_usage u ON u.user_id=? AND u.month=? WHERE c.id=1''',
             (user_id, user_id, user_id, month or self.proxy_month())).fetchone()
-        return dict(row)
+        stats = dict(row)
+        stats['debt'] = self.proxy_debt(user_id)
+        if self.requires_paid_tokora(user_id,self.proxy_mode_for(user_id)):
+            stats.update(allowance=0,default_configured=1)
+        return stats
 
     def proxy_can_launch(self, user_id, owner_id, mode=None):
         configured = self.proxy_mode_for(user_id)
@@ -492,12 +586,20 @@ class ProxyTrafficStore:
         self.conn.execute('''INSERT INTO proxy_task_usage_monthly VALUES (?,?,?)
             ON CONFLICT(month,task_id) DO UPDATE SET bytes=bytes+excluded.bytes''', (month, task_id, delta))
         stats = self.proxy_overview(user_id, month)
+        if mode in ('shared','purchased'):
+            recorded_at=int(time.time())
+            self.conn.execute('DELETE FROM tokora_stock_usage WHERE observed_at<?',(recorded_at-300,))
+            self.conn.execute('''INSERT INTO tokora_stock_usage VALUES (?,?)
+                ON CONFLICT(observed_at) DO UPDATE SET bytes=bytes+excluded.bytes''',(recorded_at,delta))
         allowance = (free_proxy_allowance(stats,mode) if user_id != getattr(self,'owner_id',None)
                      and mode in ('shared','purchased') else None)
         billable = max(0, delta - max(0, allowance - (stats['used']-stats['personal']))) if allowance is not None else 0
         paid = min(billable, stats['credit'])
         if paid:
             self.conn.execute('UPDATE proxy_traffic_wallets SET balance=balance-? WHERE user_id=?', (paid, user_id))
+        if billable > paid:
+            self.conn.execute('''INSERT INTO proxy_traffic_debts VALUES (?,?)
+                ON CONFLICT(user_id) DO UPDATE SET bytes=bytes+excluded.bytes''',(user_id,billable-paid))
         self.conn.execute('''INSERT INTO proxy_monthly_usage(month,user_id,bytes,paid_bytes,excess_bytes,personal_bytes)
             VALUES (?,?,?,?,?,?)
             ON CONFLICT(month,user_id) DO UPDATE SET bytes=bytes+excluded.bytes,

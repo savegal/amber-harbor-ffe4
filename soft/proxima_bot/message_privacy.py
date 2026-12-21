@@ -4,6 +4,8 @@ from html.parser import HTMLParser
 import re
 from urllib.parse import unquote, urlsplit
 
+FLASH_PROVIDER_URL = 'https://www.flash.io/products/residential-lite'
+PROXY_IMPORT_TIP = 'Недорогие прокси можно купить у поставщика по ссылке и импортировать сюда.'
 
 ENGINE_REFERENCE = re.compile(
     r"""(?:https?://)?(?:[\w-]+\.)*(?:tokora\.(?:online|com|io|app|net)|boost-project\.pro|flashproxy\.com|flash\.io|xrocket\.exchange|(?:testnet-)?pay\.crypt\.bot)(?:[/?#][^\s<>"'\\]*)?"""
@@ -159,6 +161,10 @@ def _neutral_keyboard(markup: dict) -> dict:
             for button in row:
                 if not isinstance(button,dict):
                     buttons.append(neutral_text(button) if isinstance(button,str) else button)
+                    continue
+                # One public recommendation. Keep all other supplier URLs and credentials private.
+                if button.get('url') == FLASH_PROVIDER_URL:
+                    buttons.append({'text':'🌐 Сайт Flash','url':FLASH_PROVIDER_URL})
                     continue
                 if isinstance(button.get('url'),str) and hidden_link(button['url']):
                     continue

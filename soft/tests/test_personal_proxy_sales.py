@@ -121,7 +121,7 @@ def test_personal_txt_upload_uses_message_entry_and_attempts_to_remove_secrets()
             self.updates.append((uid,message_id,rich,markup))
 
         async def fetch_upload(self,key,limit):
-            assert key=='file' and limit==100*1024
+            assert key=='file' and limit==3*1024*1024
             return 'http://secret:password@8.8.8.8:80\n'.encode('utf-16'), '/path'
 
         async def call(self,method,body):
@@ -217,7 +217,7 @@ def test_owner_prices_packs_and_gets_purchase_alert_again_after_delivery_failure
         fail=True
 
         async def send(self,uid,text,markup=None,**kw):
-            if self.fail and 'Куплен пакет прокси' in text:
+            if self.fail and 'Требуется пополнение' in text:
                 raise TelegramError(503,'unavailable')
             return await super().send(uid,text,markup,**kw)
 
@@ -246,15 +246,14 @@ def test_owner_prices_packs_and_gets_purchase_alert_again_after_delivery_failure
             assert (row['amount'],row['proxy_bytes'])==('3.75',5*GB)
             app.confirm_receipt(row,Decimal('3.6'))
             app.confirm_receipt(row,Decimal('3.6'))
-            assert db.outstanding_proxy_credit()==7*GB
+            assert db.outstanding_proxy_credit()==2*GB
             await app.notify_proxy_sales()
-            alert=db.conn.execute('SELECT sent_at,retry_at FROM proxy_sale_alerts').fetchone()
-            assert alert['sent_at']==0 and alert['retry_at']>0
-            db.conn.execute('UPDATE proxy_sale_alerts SET retry_at=0')
+            alert=db.conn.execute('SELECT owner_notice FROM proxy_fulfillments').fetchone()
+            assert alert['owner_notice']==''
             app.tg.fail=False
             await app.notify_proxy_sales()
             await app.notify_proxy_sales()
-            deliveries=[(uid,text) for uid,text,_ in app.tg.out if 'Куплен пакет прокси' in text]
+            deliveries=[(uid,text) for uid,text,_ in app.tg.out if 'Требуется пополнение' in text]
             assert len(deliveries)==1 and deliveries[0][0]==99
             assert '3.75 USDT' in deliveries[0][1] and '6 ГБ' in deliveries[0][1]
     asyncio.run(run())

@@ -179,6 +179,12 @@ class NotificationOutbox:
         try:
             event_key = row["event_key"]
             parts = event_key.split(":")
+            if len(parts)==4 and parts[0]=='proxy-fulfillment':
+                cabinet=self.app.cabinets.get(row['workspace'])
+                if not cabinet or not cabinet.app.db.conn.execute(
+                        'SELECT 1 FROM proxy_fulfillments WHERE client_id=? AND state=?',(parts[1],parts[3])).fetchone():
+                    self.finish(row,'superseded')
+                    return
             if len(parts) == 4 and parts[0] == "proxy-balance":
                 _, workspace_id, episode, status = parts
                 cabinet = self.app.cabinets.get(workspace_id)

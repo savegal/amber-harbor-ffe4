@@ -25,7 +25,8 @@ from .brand import soft_notice
 from .presentation import h, keyboard, public_system_text
 from .provider_alerts import request_diagnostic
 from .proxy_traffic import (assign_personal_proxies, ensure_proxy_workspace_idle, personal_account_has_proxy, personal_proxy_inventory,
-                            PROXY_BUDGET_HOLD, proxy_row_status, shared_proxy_remaining, verify_shared_proxy_inventory)
+                            PROXY_BUDGET_HOLD, personal_binding_ready, proxy_row_status, shared_proxy_remaining,
+                            verify_shared_proxy_inventory, verify_tokora_accounts)
 
 if TYPE_CHECKING:
     from .flash_lite import ManagedLiteProxies
@@ -95,6 +96,47 @@ def verified_launch_folder(job: dict, owner_id: int | None = None) -> str | None
     return folder if valid_task_folder(folder, allow_workspace=allow_workspace) else None
 
 
+async def proxy_resume_allowed(job,store,api,config,dispatch_allowed=None,member_dispatch_allowed=None):
+    """Manual and automatic resume must recheck the same cabinet and frozen launch scope."""
+    uid,mode=job['user_id'],job['proxy_mode']
+    def allowed():
+        return (config.dispatch_enabled and not store.dispatch_paused() and store.is_active(uid,config.owner_id)
+                and store.proxy_can_launch(uid,config.owner_id,mode) and (not dispatch_allowed or dispatch_allowed()))
+    if not allowed() or job['error_code']=='manual_stop_requested':
+        return False
+    try:
+        if member_dispatch_allowed and not await member_dispatch_allowed(uid):
+            return False
+        if mode=='purchased' or store.requires_paid_tokora(uid,mode) or mode=='personal':
+            folder=verified_launch_folder(job,config.owner_id)
+            if not folder:
+                return False
+            ids=payload_account_ids(json.loads(job['launch_payload_json']))
+            versions=store.account_action_versions(ids)
+            accounts=await api.accounts_in_folder(folder,expected_count=len(ids))
+            if not ids or set(accounts)!=set(ids):
+                return False
+            if mode=='personal':
+                bindings=store.launch_proxy_bindings(job['task_id'])
+                rows,_=await personal_proxy_inventory(api,require_idle=True)
+                owned=store.owned_personal_proxies(uid,rows)
+                if (not bindings or set(bindings)!=set(ids) or any(
+                        row.get('accountId')!=aid or not personal_binding_ready(row,{bindings[aid]})
+                        or proxy_row_status(owned.get(bindings[aid],{}))!='valid' for aid,row in accounts.items())):
+                    return False
+            elif await verify_tokora_accounts(api,ids,accounts=accounts):
+                return False
+            slots=await read_task_slots(api,background=True)
+            if ((slots is not None and slots.blocked_reason not in ('','job_busy'))
+                    or store.account_actions_pending(ids) or store.account_check_pending()
+                    or store.account_action_versions(ids)!=versions
+                    or any(store.account_assignee(aid)!=uid for aid in ids)):
+                return False
+        return allowed()
+    except (ApiError,ValueError,HubUnavailable):
+        return False
+
+
 def remote_only_tasks(active: list[dict], running: list[dict]) -> list[dict]:
     running_ids = {job['upstream_id'] for job in running if job['upstream_id']}
     return [job for job in active if job.get('kind') != 'import' and job['id'] not in running_ids]
@@ -120,6 +162,7 @@ class Worker:
         self.next_account_check_at=0.0
         self.next_balance_check_at=0.0
         self.status_retry_at: dict[str, float] = {}
+        self.proxy_pause_retry_at: dict[str,float] = {}
 
     def report_finished_task(self, job:dict, state:str, snapshot:dict)->None:
         if self.report_task_error and state in TERMINAL_STATES:
@@ -213,9 +256,31 @@ class Worker:
         timestamp = time.monotonic()
         self.status_retry_at = {task_id: retry_at for task_id, retry_at in self.status_retry_at.items()
                                 if retry_at > timestamp}
-        await asyncio.gather(*(self.refresh_job(job) for job in self.store.running() if job['upstream_id']))
+        self.proxy_pause_retry_at = {tid: deadline for tid, deadline in self.proxy_pause_retry_at.items() if deadline > timestamp}
+        await asyncio.gather(*(self.refresh_job(job, allow_resume=False) for job in self.store.running() if job['upstream_id']))
+        # A different order's latest (possibly final) sample can empty the wallet.
+        # Pause every affected order without waiting for its next status poll.
+        await asyncio.gather(*(self.pause_depleted_order(job) for job in self.store.running()
+            if job['state']=='running' and job['upstream_id'] and
+            self.store.proxy_budget_depleted(job['user_id'],self.config.owner_id,job['proxy_mode'])))
+        await asyncio.gather(*(self.resume_funded_order(job) for job in self.store.running()
+            if job['state']=='paused' and job['error_code']==PROXY_BUDGET_HOLD and job['upstream_id']
+            and time.monotonic()>=self.status_retry_at.get(job['task_id'],0)))
 
-    async def refresh_job(self, job:dict)->None:
+    async def pause_depleted_order(self, job):
+        try:
+            await self.apply_proxy_budget(job,'running',json.loads(job['snapshot_json']),job['error_code'])
+        except ApiError as exc:
+            log.warning('Could not confirm proxy pause: %s',exc.code)
+
+    async def resume_funded_order(self,job):
+        try:
+            await self.apply_proxy_budget(job,'paused',json.loads(job['snapshot_json']),job['error_code'])
+        except ApiError as exc:
+            self.status_retry_at[job['task_id']]=time.monotonic()+max(STATUS_RETRY_SECONDS,exc.retry_after)
+            log.warning('Could not confirm proxy resume: %s',exc.code)
+
+    async def refresh_job(self, job:dict, *, allow_resume=True)->None:
         task_id = job['task_id']
         if time.monotonic() < self.status_retry_at.get(task_id, 0):
             return
@@ -223,6 +288,11 @@ class Worker:
         limit_seconds = task_execution_limit_seconds(job)
         deadline = started + limit_seconds if started else 0
         managed = self.managed_proxies if job['proxy_mode'] == 'personal' else None
+        personal_bindings = self.store.launch_proxy_bindings(task_id) if job['proxy_mode']=='personal' else None
+        own_run = (getattr(self.store,'owned_proxies_only',False) and personal_bindings is not None
+                   and (not managed or not set(personal_bindings.values()).intersection(managed.managed_ids(job['user_id']))))
+        if own_run:
+            managed = None
         hold = managed.task_hold(task_id) if managed else None
         budget=job['proxy_mode'] in ('shared','purchased')
         if budget:
@@ -257,6 +327,27 @@ class Worker:
             if managed and state in ('running', 'paused') and (not deadline or now() < deadline):
                 result, proxy_error = await managed.check_active_task(job, state, result, hold)
                 state = snapshot_state(result, state)
+            if own_run and state=='running' and (not deadline or now()<deadline):
+                try:
+                    reason, bindings = await self.personal_proxy_readiness(job['user_id'],list(personal_bindings),check=False)
+                except (ValueError,ApiError):
+                    reason,bindings = 'personal_proxy_required',{}
+                if reason or bindings!=personal_bindings:
+                    try:
+                        stopped = await self.tokora.call('POST',f'/v1/tasks/{quote(job["upstream_id"],safe="")}/pause',retries=0)
+                        if stopped.get('id')!=job['upstream_id']:
+                            raise ApiError('invalid_response')
+                    except ApiError:
+                        self.store.transition(task_id,state,snapshot=result,error_code='personal_proxy_required',
+                            expected_state=job['state'],expected_snapshot=job['snapshot_json'])
+                        raise
+                    if 'proxyBytesAtLeast' in stopped and 'proxyBytes' not in stopped:
+                        result.pop('proxyBytes',None)
+                    result={**result,**stopped}
+                    state=snapshot_state(result,state)
+                    proxy_error='personal_proxy_required'
+            elif own_run and state=='paused' and job['error_code']=='personal_proxy_required':
+                proxy_error='personal_proxy_required'
             if deadline and now() >= deadline and state not in TERMINAL_STATES and state!='stopping':
                 result=await self.tokora.stop(job['upstream_id'])
                 result={**result,'stopRequested':True,'executionTimeLimit':True,'executionLimitSeconds':limit_seconds}
@@ -273,6 +364,9 @@ class Worker:
             budget_resumed=budget and state=='running' and job['state']=='paused' and hold and hold['since']
             if state in ('running','paused') and job['error_code']==PROXY_BUDGET_HOLD and not budget_resumed:
                 proxy_error=PROXY_BUDGET_HOLD
+            if state in ('running','paused') and job['error_code']=='manual_stop_requested':
+                proxy_error='manual_stop_requested'
+                result={**result,'manualStopRequested':True}
             changed=self.store.transition(job['task_id'],state,snapshot=result,
                 error_code='execution_failed' if state=='failed' else proxy_error,expected_state=job['state'],
                 expected_snapshot=job['snapshot_json'],summary_only=summary_only)
@@ -280,7 +374,7 @@ class Worker:
             if changed and budget:
                 if state in ('running',*TERMINAL_STATES) and hold and hold['since']:
                     self.store.end_proxy_budget_pause(task_id,now(),accrue=job['state']=='paused')
-                if state in ('running','paused'):
+                if state=='running' or (state=='paused' and allow_resume):
                     await self.apply_proxy_budget(job,state,result,proxy_error)
             self.status_retry_at.pop(task_id, None)
         except ApiError as exc:
@@ -303,43 +397,56 @@ class Worker:
         mode=job['proxy_mode']
         depleted=self.store.proxy_budget_depleted(uid,self.config.owner_id,mode)
         if state=='running' and depleted:
+            if time.monotonic()<self.proxy_pause_retry_at.get(job['task_id'],0):
+                return
             action='pause'
         elif (state=='paused' and error==PROXY_BUDGET_HOLD and not depleted
-              and self.store.proxy_can_launch(uid,self.config.owner_id,mode)
-              and self.store.is_active(uid,self.config.owner_id) and not self.store.dispatch_paused()
-              and (self.dispatch_allowed is None or self.dispatch_allowed())):
-            if self.member_dispatch_allowed is not None:
-                try:
-                    if not await self.member_dispatch_allowed(uid):
-                        return
-                except HubUnavailable:
-                    return
+              and await proxy_resume_allowed(job,self.store,self.tokora,self.config,
+                                             self.dispatch_allowed,self.member_dispatch_allowed)):
             action='resume'
         else:
             return
         current=self.store.task(job['task_id'],uid)
-        if not current or current['state']!=state:
+        if (not current or current['state']!=state or current['upstream_id']!=job['upstream_id']
+                or current['error_code']!=error or json.loads(current['snapshot_json'])!=snapshot):
             return
         task_path=quote(job['upstream_id'],safe='')
         requested_at=now()
         try:
             result=await self.tokora.call('POST',f'/v1/tasks/{task_path}/{action}',retries=0)
         except ApiError as exc:
-            if action=='pause' and (exc.status>=500 or exc.code in UNCERTAIN):
+            if action=='pause':
+                self.proxy_pause_retry_at[job['task_id']]=time.monotonic()+max(self.config.poll_seconds,exc.retry_after)
+            if action=='pause' and error!='manual_stop_requested' and (exc.status>=500 or exc.code in UNCERTAIN):
                 if self.store.transition(job['task_id'],state,error_code=PROXY_BUDGET_HOLD,
                         expected_state=state,expected_snapshot=current['snapshot_json']):
                     self.store.begin_proxy_budget_pause(job['task_id'],requested_at)
             raise
         if result.get('id')!=job['upstream_id']:
+            if action=='pause':
+                self.proxy_pause_retry_at[job['task_id']]=time.monotonic()+STATUS_RETRY_SECONDS
             raise ApiError('invalid_response')
         confirmed=snapshot_state(result,state)
+        if confirmed in TERMINAL_STATES:
+            if self.store.transition(job['task_id'],confirmed,snapshot=result,summary_only=True,
+                    error_code='execution_failed' if confirmed=='failed' else '',
+                    expected_state=state,expected_snapshot=current['snapshot_json']):
+                self.store.end_proxy_budget_pause(job['task_id'],now(),accrue=state=='paused')
+                self.report_finished_task(job,confirmed,result)
+            return
         if confirmed not in ('running','paused'):
             return
-        changed=self.store.transition(job['task_id'],confirmed,snapshot={**snapshot,**result},
-            error_code=PROXY_BUDGET_HOLD if action=='pause' or confirmed=='paused' else '',expected_state=state,
+        measured={**snapshot,**result}
+        if 'proxyBytesAtLeast' in result and 'proxyBytes' not in result:
+            measured.pop('proxyBytes',None)
+        hold_error=error if error=='manual_stop_requested' else PROXY_BUDGET_HOLD
+        changed=self.store.transition(job['task_id'],confirmed,snapshot=measured,
+            error_code=hold_error if action=='pause' or confirmed=='paused' else '',expected_state=state,
             expected_snapshot=current['snapshot_json'])
-        if changed and action=='pause':
+        if changed and action=='pause' and error!='manual_stop_requested':
             self.store.begin_proxy_budget_pause(job['task_id'],requested_at)
+            if confirmed=='running':
+                self.proxy_pause_retry_at[job['task_id']]=time.monotonic()+self.config.poll_seconds
         if changed and action=='resume' and confirmed=='running':
             self.store.end_proxy_budget_pause(job['task_id'],now())
 
@@ -478,7 +585,8 @@ class Worker:
                 if self.managed_proxies:
                     await self.managed_proxies.notify_hold(uid, reason, task_id)
                 return
-        elif queued['user_id']!=self.config.owner_id and not purchased:
+        elif (queued['user_id']!=self.config.owner_id and not purchased
+                and not self.store.requires_paid_tokora(queued['user_id'],queued['proxy_mode'])):
             traffic=self.store.proxy_overview(queued['user_id'])
             if traffic['allowance'] is not None and (self.store.proxy_config()['sales_enabled'] or traffic['credit']):
                 try:
@@ -656,34 +764,26 @@ class Worker:
             except ValueError:
                 self.store.transition(task_id,'failed',error_code='invalid_photo',expected_state=previous)
                 return
-        if purchased:
+        if purchased or self.store.requires_paid_tokora(current['user_id'],current['proxy_mode']):
             try:
-                await verify_shared_proxy_inventory(self.tokora)
-                stock=await self.tokora.call('GET','/v1/proxies/balance',retries=0)
-                available=shared_proxy_remaining(stock)
-                if not available:
-                    self.store.defer_launch(task_id,previous,'shared_proxy_stock_empty',now()+60,{})
-                    return
-                ids=payload_account_ids(payload)
-                accounts=await self.tokora.accounts_for(ids) if ids else {}
-                if not accounts or set(accounts)!=set(ids) or any(row.get('proxySource')!='tokora' for row in accounts.values()):
-                    raise ValueError('Не подтверждена привязка к прокси оплаченного трафика.')
+                reason=await verify_tokora_accounts(self.tokora,payload_account_ids(payload))
             except (ApiError,ValueError):
-                self.store.defer_launch(task_id,previous,'purchased_proxy_required',now()+60,{})
+                reason='purchased_proxy_required'
+            if reason:
+                self.store.defer_launch(task_id,previous,reason,now()+60,{})
                 return
         proxy_bindings = None
-        if current['proxy_mode'] == 'personal' and self.managed_proxies:
+        if current['proxy_mode'] == 'personal':
             try:
                 reason, bindings = await self.personal_proxy_readiness(current['user_id'], payload_account_ids(payload), check=False)
             except (ApiError, ValueError):
                 reason = 'personal_proxy_required'
             if reason:
                 self.store.defer_launch(task_id, previous, reason, now()+60, {})
-                await self.managed_proxies.notify_hold(current['user_id'], reason, task_id)
+                if self.managed_proxies:
+                    await self.managed_proxies.notify_hold(current['user_id'], reason, task_id)
                 return
-            if (self.store.launch_proxy_bindings(task_id) is not None
-                    or set(bindings.values()) & self.managed_proxies.managed_ids(current['user_id'])):
-                proxy_bindings = bindings
+            proxy_bindings = bindings
         if not await self.member_can_launch(current):
             return
         if not self.store.claim_start(task_id,previous,self.config.owner_id,launch_payload=payload,
@@ -714,11 +814,14 @@ class Worker:
             self.store.transition(task_id,'reconcile',error_code='connection_unavailable',expected_state='starting')
 
     async def personal_proxy_readiness(self, uid, ids, *, autofill=False, check=True):
-        if not ids:
+        if (not ids or self.store.proxy_mode_for(uid)!='personal'
+                or not all(self.store.account_assignee(aid)==uid for aid in ids)):
             return 'personal_proxy_required', {}
-        rows, _ = await personal_proxy_inventory(self.tokora)
+        rows, _ = await personal_proxy_inventory(self.tokora,
+            require_idle=check and getattr(self.store,'owned_proxies_only',False))
+        rows = self.store.owned_personal_proxies(uid,rows)
         accounts = await self.tokora.accounts_for(ids)
-        managed = self.managed_proxies
+        managed = None if getattr(self.store,'owned_proxies_only',False) else self.managed_proxies
         if managed:
             rows, reason = await managed.dispatch_inventory(uid, rows, accounts, check=check)
             if reason:
@@ -728,6 +831,7 @@ class Worker:
             with self.store.account_action(None):
                 await ensure_proxy_workspace_idle(self.tokora)
                 rows, _ = await personal_proxy_inventory(self.tokora)
+                rows = self.store.owned_personal_proxies(uid,rows)
                 if managed:
                     failures, _ = await managed.issues(uid, rows)
                     ids_managed = managed.managed_ids(uid)
@@ -737,9 +841,11 @@ class Worker:
                 else:
                     await assign_personal_proxies(self.tokora, self.store, uid, rows,
                         lambda: self.store.proxy_mode_for(uid)=='personal' and self.store.is_active(uid,self.config.owner_id)
-                        and (self.dispatch_allowed is None or self.dispatch_allowed()))
+                        and (self.dispatch_allowed is None or self.dispatch_allowed()),targets=ids)
+                ready = {pid for pid,row in rows.items() if proxy_row_status(row)=='valid'}
             accounts = await self.tokora.accounts_for(ids)
-        if set(accounts) != set(ids) or any(row.get('proxyId') not in ready for row in accounts.values()):
+        if set(accounts) != set(ids) or any(row.get('accountId')!=aid or not personal_binding_ready(row,ready)
+                or self.store.account_assignee(aid)!=uid for aid,row in accounts.items()):
             return 'personal_proxy_required', {}
         return '', {aid: row['proxyId'] for aid,row in accounts.items()}
 

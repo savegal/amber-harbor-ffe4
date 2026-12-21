@@ -231,6 +231,9 @@ class CabinetProxyUploadMixin:
         lines = self._proxy_preview[1]
         try:
             with self.db.account_action(None):
+                if (self.db.proxy_config()['sales_enabled'] or self.db.outstanding_proxy_credit()
+                        or (getattr(self,'proxy_waiting_totals',lambda:(0,0))()[1])):
+                    raise ValueError('В кабинете продаётся трафик Tokora. Для своих прокси выбери отдельный кабинет.')
                 if self.db.account_check_pending():
                     raise ValueError('Дождись завершения проверки аккаунтов.')
                 await ensure_proxy_workspace_idle(self.api)

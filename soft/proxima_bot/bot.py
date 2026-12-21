@@ -15,12 +15,13 @@ from .home_cover import COVER_HTML
 from .catalog import DEFAULT_ACCOUNT_DELAY
 from .config import Config
 from .db import ActiveOrderLimit, OPEN_STATES, TERMINAL_STATES, Store, local_day_start, now, task_target_links_count
+from .proxy_traffic import PROXY_BUDGET_HOLD
 from .likes_store import ORDER_STATUS_LABELS, rub_display
 from .order_limits import volume_maximum
 from .presentation import (TASK_KIND_LABELS, count, keyboard, date_from_unix, report_view, task_progress, task_status, task_view, h, number, pagination, table_html, public_system_text)
 from .rich_ui import HOME_BACK, button_row, home_card, order_entry, screen
 from .updates import UpdateInbox
-from .worker import snapshot_state
+from .worker import proxy_resume_allowed, snapshot_state
 
 log=logging.getLogger(__name__)
 VIDEO_ID=re.compile(r'/video/(\d{10,30})(?:\b|[/?#])')
@@ -754,24 +755,49 @@ class BotApp:
             result={**result,'executionTimeLimit':True}
             if 'executionLimitSeconds' in previous:result['executionLimitSeconds']=previous['executionLimitSeconds']
         error='execution_failed' if state=='failed' else ''
+        if state=='paused' and job['error_code'] in (PROXY_BUDGET_HOLD,'personal_proxy_required'):
+            error=job['error_code']
+        if state in ('running','paused') and job['error_code']=='manual_stop_requested':
+            error='manual_stop_requested'
+            result={**result,'manualStopRequested':True}
         return self.db.transition(job['task_id'],state,snapshot=result,error_code=error,expected_state=job['state'],
                                   expected_snapshot=job['snapshot_json'],summary_only=summary_only)
 
     async def change_task_execution(self,uid:int,job:dict,action:str)->bool:
         required={'pause':'running','resume':'paused'}.get(action)
         if not self.owner(uid) or not required or job['state']!=required or not job['upstream_id']:return False
-        if action=='resume' and self.db.proxy_budget_depleted(job['user_id'],self.cfg.owner_id,job['proxy_mode']):
-            await self.say(uid,'Трафик этого заказа закончился. Продолжить можно после пополнения.')
-            return False
+        if action=='resume':
+            buyer,mode=job['user_id'],job['proxy_mode']
+            if job['error_code']=='manual_stop_requested' or self.db.proxy_budget_depleted(buyer,self.cfg.owner_id,mode):
+                await self.say(uid,'Продолжение сейчас недоступно. Проверь статус заказа и трафик.')
+                return False
+            if ((mode in ('purchased','personal') or self.db.requires_paid_tokora(buyer,mode))
+                    and not await proxy_resume_allowed(job,self.db,self.api,self.cfg,
+                        getattr(self,'cabinet_dispatch_allowed',None),getattr(self,'member_dispatch_allowed',None))):
+                await self.say(uid,'Проверь доступ трафера, состав аккаунтов, прокси и разрешение запуска. Заказ остаётся на паузе.')
+                return False
+            current=self.db.task(job['task_id'])
+            if (not current or current['state']!='paused' or current['snapshot_json']!=job['snapshot_json']
+                    or current['error_code']!=job['error_code'] or self.db.proxy_budget_depleted(buyer,self.cfg.owner_id,mode)):
+                return False
         from urllib.parse import quote
         result=await self.api.call('POST','/v1/tasks/'+quote(job['upstream_id'],safe='')+'/'+action,retries=0)
-        changed=self.save_verified_snapshot(job,result,summary_only=True)
+        confirmed=snapshot_state(result,job['state']) if result.get('id')==job['upstream_id'] else None
+        if confirmed is None:
+            return False
+        changed=self.save_verified_snapshot({**job,'error_code':''},result,summary_only=True)
         if changed and action=='resume' and snapshot_state(result,job['state'])=='running' and job['error_code']=='proxy_budget_exhausted':
             self.db.end_proxy_budget_pause(job['task_id'],now())
         self.db.log(uid,'task_'+action,job['task_id'])
         return True
 
     async def stop_task(self,job:dict)->None:
+        # Record the user's intent before touching the provider. A background
+        # budget refresh must not resume this order during an uncertain stop.
+        snapshot={**json.loads(job['snapshot_json'] or '{}'),'manualStopRequested':True}
+        if not self.db.transition(job['task_id'],job['state'],snapshot=snapshot,error_code='manual_stop_requested',
+                                  expected_state=job['state'],expected_snapshot=job['snapshot_json']):
+            raise ApiError('invalid_response')
         result=await self.api.stop(job['upstream_id'])
         if (not isinstance(result,dict) or result.get('id')!=job['upstream_id']
                 or not snapshot_state(result,job['state'])):

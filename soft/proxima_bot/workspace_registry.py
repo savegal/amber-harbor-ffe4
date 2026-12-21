@@ -259,7 +259,7 @@ class WorkspaceRegistry:
         override=self.proxy_import_exception(user_id)
         if override is not None:return override
         default=self.proxy_import_default()
-        return legacy if default is None else default
+        return True if default is None else default
 
     def reserve_personal_setup(self, workspace: str, user_id: int) -> None:
         self.conn.execute('INSERT OR IGNORE INTO personal_proxy_setups VALUES (?,?)',(workspace,user_id))

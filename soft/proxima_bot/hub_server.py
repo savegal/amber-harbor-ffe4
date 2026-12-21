@@ -147,6 +147,9 @@ class HubHttpServer:
     async def _workspace_proxy_summary(self, cabinet, uid):
         mode = cabinet.db.order_proxy_mode(uid)
         if mode == 'personal':
+            if getattr(cabinet,'flash_store_hidden',False):
+                used = cabinet.db.proxy_overview(uid)['personal']
+                return {'state':'neutral','text':'Свои прокси · расход за месяц '+format_proxy_bytes(used)}
             managed = getattr(cabinet, 'flash_lite', None)
             plans = [(row['source'], row['plan_id']) for row in cabinet.db.conn.execute('''
                 SELECT DISTINCT i.source,i.plan_id FROM flash_lite_imports i
@@ -189,6 +192,9 @@ class HubHttpServer:
             if allowance is None:
                 return {'state': 'neutral', 'text': 'Прокси кабинета · без месячного лимита'}
             remaining = max(0, allowance - (stats['used'] - stats['personal'])) + stats['credit']
+            if not remaining and (purchases:=getattr(cabinet,'pending_proxy_purchases',lambda _uid:())(uid)):
+                text='оплачены, ждут пополнения' if any(row['state']=='waiting' for row in purchases) else 'запрошен возврат'
+                return {'state':'warning','text':'Обычные прокси · '+text}
             label = 'Кабинет · осталось ' + format_proxy_bytes(remaining)
         else:
             return {'state': 'warning', 'text': 'Нужно выбрать источник прокси'}

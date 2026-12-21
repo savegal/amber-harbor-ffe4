@@ -20,6 +20,7 @@ from .api import ApiError, Tokora
 from .db import MAX_USER_ID, Store
 from .operations import VALID_ID, load_spec
 from .provider_alerts import request_diagnostic
+from .proxy_traffic import member_account_proxies, personal_binding_ready
 
 
 MAX_UNPACKED_BYTES = 20 * 1024 * 1024
@@ -259,7 +260,8 @@ async def _precheck_entry(pacer: _ImportPacer, api: Tokora, db: Store, uid: int,
 
 
 async def _write_entry(pacer: _ImportPacer, api: Tokora, entry: dict, *,
-                       exists: bool | None = None, aid: str | None = None, self_service: bool = False) -> dict:
+                       exists: bool | None = None, aid: str | None = None, self_service: bool = False,
+                       require_tokora: bool = False) -> dict:
     try:
         result = await pacer.call(api, 'POST', '/v1/accounts/import', payload=entry)
     except ApiError as exc:
@@ -275,12 +277,17 @@ async def _write_entry(pacer: _ImportPacer, api: Tokora, entry: dict, *,
     if self_service:
         if exists is False and not result['created']:
             raise ImportWriteUnconfirmed()
-        if 'folderId' not in account:
+        if ('folderId' not in account or ('proxyId' in entry and 'proxyId' not in account)
+                or (require_tokora and 'proxySource' not in account)):
             try:
                 account = await pacer.call(api, 'GET', '/v1/accounts/' + account_id, payload=None)
             except ApiError as exc:
                 raise ImportWriteUnconfirmed() from exc
         if account.get('accountId') != account_id or account.get('folderId') != entry['folderId']:
+            raise ImportWriteUnconfirmed()
+        if 'proxyId' in entry and not personal_binding_ready(account,{entry['proxyId']}):
+            raise ImportWriteUnconfirmed()
+        if require_tokora and account.get('proxySource')!='tokora':
             raise ImportWriteUnconfirmed()
         result = {**result, 'account': account}
     return result
@@ -429,6 +436,20 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                     write_indices.append(idx)
 
                 if write_indices and fatal_check is None:
+                    require_tokora=False
+                    if self_service:
+                        try:
+                            ready,existing=await member_account_proxies(api,db,uid,wave_aids)
+                        except ApiError as exc:
+                            raise ValueError('Не удалось проверить прокси. Повтори импорт позже.') from exc
+                        require_tokora=not ready and getattr(db,'paid_tokora_only',False)
+                        for idx in write_indices:
+                            number,entry=batch[idx]
+                            entry={k:v for k,v in entry.items() if k not in ('proxy','proxyId')}
+                            if ready:
+                                previous=existing.get(check_meta[idx][1])
+                                entry['proxyId']=previous['proxyId'] if previous else ready[(number-1)%len(ready)]
+                            batch[idx]=(number,entry)
                     if should_stop and should_stop():
                         summary.stopped='Остановлено пользователем' if self_service else 'остановлено владельцем'
                         break
@@ -437,7 +458,8 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                     if on_write:
                         on_write([batch[idx][0] for idx in write_indices])
                     writes=await asyncio.gather(*[
-                        _write_entry(pacer,api,batch[idx][1],exists=check_meta[idx][0],aid=check_meta[idx][1],self_service=self_service)
+                        _write_entry(pacer,api,batch[idx][1],exists=check_meta[idx][0],aid=check_meta[idx][1],
+                                     self_service=self_service,require_tokora=require_tokora)
                         for idx in write_indices
                     ],return_exceptions=True)
                     for idx,res in zip(write_indices,writes):

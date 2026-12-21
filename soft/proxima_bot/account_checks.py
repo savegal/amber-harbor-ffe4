@@ -12,6 +12,7 @@ from .bot import safe_api_error
 from .db import MAX_USER_ID, OPEN_STATES, now
 from .operations import VALID_ID
 from .presentation import h, keyboard, number, table_html
+from .proxy_traffic import member_account_proxies
 
 log = logging.getLogger(__name__)
 POOL_CHECK_COOLDOWN = 15 * 60
@@ -270,6 +271,14 @@ class PoolChecks:
                                       keyboard([self.back(uid,target)]))
         if not ids or any(not VALID_ID.fullmatch(aid) for aid in ids):
             return await self.app.say(uid,'В пуле нет подходящих аккаунтов для проверки.')
+        if not self.app.owner(uid):
+            try:
+                await member_account_proxies(self.app.api,self.db,uid,ids)
+            except (ApiError,ValueError):
+                return await self.app.say(uid,'Проверка не запущена. Проверь баланс и привязки прокси к аккаунтам.',
+                    keyboard([('Мои прокси','proxies','primary'),self.back(uid,target)]))
+            if self.running_id or not self.allowed(uid,target) or self.db.account_ids(target)!=ids or self.db.draft(uid)!=draft:
+                return
         check_id = token_hex(6)
         self.db.clear_draft(uid)
         self.db.conn.execute("INSERT INTO pool_checks VALUES (?,?,?,'running',?,'{}','',?)",
@@ -285,7 +294,8 @@ class PoolChecks:
 
     async def check_one(self, uid: int, target: int, aid: str) -> str | None:
         for attempt in range(2):
-            if self.stop_requested.is_set() or not self.allowed(uid, target):
+            if (self.stop_requested.is_set() or not self.allowed(uid, target) or
+                    (not self.app.owner(uid) and not self.db.proxy_can_launch(target,self.app.cfg.owner_id))):
                 return None
             try:
                 with self.db.account_action(aid, user_id=target):

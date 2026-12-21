@@ -56,7 +56,7 @@ def new_app(*, media_orders=True):
 def button_callback(app,prefix):
     rows=app.tg.out[-1][2]['inline_keyboard']
     return next(button['callback_data'] for row in rows for button in row
-                if button['callback_data'].startswith(prefix))
+    if button.get('callback_data','').startswith(prefix))
 
 
 def seed_approved_template(app,uid,name,mode,payload):

@@ -51,7 +51,7 @@ def test_personal_proxy_navigation_from_home_keeps_purchase_and_progress_close()
             _, html, markup = app.tg.out[-1]
             assert api.writes == [('POST','/v1/proxies/check',{})]
             assert 'Проверка выполняется</td><td>0 из 1' in html
-            buttons = [button for row in markup['inline_keyboard'] for button in row]
+            buttons = [button for row in markup['inline_keyboard'] for button in row if 'callback_data' in button]
             assert any(button['callback_data']=='pp:mine' and button['text'].endswith('Обновить проверку') for button in buttons)
             assert all(button['callback_data'] not in ('pp:check','pp:bind') for button in buttons)
 
@@ -90,7 +90,7 @@ def test_owner_proxy_navigation_keeps_sales_and_analytics_when_inventory_is_unav
             await app.callback(99,{'data':button_callback(app,'proxies')})
             _, html, markup = app.tg.out[-1]
             assert 'Список прокси сейчас недоступен' in html
-            assert [button['callback_data'] for button in markup['inline_keyboard'][0]] == ['flash:usage:0','flash:admin']
+            assert [button['callback_data'] for button in markup['inline_keyboard'][0]] == ['flash:usage:0']
 
     asyncio.run(run())
 
@@ -117,7 +117,7 @@ def personal_app():
 
 
 def actions(app):
-    return [button['callback_data'] for row in app.tg.out[-1][2]['inline_keyboard'] for button in row]
+    return [button['callback_data'] for row in app.tg.out[-1][2]['inline_keyboard'] for button in row if 'callback_data' in button]
 
 
 def test_personal_proxy_filters_keep_page_and_can_check_one_long_id():
@@ -292,7 +292,8 @@ def test_proxy_rich_and_fallback_actions_match_without_credentials():
                 (method,rich),(fallback,plain) = tg.calls
                 assert (method,fallback) == ('sendRichMessage','sendMessage')
                 def routes(message):
-                    return {button['callback_data'] for row in message['reply_markup']['inline_keyboard'] for button in row}
+                    return {button['callback_data'] for row in message['reply_markup']['inline_keyboard']
+                            for button in row if 'callback_data' in button}
                 embedded = set(re.findall(r'type="callback_data" data="([^"]+)"',rich['rich_message']['html']))
                 assert embedded and not embedded.intersection(routes(rich))
                 assert embedded | routes(rich) == routes(plain)

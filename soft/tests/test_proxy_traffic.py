@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -144,17 +145,18 @@ def test_running_order_pauses_at_confirmed_traffic_limit_and_resumes_after_credi
             db.transition(task_id,'running',upstream_id='job1',snapshot={'proxyBytes':0})
             api=Provider()
             api.final['job1']={'id':'job1','state':'running','proxyBytes':5*GB+300_000_000}
-            worker=Worker(db,api,app.tg,app.cfg)
+            config=replace(app.cfg,dispatch_enabled=True)
+            worker=Worker(db,api,app.tg,config)
             await worker.refresh_job(db.task(task_id))
             if pause_response_lost:
                 assert db.task(task_id)['state']=='running' and db.task(task_id)['error_code']==PROXY_BUDGET_HOLD
                 clock[0]+=task_execution_limit_seconds(db.task(task_id))+60
-                worker=Worker(db,api,app.tg,app.cfg)
+                worker=Worker(db,api,app.tg,config)
                 await worker.refresh_job(db.task(task_id))
             assert (db.task(task_id)['state'],db.task(task_id)['error_code'])==('paused',PROXY_BUDGET_HOLD)
             assert db.proxy_overview(7)['excess']==300_000_000
             clock[0]+=task_execution_limit_seconds(db.task(task_id))+60
-            worker=Worker(db,api,app.tg,app.cfg)
+            worker=Worker(db,api,app.tg,config)
             await worker.refresh_job(db.task(task_id))
             assert api.actions==['pause']
             db.grant_proxy_bytes(7,GB)
@@ -315,6 +317,8 @@ def test_proxy_purchase_is_separate_and_verified_before_credit(monkeypatch):
     async def run():
         monkeypatch.delenv('XROCKET_TESTNET',raising=False)
         app = new_app()
+        from test_personal_proxy_sales import PersonalProvider
+        app.api=PersonalProvider()
         client = Gateway()
         app.payment_client = lambda: client
         try:
@@ -348,7 +352,18 @@ def test_proxy_purchase_is_separate_and_verified_before_credit(monkeypatch):
             assert db.proxy_overview(7)['credit']==0
             await asyncio.gather(app.read_payment(client,proxy),app.read_payment(client,proxy))
             await app.callback(7,{'data':check})
-            assert 'Пополнение зачислено' in app.tg.out[-1][1]
+            assert 'Оплата получена' in app.tg.out[-1][1]
+            assert db.proxy_overview(7)['credit']==0
+            provider_call=app.api.call
+
+            async def with_stock(method,path,**kwargs):
+                if path=='/v1/proxies/balance':
+                    return {'hasPackage':True,'status':'ok','remainingBytes':5*GB}
+                return await provider_call(method,path,**kwargs)
+
+            app.api.call=with_stock
+            await app.callback(7,{'data':check})
+            assert 'Трафик зачислен' in app.tg.out[-1][1]
             assert db.user(7)['expires_at']==expiry and db.proxy_overview(7)['credit']==5*GB
             assert app.payment_totals(product='proxy')==(1,Decimal('6.25'),Decimal('6.10'))
             assert app.reserve_invoice(7,5,client,'proxy') is None

@@ -156,7 +156,7 @@ def test_hub_http_auth_single_poller_replay_and_sensitive_input_redaction(tmp_pa
                     assert summary['is_active'] is True
                     assert summary['subscription_label'].startswith('до ')
                     assert summary['workspace_label']
-                cab.db.set_proxy_limit(MEMBER, 340_000_000)
+                cab.db.grant_proxy_bytes(MEMBER, 340_000_000)
                 async with http.get(f'{base}/internal/hub/member/{MEMBER}?view=workspace',
                                     headers={'X-Hub-Token': TOKEN}) as r:
                     assert r.status == 200
