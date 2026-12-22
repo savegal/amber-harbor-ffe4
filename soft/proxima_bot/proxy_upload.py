@@ -1,6 +1,7 @@
 """Private proxy uploads. Credentials are held only until confirmation or expiry."""
 import asyncio
 import csv
+from collections import Counter
 from ipaddress import ip_address
 import re
 from secrets import token_hex
@@ -10,7 +11,7 @@ from .api import ApiError, TelegramError
 from .db import now
 from .presentation import h, keyboard
 from .proxy_probe import PROBE_LIMIT, probe_proxy_list
-from .proxy_traffic import ensure_proxy_workspace_idle
+from .proxy_traffic import ensure_proxy_workspace_idle, proxy_endpoint
 from .operations import VALID_ID
 
 MAX_BYTES = 1024 * 1024
@@ -134,6 +135,37 @@ async def cabinet_versions(api):
     return proxy_versions(rows)
 
 
+def register_owner_proxy_import(db,uid,lines,result,before,after):
+    """Record only new identities proven by the completed import and readback.
+    Do not adopt duplicates or reinterpret existing cabinet proxies as the owner's.
+    """
+    info=result.get('import') if isinstance(result,dict) else None
+    added=info.get('added') if isinstance(info,dict) else None
+    skipped=info.get('duplicates') if isinstance(info,dict) else None
+    if (type(added) is not int or type(skipped) is not int or min(added,skipped)<0 or added+skipped>len(lines)
+            or result.get('engineSync')=='pending' or len(after)!=len(before)+added
+            or any(after.get(pid)!=version for pid,version in before.items())):
+        return None
+    new={pid:version for pid,version in after.items() if pid not in before}
+    items=result.get('items')
+    if not isinstance(items,list) or any(not isinstance(row,dict) or not isinstance(row.get('id'),str) for row in items):
+        return None
+    returned={row['id']:row for row in items if row['id'] in new}
+    if len(returned)!=len(new) or len({row['id'] for row in items})!=len(items):
+        return None
+    requested=Counter(proxy_endpoint(line) for line in lines)
+    if (None in requested or any(type(v[1]) is not int or proxy_endpoint(v[0]) is None for v in new.values())
+            or Counter(proxy_endpoint(v[0]) for v in new.values())-requested
+            or any(proxy_versions({pid:returned[pid]})[pid]!=v for pid,v in new.items())):
+        return None
+    with db._write_transaction():
+        if any(db.conn.execute('SELECT 1 FROM personal_proxy_lines WHERE proxy_id=?',(pid,)).fetchone() for pid in new):
+            return None
+        for pid,row in returned.items():
+            db.conn.execute('INSERT INTO personal_proxy_lines VALUES (?,?,?)',(pid,uid,db.personal_line_identity(row)))
+    return len(new)
+
+
 class CabinetProxyUploadMixin:
     _proxy_preview = None
 
@@ -248,6 +280,7 @@ class CabinetProxyUploadMixin:
                 or not self._proxy_preview or self._proxy_preview[0] != token or now()-draft['updated_at'] >= PREVIEW_TTL):
             return await self.say(uid, 'Этот список уже закрыт. Отправь файл заново.', keyboard([RETRY, BACK]))
         lines = self._proxy_preview[1]
+        registered=None
         try:
             with self.db.account_action(None):
                 if (self.db.proxy_config()['sales_enabled'] or self.db.outstanding_proxy_credit()
@@ -264,6 +297,8 @@ class CabinetProxyUploadMixin:
                 try:
                     result = await self.api.call('POST', '/v1/proxies', payload={'lines':lines,'replaceEngine':False}, retries=0)
                     after=await cabinet_versions(self.api)
+                    if self.db.managed_account_isolation():
+                        registered=register_owner_proxy_import(self.db,uid,lines,result,before,after)
                 except (ValueError, ApiError):
                     return await self.say(uid, 'Импорт не подтверждён. Проверь список в кабинете перед повторной загрузкой.', keyboard([BACK]))
         except ValueError as exc:
@@ -281,5 +316,8 @@ class CabinetProxyUploadMixin:
         summary = f'Добавлено · {added}\nУже в кабинете · {skipped}\nНе принято · {len(lines)-added-skipped}'
         if result.get('engineSync') == 'pending':
             return await self.say(uid,'Синхронизация ещё выполняется. Проверь список перед следующей загрузкой.',keyboard([BACK]))
+        if self.db.managed_account_isolation():
+            summary+='\nЛичных прокси подтверждено · '+str(registered) if registered is not None else (
+                '\nПринадлежность новых прокси не подтверждена. Они не будут использоваться для личных заказов.')
         await self.say(uid, '<b>Импорт завершён</b>\n\n'+summary,
             keyboard([('✓ Проверить все', 'px:check', 'primary')], [RETRY, BACK]))

@@ -168,6 +168,10 @@ async def bind_account_proxy(api, db, aid:str, proxy_id:str|None, expected_assig
             inventory = await proxy_inventory(api)
             if proxy_id not in inventory.rows:
                 raise ValueError('Прокси больше нет в списке.')
+            if db.managed_account_isolation():
+                registered=db.conn.execute('SELECT user_id FROM personal_proxy_lines WHERE proxy_id=?',(proxy_id,)).fetchone()
+                if registered and registered[0]!=expected_assignee:
+                    raise ValueError('Этот прокси закреплён за другим пользователем.')
         await ensure_proxy_workspace_idle(api,include_proxy_check=False)
         if proxy_assignee(db,aid)!=expected_assignee:
             raise ValueError('Назначение аккаунта изменилось. Открой актуальную карточку.')
@@ -397,6 +401,10 @@ class ProxyConsoleMixin(CabinetProxyUploadMixin):
             prefix = 'px:list:'
             summary = []
             notice = ''
+            if self.db.owner_requires_pinned_proxies(uid):
+                owned=self.db.owned_personal_proxies(uid,inventory.rows)
+                summary.append(('Твои подтверждённые',number(len(owned))))
+                summary.append(('Для твоих заказов','Только твои закреплённые прокси'))
             if inventory.rows:
                 summary.append(('Рабочие', f'{number(view.counts["valid"])} из {number(len(states))}'))
                 if status == 'failed' and view.total:

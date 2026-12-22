@@ -122,6 +122,9 @@ class ExtendedStore(Store):
             'SELECT * FROM account_imports WHERE target_id=?'+scope+' ORDER BY rowid DESC LIMIT ? OFFSET ?',
             (*params,limit,offset))]
 
+    def has_member_import_folders(self)->bool:
+        return self.conn.execute('SELECT 1 FROM member_import_folders LIMIT 1').fetchone() is not None
+
     def member_import_folder(self,uid:int)->str|None:
         row=self.conn.execute('SELECT folder_id FROM member_import_folders WHERE user_id=?',(uid,)).fetchone()
         return row['folder_id'] if row else None

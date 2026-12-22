@@ -201,7 +201,8 @@ ERROR_LABELS={
     'purchased_proxy_required':'Аккаунты не подключены к выбранному пакету прокси. Попроси владельца проверить привязки.',
     'purchased_proxy_policy_required':'В кабинете несколько источников прокси. Нужна подтверждённая защита от перепривязки к чужим прокси.',
     'shared_proxy_stock_empty':'Трафик для запуска временно недоступен. Заказ остаётся в очереди.',
-    'shared_proxy_check_pending':'Заказ в очереди. Проверяем доступность трафика.',
+    'shared_proxy_check_pending':'Сервис пока не подтвердил наличие трафика и привязки прокси. Бот повторит проверку.',
+    'shared_proxy_mode_conflict':'Кабинет работает только с личными прокси, а выбран пакет обычных прокси. Попроси владельца проверить режим.',
     'job_busy':'Сервис занят. Заказ остаётся в очереди, повторим запуск автоматически.',
     'queue_capacity_full':'Сейчас все слоты заняты. Заказ поставлен в очередь и запустится автоматически, когда подойдёт его очередь.',
     'invalid_photo':'Одно из изображений недоступно или повреждено. Проверь библиотеку и создай заказ повторно.',
@@ -221,6 +222,8 @@ ERROR_LABELS={
     'short_link_retry':'Короткая ссылка пока не открывается. Бот повторит проверку.',
     'short_link_unresolved':'Не удалось открыть короткую ссылку TikTok. Попробуй указать полную ссылку.',
     'account_assignment_changed':'Назначенные аккаунты изменились',
+    'owner_proxy_unverified':'Подтверди свои личные прокси и закрепи их за своими аккаунтами. Чужой трафик не используется для запуска.',
+    'owner_pool_conflict':'Пул содержит аккаунты участника. Выбери свою отдельную папку для этого заказа.',
     'account_folder_mismatch':'Заказ ждёт сверки пула аккаунтов. Бот повторит проверку.',
     QUEUED_POOL_CHANGE:'Состав аккаунтов изменился. Подтверди новый пул в карточке заказа.',
     'account_check_unavailable':'Не удалось проверить пул аккаунтов. Бот повторит проверку.',
@@ -462,6 +465,8 @@ def task_metrics(t:dict,*,queue_paused:bool=False)->list[tuple[str,str]]:
     if purchased:
         source = 'Купленные прокси' if pinned == purchased else 'Купленные и загруженные прокси'
         rows.append(('Источник прокси',source))
+    elif pinned:
+        rows.append(('Источник прокси','Подтверждённые личные прокси'))
     elif source:=PROXY_SOURCE_LABELS.get(t.get('proxy_mode')):
         rows.append(('Источник прокси',source))
     errors=preflight.get('reply_link_error_lines')
@@ -473,6 +478,8 @@ def task_metrics(t:dict,*,queue_paused:bool=False)->list[tuple[str,str]]:
     if t['state']=='queued':
         stage = {QUEUED_POOL_CHANGE:'Ожидается подтверждение пула',
                  'short_link_retry':'Ожидание повторной проверки ссылки',
+                 'owner_proxy_unverified':'Ожидание подтверждения личных прокси',
+                 'owner_pool_conflict':'Нужно выбрать свою папку',
                  'account_folder_mismatch':'Ожидание сверки пула аккаунтов',
                  'account_check_unavailable':'Ожидание проверки пула аккаунтов',
                  'slots_unavailable':'Сервис очереди временно недоступен',
@@ -661,8 +668,9 @@ def task_status(t:dict)->str:
     state=t['state']
     if account_launch_rejected(t):return '! Заказ не запущен'
     if state=='queued' and t.get('error_code')==QUEUED_POOL_CHANGE:return '! Нужно подтвердить новый пул'
+    if state=='queued' and t.get('error_code')=='owner_pool_conflict':return '! Выбери свою папку'
     if state=='queued' and (t.get('fire_at') or 0)>now():return '◷ По расписанию'
-    if state=='queued' and t.get('error_code') in ('personal_proxy_required','personal_proxy_replacement','purchased_proxy_required','purchased_proxy_policy_required'):
+    if state=='queued' and t.get('error_code') in ('personal_proxy_required','personal_proxy_replacement','purchased_proxy_required','purchased_proxy_policy_required','owner_proxy_unverified','shared_proxy_mode_conflict'):
         return '! Ожидает проверки прокси'
     if state=='queued' and (t.get('proxy_held') or t.get('error_code')=='personal_proxy_exhausted'):
         return '◷ Ожидает трафика'

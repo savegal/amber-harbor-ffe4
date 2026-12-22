@@ -499,6 +499,7 @@ def test_accounts_burned_alert_includes_pool_context_buttons_and_alerts_distinct
         try:
             cabinet.worker.config = Config('fake', '', OWNER, database_path=':memory:', dispatch_enabled=True)
             cabinet.app.db.owner_id = OWNER
+            cabinet.app.db.unassign(MEMBER,'member-account')
             t1 = app.db.queue_task(OWNER, 'Первый сбор', 'fetch', {'awemeIds': ['7420000000000000000'], 'accountFolder': '', 'assets': {'accountIds': ['a1', 'w1', 'e1']}})
             t2 = app.db.queue_task(OWNER, 'Второй сбор', 'fetch', {'awemeIds': ['7420000000000000001'], 'accountFolder': '', 'assets': {'accountIds': ['a1', 'w1', 'e1']}})
             await cabinet.worker.tick()

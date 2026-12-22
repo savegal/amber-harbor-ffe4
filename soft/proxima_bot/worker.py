@@ -26,7 +26,7 @@ from .presentation import h, keyboard, public_system_text
 from .provider_alerts import request_diagnostic
 from .proxy_traffic import (assign_personal_proxies, ensure_proxy_workspace_idle, personal_account_has_proxy, personal_proxy_inventory,
                             PROXY_BUDGET_HOLD, PROXY_FINDINGS, personal_binding_ready, proxy_row_status, shared_proxy_remaining,
-                            tokora_account_ready, verify_shared_proxy_inventory, verify_tokora_accounts)
+                            tokora_account_ready, verify_shared_proxy_inventory, verify_tokora_accounts, verify_owned_pinned_accounts)
 
 if TYPE_CHECKING:
     from .flash_lite import ManagedLiteProxies
@@ -107,6 +107,20 @@ async def proxy_resume_allowed(job,store,api,config,dispatch_allowed=None,member
     try:
         if member_dispatch_allowed and not await member_dispatch_allowed(uid):
             return False
+        if store.owner_requires_pinned_proxies(uid):
+            ids=payload_account_ids(json.loads(job['launch_payload_json'] or '{}'))
+            folder=verified_launch_folder(job,config.owner_id)
+            if not folder or store.owner_pool_conflict(uid,ids,folder):
+                return False
+            versions=store.account_action_versions(ids)
+            accounts=await api.accounts_in_folder(folder,expected_count=len(ids))
+            if set(accounts)!=set(ids):
+                return False
+            bindings=await verify_owned_pinned_accounts(api,store,uid,ids)
+            if (bindings!=store.launch_proxy_bindings(job['task_id'])
+                    or store.account_actions_pending(ids) or store.account_check_pending()
+                    or store.account_action_versions(ids)!=versions):
+                return False
         if mode=='purchased' or store.requires_paid_tokora(uid,mode) or mode=='personal':
             folder=verified_launch_folder(job,config.owner_id)
             if not folder:
@@ -347,7 +361,16 @@ class Worker:
             issues={}
             paid_run=(job['proxy_mode']=='purchased' or self.store.requires_paid_tokora(job['user_id'],job['proxy_mode']))
             hold_code=''
-            if own_run and (state in TERMINAL_STATES or state=='running' and (not deadline or now()<deadline)):
+            if self.store.owner_requires_pinned_proxies(job['user_id']) and state=='running' and (not deadline or now()<deadline):
+                try:
+                    ids=payload_account_ids(json.loads(job.get('launch_payload_json') or '{}'))
+                    bindings=await verify_owned_pinned_accounts(self.tokora,self.store,job['user_id'],ids)
+                    if bindings!=self.store.launch_proxy_bindings(task_id):
+                        raise ValueError('Изменилась подтверждённая привязка.')
+                except (ApiError,ValueError):
+                    issues={'unknown':[]}
+                    hold_code='owner_proxy_unverified'
+            elif own_run and (state in TERMINAL_STATES or state=='running' and (not deadline or now()<deadline)):
                 try:
                     inventory,_=await personal_proxy_inventory(self.tokora)
                     accounts=await self.tokora.accounts_for(list(personal_bindings))
@@ -401,7 +424,7 @@ class Worker:
                 result={**result,**stopped}
                 state=snapshot_state(result,state)
                 proxy_error=hold_code
-            elif state=='paused' and job['error_code'] in ('personal_proxy_required','purchased_proxy_required'):
+            elif state=='paused' and job['error_code'] in ('personal_proxy_required','purchased_proxy_required','owner_proxy_unverified'):
                 proxy_error=job['error_code']
             if deadline and now() >= deadline and state not in TERMINAL_STATES and state!='stopping':
                 result=await self.tokora.stop(job['upstream_id'])
@@ -718,6 +741,14 @@ class Worker:
             if assigned and (set(requested)!=set(assigned) or set(confirmed)!=set(assigned)):
                 self.store.defer_launch(task_id,'queued',QUEUED_POOL_CHANGE,0,{})
                 return
+        if (current['user_id']==self.config.owner_id and requested
+                and self.store.owner_pool_conflict(current['user_id'],requested,payload.get('accountFolder'))):
+            if previous=='reconcile':
+                self.store.hold_reconciliation(task_id)
+                await self.alert('owner_pool_conflict',task_id)
+            else:
+                self.store.defer_launch(task_id,previous,'owner_pool_conflict',now()+FOLDER_RETRY_SECONDS,{})
+            return
         if not requested or requested != self.store.eligible_task_accounts(current['user_id'],requested,self.config.owner_id):
             if previous=='reconcile':
                 self.store.hold_reconciliation(task_id)
@@ -833,12 +864,18 @@ class Worker:
             try:
                 reason=await verify_tokora_accounts(self.tokora,payload_account_ids(payload))
             except (ApiError,ValueError):
-                reason='purchased_proxy_required'
+                reason='shared_proxy_check_pending'
             if reason:
                 self.store.defer_launch(task_id,previous,reason,now()+60,{})
                 return
         proxy_bindings = None
-        if current['proxy_mode'] == 'personal':
+        if self.store.owner_requires_pinned_proxies(current['user_id']):
+            try:
+                proxy_bindings=await verify_owned_pinned_accounts(self.tokora,self.store,current['user_id'],payload_account_ids(payload))
+            except (ApiError,ValueError):
+                self.store.defer_launch(task_id,previous,'owner_proxy_unverified',now()+60,{})
+                return
+        elif current['proxy_mode'] == 'personal':
             try:
                 reason, bindings = await self.personal_proxy_readiness(current['user_id'], payload_account_ids(payload), check=False)
             except (ApiError, ValueError):
@@ -1032,6 +1069,10 @@ class Worker:
                 scoped=await self.tokora.accounts_in_folder(explicit_folder,expected_count=None)
                 folder=explicit_folder
             else:
+                if folder is None and not is_owner and state=='queued':
+                    bound=getattr(self.store,'member_import_folder',lambda _:None)(job['user_id'])
+                    if isinstance(bound,str) and ACCOUNT_FOLDER_ID.fullmatch(bound):
+                        folder=bound
                 if folder is None:
                     accounts=await self.tokora.accounts_for(requested)
                     folders={account.get('folderId') or ('none' if is_owner else None)
@@ -1049,11 +1090,21 @@ class Worker:
         except ApiError as exc:
             await self._defer_pool_api_error(task_id,state,stage,exc)
             return None
+        if is_owner and self.store.owner_pool_conflict(job['user_id'],list(scoped),explicit_folder):
+            if state=='reconcile':
+                self.store.hold_reconciliation(task_id)
+                await self.alert('owner_pool_conflict',task_id)
+            else:
+                self.store.defer_launch(task_id,state,'owner_pool_conflict',now()+FOLDER_RETRY_SECONDS,{**stage,'phase':'waiting'})
+            return None
         if owner_cabinet and state=='queued':
             refreshed=await self._confirm_owner_cabinet_scope(job,payload,requested,explicit_folder,scoped,account_versions,stage)
             if refreshed is None:
                 return None
             requested,scoped,payload=refreshed
+            if self.store.owner_pool_conflict(job['user_id'],requested,explicit_folder):
+                self.store.defer_launch(task_id,state,'owner_pool_conflict',now()+FOLDER_RETRY_SECONDS,{**stage,'phase':'waiting'})
+                return None
             stage={'phase':'checking','requested':len(requested)}
         elif owner_cabinet and state=='reconcile':
             if not scoped:

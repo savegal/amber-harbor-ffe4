@@ -175,21 +175,24 @@ class AccountImportUI:
         user=self.db.user(target) or {}
         return user.get('full_name') or (f'@{user["username"]}' if user.get('username') else 'Трафер')
 
+    def guarded_member_import(self,uid:int,target:int)->bool:
+        return not self.app.owner(uid) or (not self.app.owner(target) and self.db.managed_account_isolation())
+
     async def start(self,uid:int,target:int)->None:
         if not self.can_import(uid,target):return
         if not 0<target<=MAX_USER_ID or (target!=uid and not self.db.user(target)):
             return await self.app.say(uid,'Трафер не найден. Открой его карточку в админке.')
         if self.running_id:return await self.show_running(uid)
         folder_id=self.db.member_import_folder(target) if self.app.owner(uid) and target!=uid else None
-        if not self.app.owner(uid):
-            assigned=set(self.db.account_ids(uid))
-            saved_folder=self.db.member_import_folder(uid)
+        if self.guarded_member_import(uid,target):
+            assigned=set(self.db.account_ids(target))
+            saved_folder=self.db.member_import_folder(target)
             try:
                 if saved_folder:
                     # The worker verifies the folder and its current contents before writing.
                     folder_id=saved_folder
                 elif assigned:
-                    folder_id=await self.member_folder(uid,assigned)
+                    folder_id=await self.member_folder(target,assigned)
             except (ApiError,ValueError) as exc:
                 message=safe_api_error(exc.code) if isinstance(exc,ApiError) else str(exc)
                 return await self.app.say(uid,message,keyboard([self.back_button(uid,target)]))
@@ -273,7 +276,10 @@ class AccountImportUI:
         rows=[('Получатель',self.target_label(target)[:100]),('Telegram ID',target)] if self.app.owner(uid) else []
         rows.extend([('Получено файлов',len(preview.fingerprints)),('Найдено записей',number(len(preview.accounts))),
                      ('Кабинет',getattr(self.app,'cabinet_name','') or 'Мой пул аккаунтов')])
-        if not self.app.owner(uid):
+        guarded=self.guarded_member_import(uid,target)
+        if guarded:
+            if self.app.owner(uid):
+                rows.append(('Импорт в','Личная папка '+str(data['folder_id']) if data.get('folder_id') else 'Новая личная папка'))
             required={'multi_sids','sessionid'}
             missing=sum(not required.issubset({cookie.get('name') for cookie in entry['cookies'] if cookie.get('value')})
                         for entry in preview.accounts)
@@ -284,14 +290,14 @@ class AccountImportUI:
                     'запись будет пропущена без обновления чужого аккаунта.'
                     if getattr(self.db,'paid_tokora_only',False) or getattr(self.db,'owned_proxies_only',False)
                     else 'Для проверки UID нужен полный экспорт сессии с multi_sids и sessionid.')
-        if self.app.owner(uid):
+        if self.app.owner(uid) and not guarded:
             rows.append(('Импорт в',import_folder_label(data)))
         rich,plain=table_html('▤ Проверка импорта',rows,
                               (notice or 'Можно добавить ещё файл. Подтверждение доступно 5 минут.')+
                               ' Выход в главное меню до запуска отменит подготовку.')
         await self.app.tg.rich(uid,rich,plain,keyboard(
             [(f'✓ Импортировать {number(len(preview.accounts))} записей','acctimp:apply:'+preview.token,'success')],
-            [('▤ Выбрать папку','acctimp:folders:'+preview.token,None)] if self.app.owner(uid) else [],
+            [('▤ Выбрать папку','acctimp:folders:'+preview.token,None)] if self.app.owner(uid) and not guarded else [],
             [('× Отменить','acctimp:discard:'+preview.token,'danger')]))
 
     async def show_busy_preview(self,uid:int,preview:FilePreview,reason:str)->None:
@@ -309,13 +315,16 @@ class AccountImportUI:
             return await self.app.say(uid,'Этот экран импорта устарел. Открой аккаунты получателя заново.')
         self._touch_preview(uid)
         target=draft['data']['target']
+        if self.guarded_member_import(uid,target):
+            return await self.show_preview(uid,target,preview,'Для участника используется только его личная папка.')
         items=[]
         notice='Выбери папку кабинета, в которую попадут импортированные аккаунты.'
         try:
             res=await self.app.api.call('GET','/v1/account-folders',retries=0)
             if isinstance(res,dict) and res.get('available') is not False:
                 items=[item for item in (res.get('items') or [])
-                       if isinstance(item,dict) and ACCOUNT_FOLDER_ID.fullmatch(str(item.get('id') or ''))]
+                       if isinstance(item,dict) and ACCOUNT_FOLDER_ID.fullmatch(str(item.get('id') or ''))
+                       and not self.db.owner_pool_conflict(uid,[],item['id'])]
             elif isinstance(res,dict) and res.get('available') is False:
                 notice='Папки в кабинете недоступны.'
         except ApiError:
@@ -356,6 +365,10 @@ class AccountImportUI:
             return await self.app.say(uid,'Этот экран импорта устарел. Открой аккаунты получателя заново.')
         self._touch_preview(uid)
         target=draft['data']['target']
+        if self.guarded_member_import(uid,target):
+            return await self.show_preview(uid,target,preview,'Для участника используется только его личная папка.')
+        if self.db.owner_pool_conflict(uid,[],fid):
+            return await self.show_preview(uid,target,preview,'Эта папка закреплена за другим участником.')
         data={k:v for k,v in draft['data'].items() if k!='folders'}
         folders_map=draft['data'].get('folders') if isinstance(draft['data'].get('folders'),dict) else {}
         if fid=='back':
@@ -437,13 +450,14 @@ class AccountImportUI:
             return await self.show_busy_preview(uid,preview,'Аккаунты или кабинет заняты заказом либо проверкой.')
         folder_id=str(draft['data'].get('folder_id') or '')
         accounts=preview.accounts
-        if not self.app.owner(uid):
+        guarded=self.guarded_member_import(uid,target)
+        if guarded:
             accounts=[{'cookies':entry['cookies']} for entry in accounts]
         elif draft['data'].get('folder_mode')=='none':
             accounts=[{key:value for key,value in entry.items() if key!='folderId'} for entry in accounts]
         elif ACCOUNT_FOLDER_ID.fullmatch(folder_id):
             accounts=[{**entry,'folderId':folder_id} for entry in accounts]
-        await self.launch(uid,target,accounts,expected_folder=folder_id if not self.app.owner(uid) else None,
+        await self.launch(uid,target,accounts,expected_folder=folder_id if guarded else None,
                           preview_token=preview.token)
 
     async def show_history(self,uid:int,target:int,page:int)->None:
@@ -846,7 +860,7 @@ class AccountImportUI:
     async def run_import(self,uid:int,target:int,import_id:str,accounts:list[dict],
                          summary:ImportSummary,*,expected_folder:str|None=None,preview_token:str|None=None,
                          started_at:int|None=None)->None:
-        self_service=not self.app.owner(uid)
+        self_service=self.guarded_member_import(uid,target)
         expected_pool=set()
         folder_id=None
         metadata={'created_at':started_at or now(),'journal_version':1}
@@ -859,7 +873,7 @@ class AccountImportUI:
 
         def allowed():
             return self.can_import(uid,target) and (not self_service or (
-                self.db.member_import_folder(uid)==folder_id and set(self.db.account_ids(uid))==expected_pool))
+                self.db.member_import_folder(target)==folder_id and set(self.db.account_ids(target))==expected_pool))
 
         def progress(result:ImportSummary)->None:
             nonlocal summary
@@ -869,21 +883,29 @@ class AccountImportUI:
         state='interrupted'
         try:
             if self_service:
-                expected_pool=set(self.db.account_ids(uid))
-                with self.db.account_action(None,user_id=uid):
+                expected_pool=set(self.db.account_ids(target))
+                with self.db.account_action(None,user_id=target):
                     if not self.can_import(uid,target):raise ValueError('Доступ к импорту закончился.')
                     if self.db.account_check_pending():raise ValueError('Дождись окончания общей проверки аккаунтов.')
                     if expected_folder=='' and expected_pool:
                         raise ValueError('Настройки пула изменились. Открой импорт заново.')
-                    if not expected_pool and not self.db.member_import_folder(uid) and not expected_folder:
-                        folder_id=await self.create_member_folder(uid)
+                    if self.stop_requested:raise ValueError('Импорт остановлен.')
+                    if not expected_pool and not self.db.member_import_folder(target) and not expected_folder:
+                        folder_id=await self.create_member_folder(target,actor=uid if uid!=target else None)
                     else:
-                        folder_id=await self.member_folder(uid,expected_pool)
+                        folder_id=await self.member_folder(target,expected_pool)
                     if expected_folder and folder_id!=expected_folder:
                         raise ValueError('Настройки пула изменились. Открой импорт заново.')
                     if not self.can_import(uid,target):raise ValueError('Доступ к импорту закончился.')
-                    self.db.bind_member_import_folder(uid,folder_id)
+                    self.db.bind_member_import_folder(target,folder_id)
                 accounts=[{'cookies':entry['cookies'],'folderId':folder_id} for entry in accounts]
+            elif self.db.owner_requires_pinned_proxies(uid):
+                # The owner-only import route does not yet prove ownership of
+                # a proxy before a new account is checked by the provider.
+                raise ValueError('Импорт владельца в общем кабинете пока не подтверждает личный источник прокси. Чужой трафик не будет использован.')
+            elif self.db.managed_account_isolation() and any(
+                    self.db.owner_pool_conflict(uid,[],entry.get('folderId')) for entry in accounts):
+                raise ValueError('В файле выбрана папка участника. Выбери свою папку для импорта.')
             def record_entry(number,outcome,detail):
                 # Commit the item, owner access and journal together. The earlier
                 # "writing" marker survives interruption until this COMMIT.
@@ -924,7 +946,7 @@ class AccountImportUI:
             self.running_id=None
         preview=self.previews.get(uid)
         if (preview_token and preview and preview.token==preview_token and not summary.attempted
-                and summary.stopped.startswith('Дождись')):
+                and summary.stopped.startswith(('Дождись','Состав пула изменился.'))):
             return await self.show_busy_preview(uid,preview,summary.stopped)
         consume_preview()
         if summary.assigned:

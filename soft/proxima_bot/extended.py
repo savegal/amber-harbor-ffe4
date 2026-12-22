@@ -389,6 +389,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
 
     def soft_proxy_source_label(self, uid: int) -> str:
         mode = self.db.order_proxy_mode(uid)
+        if self.db.owner_requires_pinned_proxies(uid):
+            return 'Твои прокси · с проверкой закрепления'
         if mode == 'personal':
             return 'Твои прокси'
         if mode == 'purchased':
@@ -919,15 +921,17 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 return [],'Аккаунты',None,'Не удалось подтвердить исходный пул. Создай новый заказ.'
         mode = 'all' if pref in (None,'','all') else pref
         if mode=='assigned':
-            ids = self.db.account_ids(uid)
+            ids = self.db.eligible_task_accounts(uid,self.db.account_ids(uid),uid)
             if not ids:
-                return [],'Назначенный пул',None,'Назначенный пул пуст. Выбери общий пул кабинета или папку в «Папках кабинета».'
+                return [],'Назначенный пул',None,'Назначенный пул пуст. Выбери свою папку в «Папках кабинета».'
             return ids,'Назначенный пул',None,''
+        if self.db.owner_pool_conflict(uid,[],'' if mode=='all' else mode):
+            return [],'Папки кабинета',None,'Для твоих заказов выбери свою отдельную папку. Пул участника защищён.'
         try:
             if mode=='all':
                 accounts = {aid: account async for aid,account in self.workspace_accounts()}
                 if not accounts and not retry_id:
-                    local_ids = self.db.account_ids(uid)
+                    local_ids = self.db.eligible_task_accounts(uid,self.db.account_ids(uid),uid)
                     if local_ids:
                         return local_ids,'Назначенный пул',None,''
             elif mode=='none' or ACCOUNT_FOLDER_ID.fullmatch(mode):
@@ -939,6 +943,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         except ValueError:
             return [],'Папки кабинета',None,'Выбранная папка некорректна. Выбери пул в списке папок кабинета.'
         ids = sorted(accounts)
+        if self.db.owner_pool_conflict(uid,ids,'' if mode=='all' else mode):
+            return [],'Папки кабинета',None,'В пуле есть аккаунты участника. Выбери свою отдельную папку.'
         if not ids:
             empty_msg = ('В кабинете нет доступных аккаунтов. Проверь список аккаунтов или папки кабинета.' if mode=='all'
                          else 'Аккаунтов без папки сейчас нет. Выбери другой пул в «Папках кабинета».' if mode=='none'
@@ -1690,7 +1696,9 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         pool_warning,pool_buttons=self._preview_pool_health(uid,d,entries)
         if data.get('retry_order_id'):
             entries.insert(0,('Повтор заказа','№ '+data['retry_order_id']))
-        if source:=PROXY_SOURCE_LABELS.get(self.db.order_proxy_mode(uid)):
+        if self.db.owner_requires_pinned_proxies(uid):
+            entries.append(('Источник прокси','Твои прокси · требуется подтверждение'))
+        elif source:=PROXY_SOURCE_LABELS.get(self.db.order_proxy_mode(uid)):
             entries.append(('Источник прокси',source))
         if template:entries.insert(0,('Шаблон',template['name']))
         videos=list(dict.fromkeys(map(video_target,data.get('videos') or [])))
@@ -2234,6 +2242,9 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         try:
             if folder is not None:
                 accounts=await self.api.accounts_in_folder(folder)
+                if self.db.owner_pool_conflict(uid,list(accounts),folder):
+                    return await self.say(uid,'Эта папка содержит аккаунты участника. Выбери свой пул.',
+                                          keyboard([('Выбрать другую',route,None)],back))
                 if not any(session_state(a)=='active' for a in accounts.values()):
                     return await self.say(uid,'В этой папке нет активных аккаунтов.',keyboard([('Выбрать другую',route,None)],back))
                 if not self.db.change_queued_owner_folder(task,uid,folder,sorted(accounts)):
@@ -2243,7 +2254,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             data,folders=await self.read_account_folders()
         except ApiError:
             return await self.say(uid,'Не удалось проверить список аккаунтов. Попробуй ещё раз.',keyboard([('Открыть папки',route,None)],back))
-        choices=[(fid,row['name'],row['count']) for fid,row in folders.items() if row['active']] if data['available'] else []
+        choices=[(fid,row['name'],row['count']) for fid,row in folders.items() if row['active'] and not self.db.owner_pool_conflict(uid,[],fid)] if data['available'] else []
         if data['available'] and data['unassigned']:
             choices.append(('none','Аккаунты без папки',data['unassigned']))
         size=8
@@ -2269,7 +2280,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
         if state=='queued' and t['error_code']==QUEUED_POOL_CHANGE:
             rows.append([('✓ Подтвердить новый пул','orderpool:'+task_id,'primary')])
         if (state=='queued' and self.owner(t['user_id']) and not t.get('launch_payload_json')
-                and (t.get('account_pool_wait') or t.get('error_code')) in ('accounts_reserved','accounts_reserved_paused')):
+                and (t.get('account_pool_wait') or t.get('error_code')) in ('accounts_reserved','accounts_reserved_paused','owner_pool_conflict')):
             rows.append([('Выбрать другую папку','orderfolder:'+task_id,'primary')])
         if state=='queued' and t.get('proxy_held'):
             rows.append([('Мой трафик','traffic','primary')])
@@ -2281,7 +2292,7 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
             rows.append([('Проверить и выбрать замену','pp:lite-replace','primary')])
         if state=='queued' and t.get('error_code') == LITE_CHECKING:
             rows.append([('Мои прокси','pp:mine','primary')])
-        if state in ('queued','paused') and t.get('error_code')=='purchased_proxy_required':
+        if state in ('queued','paused') and t.get('error_code') in ('purchased_proxy_required','owner_proxy_unverified','shared_proxy_mode_conflict'):
             rows.append([('Мои прокси','proxies','primary')])
         if started:
             secondary=('▥ Отчёт','report:'+task_id,None) if kind in PUBLICATION_REPORT_KINDS else ('⇩ Экспорт','exports:'+task_id,None)

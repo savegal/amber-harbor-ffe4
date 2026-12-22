@@ -89,7 +89,7 @@ def test_account_import_needs_balance_and_confirmed_tokora_source():
             db.grant_proxy_bytes(7,GB)
             api.mixed=True
             summary=await import_and_assign(api,db,7,[data],self_service=True)
-            assert not api.actions and 'сам выбирает прокси при импорте' in summary.stopped
+            assert not api.actions and 'Изоляция источников прокси' in summary.stopped
             api.mixed=False
             await import_and_assign(api,db,7,[data],self_service=True)
             assert api.actions==['POST'] and db.account_assignee('fresh') is None

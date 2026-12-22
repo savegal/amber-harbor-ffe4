@@ -60,9 +60,9 @@ TEAM_ORDER_FILTERS=(
 )
 TEAM_ORDER_STATES={key for _,key in TEAM_ORDER_FILTERS}
 BLOCKED_ORDER_CODES=(
-    'account_folder_mismatch','account_check_unavailable','admin_action_required',
+    'account_folder_mismatch','owner_pool_conflict','owner_proxy_unverified','account_check_unavailable','admin_action_required',
     'personal_proxy_required','personal_proxy_checking','personal_proxy_exhausted','personal_proxy_replacement',
-    'purchased_proxy_required','purchased_proxy_policy_required','shared_proxy_check_pending','shared_proxy_stock_empty',
+    'purchased_proxy_required','purchased_proxy_policy_required','shared_proxy_check_pending','shared_proxy_stock_empty','shared_proxy_mode_conflict',
     'slots_unavailable','account_list_unavailable',
     'missing_proxies','connection_unavailable','local_pool_unknown',
     LIMITS_HOLD,
@@ -832,6 +832,9 @@ class AdminPanelMixin:
                      [('↶ Панель','admin',None)] if target==uid else [('↶ Трафер',f'adm:u:{target}',None)]])
         title='Мой пул' if target==uid else 'Аккаунты трафера'
         text=f'<b>◇ {title}</b> · <code>{target}</code>\nВсего · <code>{number(len(ids))}</code> · стр. {page+1}\n\n'
+        if not self.owner(target):
+            folder=self.db.member_import_folder(target)
+            text+=f'Личная папка · <code>{h(folder)}</code>\n\n' if folder else 'Личная папка · не настроена\n\n'
         text+='\n'.join(lines) if lines else 'Нет назначенных аккаунтов.'
         if account_error:text+='\n\n'+h(account_error)
         await self.say(uid,text,self.owner_keyboard(*rows))

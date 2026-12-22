@@ -12,7 +12,7 @@ from .bot import safe_api_error
 from .db import MAX_USER_ID, OPEN_STATES, now
 from .operations import VALID_ID
 from .presentation import h, keyboard, number, table_html
-from .proxy_traffic import member_account_proxies
+from .proxy_traffic import member_account_proxies, verify_owned_pinned_accounts
 
 log = logging.getLogger(__name__)
 POOL_CHECK_COOLDOWN = 15 * 60
@@ -41,6 +41,8 @@ async def read_workspace_account_check(api, db) -> dict:
 
 async def start_workspace_account_check(api, db) -> dict:
     with db.account_action(None):
+        if db.owner_requires_pinned_proxies(getattr(db,'owner_id',None)):
+            raise ValueError('Общая проверка отключена: выбери проверку своего пула или пула конкретного участника.')
         current = await api.call('GET', '/v1/accounts/check', retries=0)
         state = check_status(current)
         if state == 'active':
@@ -299,6 +301,10 @@ class PoolChecks:
                 return None
             try:
                 with self.db.account_action(aid, user_id=target):
+                    if self.db.owner_requires_pinned_proxies(target):
+                        await verify_owned_pinned_accounts(self.app.api,self.db,target,[aid])
+                    elif self.db.managed_account_isolation() and self.app.owner(uid) and uid!=target:
+                        await member_account_proxies(self.app.api,self.db,target,[aid])
                     account = await self.app.api.call('POST', f'/v1/accounts/{aid}/check', retries=0, background=True)
             except ValueError:
                 return 'busy'

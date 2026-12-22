@@ -551,8 +551,22 @@ class Store(ProxyTrafficStore):
     def has_other_account_assignees(self, uid:int) -> bool:
         return self.conn.execute('SELECT 1 FROM accounts WHERE user_id<>? LIMIT 1',(uid,)).fetchone() is not None
 
+    def managed_account_isolation(self) -> bool:
+        return bool(getattr(self,'paid_tokora_only',False) or getattr(self,'owned_proxies_only',False))
+
+    def owner_pool_conflict(self, uid:int, ids:list[str], folder:str|None=None) -> bool:
+        """Administrative visibility is not permission to use another member's account."""
+        if not self.managed_account_isolation():
+            return False
+        if folder == '' and self.has_other_account_assignees(uid):
+            return True
+        assignee=getattr(self,'member_import_folder_assignee',lambda _:None)(folder) if isinstance(folder,str) and folder else None
+        return assignee not in (None,uid) or any(self.account_assignee(aid) not in (None,uid) for aid in ids)
+
     def eligible_task_accounts(self, uid:int, ids:list[str], owner_id:int|None) -> list[str]:
         if uid == owner_id:
+            if self.managed_account_isolation():
+                return [aid for aid in ids if self.account_assignee(aid) in (None,uid)]
             return list(ids)
         assigned = set(self.account_ids(uid))
         return [aid for aid in ids if aid in assigned]
@@ -616,6 +630,8 @@ class Store(ProxyTrafficStore):
                 if queued>=max_open:raise ValueError('Превышено количество одновременно ожидающих задач.')
             ids=payload_account_ids(payload)
             owner_id=getattr(self,'owner_id',None)
+            if uid==owner_id and self.owner_pool_conflict(uid,ids,payload.get('accountFolder')):
+                raise ValueError('В пуле есть аккаунты участника. Выбери свою отдельную папку.')
             if not ids or ids != self.eligible_task_accounts(uid,ids,owner_id):
                 raise ValueError('Назначенные аккаунты изменились. Проверь заказ и подтверди его снова.')
             if (followup_source or draft_token is not None) and owner_id is not None and uid != owner_id and set(ids) != set(self.account_ids(uid)):
@@ -781,7 +797,8 @@ class Store(ProxyTrafficStore):
         payload['accountFolder']=folder
         payload['assets']={**payload.get('assets',{}),'accountIds':ids}
         with self._write_transaction():
-            if self.account_pool_wait(task,ids) or self.account_actions_pending(ids):
+            if (self.owner_pool_conflict(uid,ids,folder) or self.account_pool_wait(task,ids)
+                    or self.account_actions_pending(ids)):
                 return False
             return self.conn.execute("""UPDATE tasks SET payload_json=?,error_code='',preflight_json='{}',
                 target_retry_at=0,updated_at=? WHERE task_id=? AND user_id=? AND state='queued'
@@ -859,6 +876,7 @@ class Store(ProxyTrafficStore):
                 and launch_payload.get('accountFolder') == saved_payload.get('accountFolder')
             )
             if (unknown_pool or not launch_ids
+                    or (is_owner and self.owner_pool_conflict(owner_id,list(launch_ids),launch_payload.get('accountFolder')))
                     or (not owner_cabinet_scope and replay_scope is None and (not launch_ids <= saved_ids
                         or saved_ids != set(self.eligible_task_accounts(task['user_id'],list(saved_ids),owner_id))))
                     or launch_ids != set(self.eligible_task_accounts(task['user_id'],list(launch_ids),owner_id))
@@ -867,6 +885,11 @@ class Store(ProxyTrafficStore):
                 return False
             if proxy_bindings is not None and set(proxy_bindings) != launch_ids:
                 return False
+            if self.owner_requires_pinned_proxies(task['user_id']):
+                owned={row[0] for row in self.conn.execute('SELECT proxy_id FROM personal_proxy_lines WHERE user_id=?',
+                                                          (task['user_id'],))}
+                if not proxy_bindings or set(proxy_bindings.values())-owned:
+                    return False
             if expected_state=='reconcile':
                 previous_bindings = self.launch_proxy_bindings(task_id)
                 if previous_bindings is not None and previous_bindings != proxy_bindings:

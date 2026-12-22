@@ -45,7 +45,9 @@ PROXY_FINDINGS = {
 
 
 class ProxySaleInventoryError(ValueError):
-    pass
+    def __init__(self,message,code='shared_proxy_check_pending'):
+        super().__init__(message)
+        self.code=code
 
 
 def proxy_measurement(snapshot):
@@ -145,7 +147,7 @@ async def verify_shared_proxy_inventory(api):
         raise ProxySaleInventoryError('Не удалось подтвердить состав прокси кабинета.')
     own_only=inventory.get('ownOnly')
     if own_only is True:
-        raise ProxySaleInventoryError('Для кабинета включён режим работы только со своими прокси.')
+        raise ProxySaleInventoryError('Для кабинета включён режим работы только со своими прокси.','shared_proxy_mode_conflict')
     lines=inventory.get('tokoraLines')
     # The engine backend lists manual proxies alongside the cabinet's package.
     # Its legacy response has mode and tokoraLines instead of ownOnly. tokoraLines
@@ -158,7 +160,10 @@ async def verify_shared_proxy_inventory(api):
 
 
 async def verify_tokora_accounts(api, ids, *, accounts=None):
-    manual_count = await verify_shared_proxy_inventory(api)
+    try:
+        manual_count = await verify_shared_proxy_inventory(api)
+    except ProxySaleInventoryError as exc:
+        return exc.code
     if not shared_proxy_remaining(await api.call('GET', PROXY_BALANCE_PATH, retries=0)):
         return 'shared_proxy_stock_empty'
     if accounts is None:
@@ -235,6 +240,37 @@ def tokora_account_ready(account):
     return account.get('proxySource')=='tokora' and not account.get('proxy') and not account.get('proxyId')
 
 
+async def verify_owned_pinned_accounts(api,db,uid,ids):
+    """Read-only proof: each account is assigned to uid and pinned to a proxy
+    imported by uid, with the same identity as recorded at import time.
+    Unknown or legacy identities and policies cannot authorize spending.
+    """
+    if not ids or any(db.account_assignee(aid)!=uid for aid in ids):
+        raise ValueError('Не подтверждён личный пул аккаунтов.')
+    data=await api.call('GET',PROXY_LIST,retries=0)
+    items=data.get('items') if isinstance(data,dict) else None
+    if not isinstance(items,list):
+        raise ValueError('Список прокси недоступен.')
+    rows={}
+    for row in items:
+        pid=row.get('id') if isinstance(row,dict) else None
+        if (not isinstance(pid,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',pid)
+                or pid in rows):
+            raise ValueError('Список прокси недоступен.')
+        rows[pid]=row
+    registered=dict(db.conn.execute('SELECT proxy_id,identity FROM personal_proxy_lines WHERE user_id=?',(uid,)))
+    owned={pid:row for pid,row in rows.items()
+           if registered.get(pid)==db.personal_line_identity(row)}
+    ready={pid for pid,row in owned.items() if proxy_row_status(row)=='valid'
+           and proxy_endpoint(row.get('address')) and type(row.get('createdAt')) is int}
+    accounts=await api.accounts_for(ids)
+    if (set(accounts)!=set(ids) or any(row.get('accountId')!=aid
+            or row.get('proxySource') not in ('own','personal') or row.get('proxyPolicy')!='pinned'
+            or not personal_binding_ready(row,ready) for aid,row in accounts.items())):
+        raise ValueError('Не подтверждены твои личные прокси и их закрепление за аккаунтами.')
+    return {aid:row['proxyId'] for aid,row in accounts.items()}
+
+
 async def member_account_proxies(api,db,uid,ids=(),*,importing_new=False):
     """Account imports and session checks can use a proxy before a task exists."""
     if not getattr(db,'owned_proxies_only',False) and not getattr(db,'paid_tokora_only',False):
@@ -246,7 +282,7 @@ async def member_account_proxies(api,db,uid,ids=(),*,importing_new=False):
         manual=await verify_shared_proxy_inventory(api)
         if manual and importing_new:
             # Without an explicit proxy, Tokora may pick a manual line during import.
-            raise ValueError('Попроси владельца подготовить аккаунты с обычными прокси Tokora. Сейчас кабинет сам выбирает прокси при импорте.')
+            raise ValueError('Изоляция источников прокси при импорте в смешанном кабинете не подтверждена. Попроси владельца проверить настройки.')
         if not shared_proxy_remaining(await api.call('GET',PROXY_BALANCE_PATH,retries=0)):
             raise ValueError('Общий запас закончился. Дождись пополнения кабинета.')
         ready=()
@@ -260,6 +296,8 @@ async def member_account_proxies(api,db,uid,ids=(),*,importing_new=False):
             (not personal_binding_ready(row,ready) if ready else not tokora_account_ready(row))
             for aid,row in accounts.items()):
         raise ValueError('Проверь привязки аккаунтов в разделе «Прокси».')
+    if mode=='shared' and manual and any(row.get('proxyPolicy')!='shop' for row in accounts.values()):
+        raise ValueError('В кабинете несколько источников прокси. Нужна подтверждённая изоляция пакетных прокси.')
     return ready,accounts
 
 
@@ -519,6 +557,12 @@ class ProxyTrafficStore:
         value = (proxy_endpoint(row.get('address')), row.get('createdAt'))
         return sha256(repr(value).encode()).hexdigest()
 
+    def owner_requires_pinned_proxies(self,uid):
+        return (uid==getattr(self,'owner_id',None) and self.managed_account_isolation()
+                and (self.has_other_account_assignees(uid)
+                     or self.conn.execute('SELECT 1 FROM personal_proxy_lines LIMIT 1').fetchone() is not None
+                     or bool(getattr(self,'has_member_import_folders',lambda:False)())))
+
     def owned_personal_proxies(self, uid, rows):
         if not getattr(self,'owned_proxies_only',False):
             return rows
@@ -655,6 +699,11 @@ class ProxyTrafficStore:
         if delta == 0:
             return
         user_id, mode = self.conn.execute('SELECT user_id,proxy_mode FROM tasks WHERE task_id=?', (task_id,)).fetchone()
+        # An owner task with a recorded per-account binding proof was launched
+        # on registered personal proxies, not on the purchased package. Keep
+        # the original scheduling mode for compatibility with already queued jobs.
+        if user_id==getattr(self,'owner_id',None) and self.launch_proxy_bindings(task_id):
+            mode='personal'
         month = self.proxy_month(observed_at)
         self.conn.execute('''INSERT INTO proxy_task_usage_monthly VALUES (?,?,?)
             ON CONFLICT(month,task_id) DO UPDATE SET bytes=bytes+excluded.bytes''', (month, task_id, delta))

@@ -358,6 +358,9 @@ class AccountConsoleMixin:
         folders=[(names[fid],fid,f'{number(row["active"])} / {number(row["count"])}') for fid,row in by_id.items()]
         scope_labels={'all':'Все аккаунты кабинета','none':'Аккаунты без папки','assigned':'Мой назначенный пул'}
         caption='Открой папку, чтобы посмотреть аккаунты или изменить её настройки.'
+        if self.db.owner_pool_conflict(uid,[],'' if mode=='all' else mode):
+            scope_labels[mode]='Нужно выбрать свою папку'
+            caption='Выбери свою папку для заказов. Папки участников доступны для просмотра и управления.'
         if not data['available']:
             caption='Сервер сейчас не может показать папки кабинета.'
         rows=[('Папок',number(len(folders))),('Аккаунтов без папки',number(data['unassigned'])),
@@ -374,13 +377,14 @@ class AccountConsoleMixin:
             controls.extend([[(f'Открыть · {name[:40]}','ac:folder:'+fid,None)] for name,fid,_ in visible])
         if data['unassigned']>0 and data['available']:
             controls.append([('Открыть · Без папки','ac:folder_accounts:none:0',None)])
-        if mode!='all':
+        if mode!='all' and not self.db.owner_pool_conflict(uid,[],''):
             controls.append([('Все аккаунты кабинета','ac:order_folder:all',None)])
         if mode!='none' and data['unassigned']>0 and data['available']:
             controls.append([('Аккаунты без папки','ac:order_folder:none',None)])
         controls.extend([[(f'Для моих заказов · {name[:34]}','ac:order_folder:'+folder,None)]
-                         for name,folder,_ in visible if folder!=mode and data['available']])
-        if mode!='assigned' and self.db.account_ids(uid):
+                         for name,folder,_ in visible if folder!=mode and data['available']
+                         and not self.db.owner_pool_conflict(uid,[],folder)])
+        if mode!='assigned' and self.db.eligible_task_accounts(uid,self.db.account_ids(uid),uid):
             controls.append([('Мой назначенный пул','ac:order_folder:assigned',None)])
         await self.tg.rich(uid,rich,plain,self.owner_keyboard(*controls,nav,back))
 
@@ -696,6 +700,9 @@ class AccountConsoleMixin:
             return
         try:
             with self.db.account_action(aid):
+                if self.db.owner_requires_pinned_proxies(uid):
+                    from .proxy_traffic import verify_owned_pinned_accounts
+                    await verify_owned_pinned_accounts(self.api,self.db,uid,[aid])
                 view = await self.api.call('POST','/v1/accounts/'+quote(aid,safe='')+routes[action],retries=0)
         except ValueError as exc:
             return await self.say(uid,h(exc),self.owner_keyboard([('↶ Аккаунт','account:'+aid,None)]))
@@ -1175,6 +1182,9 @@ class AccountConsoleMixin:
                 elif draft['step']=='folder_move':await self.account_move_apply(uid,draft)
         elif action=='order_folder' and len(parts)==1 and (
                 parts[0] in ('clear','all','none','assigned') or ACCOUNT_FOLDER_ID.fullmatch(parts[0])):
+            if self.db.owner_pool_conflict(uid,[],'' if parts[0] in ('clear','all') else parts[0]):
+                return await self.say(uid,'Выбери свою папку: общий пул и папки участников защищены.',
+                                      self.owner_keyboard([('↶ Папки кабинета','ac:folders:0',None)]))
             prefs=self.db.preferences(uid)
             if parts[0] in ('clear','all'):
                 prefs.pop('order_account_folder',None)
