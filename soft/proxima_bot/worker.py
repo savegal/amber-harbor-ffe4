@@ -674,6 +674,9 @@ class Worker:
                 if previous=='queued':
                     self.store.transition(task_id,'queued',error_code='admin_action_required',expected_state=previous)
                 await self.alert(exc.code,task_id)
+            elif previous=='queued' and (exc.status>=500 or exc.code=='connection_unavailable'):
+                self.store.defer_launch(task_id,previous,'slots_unavailable',
+                                        now()+max(15,self.config.poll_seconds,math.ceil(exc.retry_after)),{})
             return
         # An idempotent replay can create the first remote job. Apply the same
         # workspace and subscription guards as on a fresh launch.
@@ -804,6 +807,8 @@ class Worker:
         if self.dispatch_allowed is not None and not self.dispatch_allowed():
             return
         payload, replay_scope, health = launch
+        if previous=='queued' and not frozen:
+            payload['accountIds']=payload_account_ids(payload)
         if current['proxy_mode']=='personal' and not set(payload_account_ids(payload)).issubset(assigned):
             self.store.defer_launch(task_id,previous,'personal_proxy_required',now()+60,{})
             return
@@ -1037,6 +1042,10 @@ class Worker:
                                 ACCOUNT_FOLDER_ID.fullmatch(candidate) or (is_owner and candidate=='none')):
                             folder=candidate
                 scoped=await self.tokora.accounts_in_folder(folder,expected_count=len(requested)) if folder is not None else {}
+                # The fast count check returns {} when the folder size differs.
+                # Read its actual membership before reporting the number missing.
+                if folder is not None and not scoped and requested:
+                    scoped=await self.tokora.accounts_in_folder(folder,expected_count=None)
         except ApiError as exc:
             await self._defer_pool_api_error(task_id,state,stage,exc)
             return None
@@ -1082,7 +1091,13 @@ class Worker:
             extra_in_folder=len(set(scoped)-set(requested))
             missing_from_folder=len(set(requested)-set(scoped))
             detail=f'Трафер ID {job["user_id"]} · папка {folder or "не найдена"} · не хватает в папке: {missing_from_folder}, лишних в папке: {extra_in_folder}'
-            await self.alert(f'account_folder_mismatch:{task_id}',task_id,detail=detail)
+            event_key=None
+            if getattr(self,'notification_outbox',None) is not None:
+                from hashlib import sha256
+                fingerprint=sha256(repr((folder,sorted(set(requested)-set(scoped)),
+                                         sorted(set(scoped)-set(requested)))).encode()).hexdigest()[:20]
+                event_key=f'worker:{self.notification_workspace}:folder-mismatch:{task_id}:{fingerprint}'
+            await self.alert(f'account_folder_mismatch:{task_id}',task_id,detail=detail,event_key=event_key)
             return None
         if state=='queued':
             result={'phase':'checked','requested':len(requested),**account_counts(requested,scoped)}
@@ -1117,6 +1132,10 @@ class Worker:
             # A later rejection does not disprove an earlier successful start.
             state,error='reconcile','reconcile_review'
             alert=error
+        elif previous=='queued' and exc.status==409 and exc.code=='account_list_unavailable':
+            state,error='queued','account_list_unavailable'
+            delay=300
+            alert=exc.code
         elif exc.status==409 and exc.code=='job_duplicate':
             state,error='failed','job_duplicate'
         elif exc.status==400 and exc.code=='missing_proxies':
@@ -1133,7 +1152,7 @@ class Worker:
         # Recheck readiness on the next attempt, while preserving ambiguous replays.
         self.store.transition(task_id,state,error_code=error,expected_state='starting',
                               clear_launch_payload=previous=='queued' and state=='queued')
-        if error=='missing_proxies' and state=='queued':
+        if error in ('missing_proxies','account_list_unavailable') and state=='queued':
             self.store.defer_launch(task_id,state,error,now()+math.ceil(delay),{})
         elif delay:self.next_dispatch_at=time.monotonic()+delay
         if alert:await self.alert(alert,task_id)

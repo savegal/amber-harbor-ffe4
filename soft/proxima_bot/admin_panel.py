@@ -62,7 +62,8 @@ TEAM_ORDER_STATES={key for _,key in TEAM_ORDER_FILTERS}
 BLOCKED_ORDER_CODES=(
     'account_folder_mismatch','account_check_unavailable','admin_action_required',
     'personal_proxy_required','personal_proxy_checking','personal_proxy_exhausted','personal_proxy_replacement',
-    'purchased_proxy_required','shared_proxy_check_pending','shared_proxy_stock_empty',
+    'purchased_proxy_required','purchased_proxy_policy_required','shared_proxy_check_pending','shared_proxy_stock_empty',
+    'slots_unavailable','account_list_unavailable',
     'missing_proxies','connection_unavailable','local_pool_unknown',
     LIMITS_HOLD,
 )

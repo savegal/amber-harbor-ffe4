@@ -129,8 +129,8 @@ def test_every_declared_operation_has_a_verified_route(tmp_path):
                         assert json.loads(output.read_bytes()) == {}
         finally:
             await runner.cleanup()
-        assert len(ids) == 120 and len(seen) == 104
-        assert counts == {'op/cli': 68, 'cli': 36, 'managed': 16}
+        assert len(ids) == 130 and len(seen) == 109
+        assert counts == {'op/cli': 69, 'cli': 40, 'managed': 21}
 
     asyncio.run(run())
 

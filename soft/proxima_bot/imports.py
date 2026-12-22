@@ -6,6 +6,7 @@ import gzip
 import io
 import json
 import math
+import re
 import tarfile
 import time
 from collections.abc import Callable
@@ -155,16 +156,19 @@ def parse_account_file(content:bytes,suffix:str)->list[dict]:
             raise ValueError(f'Некорректные cookies у записи №{number}.')
         if 'proxy' in entry and 'proxyId' in entry:
             raise ValueError(f'У записи №{number} укажи один способ привязки прокси.')
-        accounts[number-1] = {key:value for key,value in entry.items() if key in schema['properties']}
+        accounts[number-1] = {key:value for key,value in entry.items() if key in schema['properties']
+                              and key not in ('mode','folderGuard','proxySource')}
     return accounts
 
 
 MAX_IMPORT_CONCURRENCY = 8
 MAX_IMPORT_RETRY_AFTER = 300
-_FATAL_CODES = ('missing_proxies', 'plan_account_limit')
+_FATAL_CODES = ('missing_proxies', 'plan_account_limit', 'isolation_unavailable', 'isolation_proxy_required')
 _STOP_MESSAGES = {
     'missing_proxies': 'в кабинете нет рабочих прокси',
     'plan_account_limit': 'достигнут лимит аккаунтов кабинета',
+    'isolation_unavailable': 'Сервис ещё не поддерживает безопасный импорт в личный пул. Повтори позже.',
+    'isolation_proxy_required': 'Для безопасного импорта нужен подтверждённый источник прокси.',
 }
 
 
@@ -264,7 +268,7 @@ def _is_fatal_import_error(exc: ApiError) -> bool:
 
 
 async def _precheck_entry(pacer: _ImportPacer, api: Tokora, db: Store, uid: int, entry: dict,
-                          *, self_service: bool = False) -> tuple[str, bool | None, str | None, str | None]:
+                          *, self_service: bool = False, guarded: bool = False) -> tuple[str, bool | None, str | None, str | None]:
     check = await pacer.call(api, 'POST', '/v1/accounts/import/check', payload={'cookies': entry['cookies']})
     exists, aid = check.get('exists'), check.get('accountId')
     if 'exists' not in check or 'accountId' not in check or (exists is not None and type(exists) is not bool):
@@ -274,7 +278,9 @@ async def _precheck_entry(pacer: _ImportPacer, api: Tokora, db: Store, uid: int,
         identified_uid = None
     if self_service and exists is False:
         if not identified_uid or check.get('hidden') is not False:
-            return 'unverified', exists, None, None
+            # A hidden existing account is never eligible for a guarded update.
+            if not guarded or check.get('hidden') is True:
+                return 'unverified', exists, None, None
     if exists is True:
         if not isinstance(aid, str) or not VALID_ID.fullmatch(aid):
             raise ApiError('invalid_response')
@@ -284,7 +290,10 @@ async def _precheck_entry(pacer: _ImportPacer, api: Tokora, db: Store, uid: int,
     elif aid is not None:
         raise ApiError('invalid_response')
     elif exists is None and (self_service or db.has_other_account_assignees(uid)):
-        return 'unverified', exists, None, None
+        # Only the new atomic createOnly + strict import can safely handle
+        # an unknown UID. Do not relax this check for older/unmanaged imports.
+        if not guarded or check.get('hidden') is True:
+            return 'unverified', exists, None, None
     return '', exists, aid, identified_uid
 
 
@@ -302,7 +311,8 @@ async def _write_entry(pacer: _ImportPacer, api: Tokora, entry: dict, *,
             or type(result.get('ready')) is not bool or type(result.get('created')) is not bool
             or (exists is True and (account_id != aid or result['created']))):
         raise ImportWriteUnconfirmed()
-    if self_service and (not entry.get('folderId') or (exists is False and not result['created'])):
+    if self_service and (not entry.get('folderId') or
+                         ((exists is False or entry.get('mode')=='createOnly') and not result['created'])):
         raise ImportWriteUnconfirmed()
     return result
 
@@ -453,6 +463,12 @@ def _record_api_failure(summary: ImportSummary, exc: ApiError) -> tuple[str, dic
                   and code.replace('_', 'a').isalnum() else 'invalid_response'),
         'diagnostic': request_diagnostic(exc),
     }
+    if exc.status==409 and code in ('account_exists','account_folder_conflict'):
+        summary.conflicts += 1
+        return 'conflicts',detail,False
+    if exc.status==422 and code=='uid_unresolved':
+        summary.unverified += 1
+        return 'unverified',detail,False
     fatal = _is_fatal_import_error(exc)
     if fatal:
         summary.stopped = ('Сервис ограничил число запросов. Оставшиеся записи можно загрузить позже.'
@@ -482,6 +498,12 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
             on_progress(summary)
     pacer=_ImportPacer(wait_progress)
     batch_size=max(1,min(concurrency,MAX_IMPORT_CONCURRENCY))
+    guarded = self_service and bool(getattr(db,'owned_proxies_only',False) or getattr(db,'paid_tokora_only',False))
+    # Never trust a folder or protection mode from the uploaded file.
+    if guarded and any(not isinstance(entry.get('folderId'),str) or
+                       not re.fullmatch(r'[0-9a-f]{8}',entry['folderId']) for entry in accounts):
+        summary.stopped='Не подтверждена личная папка для безопасного импорта.'
+        return summary
 
     # Retain only an in-memory identifier for a timeout. Never replay its POST.
     isolated_uid = None
@@ -518,7 +540,7 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                         if signature not in seen_cookies:
                             representatives.setdefault(signature,idx)
                     results=await asyncio.gather(*(
-                        _precheck_entry(pacer,api,db,uid,batch[idx][1],self_service=self_service)
+                        _precheck_entry(pacer,api,db,uid,batch[idx][1],self_service=self_service,guarded=guarded)
                         for idx in representatives.values()
                     ),return_exceptions=True)
                     checks=dict(zip(representatives,results))
@@ -574,10 +596,19 @@ async def import_and_assign(api:Tokora,db:Store,uid:int,accounts:list[dict],*,
                         require_tokora=not ready and getattr(db,'paid_tokora_only',False)
                         for idx in write_indices:
                             number,entry=batch[idx]
-                            entry={k:v for k,v in entry.items() if k not in ('proxy','proxyId')}
+                            entry={k:v for k,v in entry.items() if k not in
+                                   ('proxy','proxyId','proxySource','mode','folderGuard')}
                             if ready:
                                 previous=existing.get(check_meta[idx][1])
                                 entry['proxyId']=previous['proxyId'] if previous else ready[(number-1)%len(ready)]
+                            elif require_tokora:
+                                entry['proxySource']='tokora'
+                            if guarded:
+                                if not ready and not require_tokora:
+                                    raise ValueError('Для безопасного импорта нужен подтверждённый источник прокси.')
+                                entry['folderGuard']='strict'
+                                if check_meta[idx][0] is not True:
+                                    entry['mode']='createOnly'
                             batch[idx]=(number,entry)
                     if should_stop and should_stop():
                         summary.stopped='Остановлено пользователем' if self_service else 'остановлено владельцем'

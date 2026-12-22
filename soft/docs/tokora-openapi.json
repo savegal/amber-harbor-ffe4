@@ -339,6 +339,156 @@
         ],
         "type": "object"
       },
+      "AccountIdentifyCounts": {
+        "properties": {
+          "failed": {
+            "type": "integer"
+          },
+          "identified": {
+            "type": "integer"
+          },
+          "processed": {
+            "type": "integer"
+          },
+          "rejected": {
+            "type": "integer"
+          },
+          "remaining": {
+            "type": "integer"
+          },
+          "skipped": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "integer"
+          },
+          "unknown": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "processed",
+          "identified",
+          "failed",
+          "rejected",
+          "skipped",
+          "unknown",
+          "remaining"
+        ],
+        "type": "object"
+      },
+      "AccountIdentifyRecord": {
+        "properties": {
+          "accountId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "errorCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exists": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "folderId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recordNo": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "recordNo",
+          "status",
+          "folderId",
+          "uid"
+        ],
+        "type": "object"
+      },
+      "AccountIdentifyResult": {
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/AccountIdentifyCounts"
+          },
+          "createdAt": {
+            "type": "integer"
+          },
+          "expiresAt": {
+            "type": "integer"
+          },
+          "finishedAt": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AccountIdentifyRecord"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string"
+          },
+          "taskCreated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "taskCreated",
+          "createdAt",
+          "finishedAt",
+          "expiresAt",
+          "counts",
+          "items",
+          "nextCursor"
+        ],
+        "type": "object"
+      },
       "AccountImport": {
         "properties": {
           "cookies": {
@@ -347,13 +497,22 @@
             },
             "type": "array"
           },
+          "folderGuard": {
+            "type": "string"
+          },
           "folderId": {
+            "type": "string"
+          },
+          "mode": {
             "type": "string"
           },
           "proxy": {
             "type": "string"
           },
           "proxyId": {
+            "type": "string"
+          },
+          "proxySource": {
             "type": "string"
           }
         },
@@ -376,8 +535,17 @@
               "null"
             ]
           },
+          "folderId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "hidden": {
             "type": "boolean"
+          },
+          "hint": {
+            "type": "string"
           },
           "reason": {
             "type": "string"
@@ -393,7 +561,90 @@
           "uid",
           "exists",
           "accountId",
-          "hidden"
+          "hidden",
+          "folderId"
+        ],
+        "type": "object"
+      },
+      "AccountImportCounts": {
+        "properties": {
+          "conflicts": {
+            "type": "integer"
+          },
+          "created": {
+            "type": "integer"
+          },
+          "failed": {
+            "type": "integer"
+          },
+          "processed": {
+            "type": "integer"
+          },
+          "rejected": {
+            "type": "integer"
+          },
+          "remaining": {
+            "type": "integer"
+          },
+          "skipped": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "integer"
+          },
+          "unknown": {
+            "type": "integer"
+          },
+          "updated": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "processed",
+          "created",
+          "updated",
+          "failed",
+          "skipped",
+          "rejected",
+          "conflicts",
+          "unknown",
+          "remaining"
+        ],
+        "type": "object"
+      },
+      "AccountImportFileFiltered": {
+        "properties": {
+          "importAccepted": {
+            "type": "integer"
+          },
+          "importConflicts": {
+            "type": "integer"
+          },
+          "importId": {
+            "type": "string"
+          },
+          "importRejected": {
+            "type": "integer"
+          },
+          "importSkipped": {
+            "type": "integer"
+          },
+          "importTotal": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "importId",
+          "importTotal",
+          "importAccepted",
+          "importSkipped",
+          "importRejected",
+          "importConflicts"
         ],
         "type": "object"
       },
@@ -404,6 +655,9 @@
           },
           "accountFolderName": {
             "type": "string"
+          },
+          "accountIdsCount": {
+            "type": "integer"
           },
           "accountsAssigned": {
             "type": "integer"
@@ -492,6 +746,9 @@
           "importAccepted": {
             "type": "integer"
           },
+          "importConflicts": {
+            "type": "integer"
+          },
           "importCreated": {
             "type": "integer"
           },
@@ -505,7 +762,16 @@
               }
             ]
           },
+          "importId": {
+            "type": "string"
+          },
+          "importRejected": {
+            "type": "integer"
+          },
           "importSkipped": {
+            "type": "integer"
+          },
+          "importTotal": {
             "type": "integer"
           },
           "importUpdated": {
@@ -592,11 +858,38 @@
           "partial": {
             "type": "integer"
           },
+          "pauseReason": {
+            "type": "string"
+          },
+          "pausedAt": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "pending": {
             "type": "integer"
           },
           "phase": {
             "type": "string"
+          },
+          "proxyBytesOwn": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "proxyBytesShop": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "proxyBytesShopAtLeast": {
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "proxyRebinds": {
             "type": "integer"
@@ -665,6 +958,12 @@
           "total": {
             "type": "integer"
           },
+          "trafficLimitBytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "usePhoto": {
             "type": "boolean"
           },
@@ -696,8 +995,6 @@
           }
         },
         "required": [
-          "importAccepted",
-          "importSkipped",
           "id",
           "kind",
           "name",
@@ -731,7 +1028,84 @@
           "likeAttempts",
           "likeRetries",
           "likeActive",
-          "likeWaiting"
+          "likeWaiting",
+          "importId",
+          "importTotal",
+          "importAccepted",
+          "importSkipped",
+          "importRejected",
+          "importConflicts"
+        ],
+        "type": "object"
+      },
+      "AccountImportList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AccountImportState"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "AccountImportRecord": {
+        "properties": {
+          "accountId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "errorCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "recordNo": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "recordNo",
+          "status"
+        ],
+        "type": "object"
+      },
+      "AccountImportRecordPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AccountImportRecord"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor"
         ],
         "type": "object"
       },
@@ -751,6 +1125,62 @@
           "account",
           "created",
           "ready"
+        ],
+        "type": "object"
+      },
+      "AccountImportState": {
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/AccountImportCounts"
+          },
+          "createdAt": {
+            "type": "integer"
+          },
+          "expiresAt": {
+            "type": "integer"
+          },
+          "finishedAt": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "folderGuard": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "folderId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "taskCreated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "folderId",
+          "mode",
+          "folderGuard",
+          "taskCreated",
+          "createdAt",
+          "finishedAt",
+          "expiresAt",
+          "counts"
         ],
         "type": "object"
       },
@@ -835,8 +1265,58 @@
         ],
         "type": "object"
       },
+      "AccountProxyPolicyRequest": {
+        "properties": {
+          "accountIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "policy": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accountIds",
+          "policy"
+        ],
+        "type": "object"
+      },
+      "AccountProxyPolicyResult": {
+        "properties": {
+          "failed": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "missing": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unchanged": {
+            "type": "integer"
+          },
+          "updated": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "updated",
+          "unchanged",
+          "missing",
+          "failed"
+        ],
+        "type": "object"
+      },
       "AccountProxyRequest": {
         "properties": {
+          "policy": {
+            "type": "string"
+          },
           "proxy": {
             "type": [
               "string",
@@ -844,6 +1324,9 @@
             ]
           },
           "proxyId": {
+            "type": "string"
+          },
+          "source": {
             "type": "string"
           }
         },
@@ -914,6 +1397,9 @@
               "null"
             ]
           },
+          "proxyPolicy": {
+            "type": "string"
+          },
           "proxySource": {
             "type": [
               "string",
@@ -944,6 +1430,7 @@
           "proxy",
           "proxySource",
           "proxyId",
+          "proxyPolicy",
           "device",
           "createdAt",
           "updatedAt"
@@ -2682,6 +3169,37 @@
         ],
         "type": "object"
       },
+      "ProxyImportLine": {
+        "properties": {
+          "duplicateOf": {
+            "type": "integer"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProxyLineFail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "line": {
+            "type": "integer"
+          },
+          "proxyId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "line",
+          "status"
+        ],
+        "type": "object"
+      },
       "ProxyImportRequest": {
         "properties": {
           "lines": {
@@ -2689,6 +3207,12 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "partial": {
+            "type": "boolean"
           },
           "replaceEngine": {
             "type": "boolean"
@@ -2709,11 +3233,67 @@
               "$ref": "#/components/schemas/ProxyRow"
             },
             "type": "array"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/ProxyImportLine"
+            },
+            "type": "array"
           }
         },
         "required": [
           "items",
-          "import"
+          "import",
+          "results"
+        ],
+        "type": "object"
+      },
+      "ProxyImportResultBotWorkspace": {
+        "properties": {
+          "import": {
+            "$ref": "#/components/schemas/ProxyImportSummary"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ProxyRow"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "ownOnly": {
+            "type": "boolean"
+          },
+          "ownOnlySupported": {
+            "type": "boolean"
+          },
+          "ownRevision": {
+            "type": "string"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/ProxyImportLine"
+            },
+            "type": "array"
+          },
+          "tokoraLines": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "import",
+          "results",
+          "items",
+          "mode",
+          "tokoraLines",
+          "total",
+          "ownRevision",
+          "ownOnly",
+          "ownOnlySupported"
         ],
         "type": "object"
       },
@@ -2723,6 +3303,15 @@
             "type": "integer"
           },
           "duplicates": {
+            "type": "integer"
+          },
+          "forbidden": {
+            "type": "integer"
+          },
+          "invalid": {
+            "type": "integer"
+          },
+          "planLimit": {
             "type": "integer"
           },
           "received": {
@@ -2736,7 +3325,25 @@
           "received",
           "added",
           "duplicates",
-          "total"
+          "total",
+          "invalid",
+          "forbidden",
+          "planLimit"
+        ],
+        "type": "object"
+      },
+      "ProxyLineFail": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
         ],
         "type": "object"
       },
@@ -2750,11 +3357,94 @@
           },
           "ownOnly": {
             "type": "boolean"
+          },
+          "ownOnlySupported": {
+            "type": "boolean"
           }
         },
         "required": [
           "items",
-          "ownOnly"
+          "ownOnly",
+          "ownOnlySupported"
+        ],
+        "type": "object"
+      },
+      "ProxyListBotWorkspace": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ProxyRow"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "ownOnly": {
+            "type": "boolean"
+          },
+          "ownOnlySupported": {
+            "type": "boolean"
+          },
+          "ownRevision": {
+            "type": "string"
+          },
+          "tokoraLines": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "mode",
+          "tokoraLines",
+          "total",
+          "ownRevision",
+          "ownOnly",
+          "ownOnlySupported"
+        ],
+        "type": "object"
+      },
+      "ProxyOwnOnlyRequest": {
+        "properties": {
+          "on": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ProxyOwnOnlyResult": {
+        "properties": {
+          "accountsRebind": {
+            "type": "string"
+          },
+          "ownOnly": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ownOnly",
+          "accountsRebind"
+        ],
+        "type": "object"
+      },
+      "ProxyOwnOnlyState": {
+        "properties": {
+          "ownOnly": {
+            "type": "boolean"
+          },
+          "supported": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ownOnly",
+          "supported"
         ],
         "type": "object"
       },
@@ -3470,6 +4160,9 @@
           "accountFolderName": {
             "type": "string"
           },
+          "accountIdsCount": {
+            "type": "integer"
+          },
           "accountsAssigned": {
             "type": "integer"
           },
@@ -3661,6 +4354,15 @@
           "partial": {
             "type": "integer"
           },
+          "pauseReason": {
+            "type": "string"
+          },
+          "pausedAt": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "pending": {
             "type": "integer"
           },
@@ -3686,6 +4388,24 @@
             ]
           },
           "proxyBytesAtLeast": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "proxyBytesOwn": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "proxyBytesShop": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "proxyBytesShopAtLeast": {
             "type": [
               "integer",
               "null"
@@ -3760,6 +4480,12 @@
           },
           "total": {
             "type": "integer"
+          },
+          "trafficLimitBytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "usePhoto": {
             "type": "boolean"
@@ -3980,6 +4706,160 @@
           "offset",
           "limit",
           "more"
+        ],
+        "type": "object"
+      },
+      "TaskProxiesRequest": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TaskProxyItem"
+            },
+            "type": "array"
+          },
+          "resume": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "TaskProxiesResponse": {
+        "properties": {
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/TaskProxyResult"
+            },
+            "type": "array"
+          },
+          "resumeError": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskProxyItemError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resumed": {
+            "type": "boolean"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/TaskProxiesSummary"
+          },
+          "task": {
+            "$ref": "#/components/schemas/TaskSummary"
+          }
+        },
+        "required": [
+          "results",
+          "summary",
+          "resumed",
+          "task"
+        ],
+        "type": "object"
+      },
+      "TaskProxiesSummary": {
+        "properties": {
+          "failed": {
+            "type": "integer"
+          },
+          "notInTask": {
+            "type": "integer"
+          },
+          "unchanged": {
+            "type": "integer"
+          },
+          "updated": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "updated",
+          "unchanged",
+          "failed",
+          "notInTask"
+        ],
+        "type": "object"
+      },
+      "TaskProxyItem": {
+        "properties": {
+          "accountId": {
+            "type": "string"
+          },
+          "policy": {
+            "type": "string"
+          },
+          "proxyId": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accountId"
+        ],
+        "type": "object"
+      },
+      "TaskProxyItemError": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "TaskProxyResult": {
+        "properties": {
+          "accountId": {
+            "type": "string"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskProxyItemError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proxyId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proxyPolicy": {
+            "type": "string"
+          },
+          "proxySource": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accountId",
+          "status",
+          "proxyId",
+          "proxySource",
+          "proxyPolicy"
         ],
         "type": "object"
       },
@@ -4420,6 +5300,12 @@
           "accountFolder": {
             "type": "string"
           },
+          "accountIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "assets": {
             "$ref": "#/components/schemas/TaskAssets"
           },
@@ -4512,6 +5398,9 @@
             },
             "type": "array"
           },
+          "trafficLimitBytes": {
+            "type": "integer"
+          },
           "usePhoto": {
             "type": "boolean"
           }
@@ -4529,6 +5418,9 @@
           },
           "accountFolderName": {
             "type": "string"
+          },
+          "accountIdsCount": {
+            "type": "integer"
           },
           "accountsAssigned": {
             "type": "integer"
@@ -4711,11 +5603,38 @@
           "partial": {
             "type": "integer"
           },
+          "pauseReason": {
+            "type": "string"
+          },
+          "pausedAt": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "pending": {
             "type": "integer"
           },
           "phase": {
             "type": "string"
+          },
+          "proxyBytesOwn": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "proxyBytesShop": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "proxyBytesShopAtLeast": {
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "proxyRebinds": {
             "type": "integer"
@@ -4784,6 +5703,12 @@
           "total": {
             "type": "integer"
           },
+          "trafficLimitBytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "usePhoto": {
             "type": "boolean"
           },
@@ -4849,6 +5774,23 @@
           "likeRetries",
           "likeActive",
           "likeWaiting"
+        ],
+        "type": "object"
+      },
+      "TaskTrafficLimitRequest": {
+        "properties": {
+          "limitBytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "resume": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "limitBytes"
         ],
         "type": "object"
       },
@@ -5266,7 +6208,7 @@
         "x-summary-en": "Account folders"
       },
       "post": {
-        "description": "Право: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required).",
+        "description": "Право: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `folder_name_invalid`.",
         "operationId": "postAccountFolders",
         "requestBody": {
           "content": {
@@ -5290,7 +6232,7 @@
           "required": true
         },
         "responses": {
-          "200": {
+          "201": {
             "content": {
               "application/json": {
                 "schema": {
@@ -5298,7 +6240,7 @@
                 }
               }
             },
-            "description": "Успешно",
+            "description": "Создано",
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/RequestId"
@@ -5343,127 +6285,15 @@
         "x-summary-en": "Create a folder"
       }
     },
-    "/v1/account-folders/{folderdst}/accounts": {
-      "post": {
-        "description": "Переносит перечисленные аккаунты в папку {folderdst}. account_ids — список id аккаунтов; from — откуда (необяз.).\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required).",
-        "operationId": "postAccountFoldersByFolderdstAccounts",
-        "parameters": [
-          {
-            "description": "",
-            "in": "path",
-            "name": "folderdst",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "example": {
-                "account_ids": [
-                  "acc_0123456789abcdef0123456789abcdef"
-                ]
-              },
-              "schema": {
-                "properties": {
-                  "account_ids": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "from": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "account_ids"
-                ],
-                "type": "object"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "example": {
-                  "moved": 1
-                },
-                "schema": {
-                  "properties": {
-                    "moved": {
-                      "description": "Сколько перемещено",
-                      "type": "integer",
-                      "x-description-en": "Number moved"
-                    }
-                  },
-                  "required": [
-                    "moved"
-                  ],
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Успешно",
-            "headers": {
-              "X-Request-Id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "402": {
-            "$ref": "#/components/responses/PaymentRequired"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimited"
-          },
-          "503": {
-            "$ref": "#/components/responses/Unavailable"
-          }
-        },
-        "security": [
-          {
-            "apiKey": [
-              "accounts:write"
-            ]
-          }
-        ],
-        "summary": "Переместить аккаунты в папку",
-        "tags": [
-          "accounts"
-        ],
-        "x-description-en": "Moves the listed accounts into folder {folderdst}. account_ids — list of account IDs; from — source (optional).",
-        "x-scope": "accounts:write",
-        "x-subscription": true,
-        "x-summary-en": "Move accounts into a folder"
-      }
-    },
-    "/v1/account-folders/{folder}": {
+    "/v1/account-folders/{id}": {
       "delete": {
-        "description": "Аккаунты папки не удаляются — освобождаются и становятся без папки (released).\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required).",
-        "operationId": "deleteAccountFoldersByFolder",
+        "description": "Аккаунты папки не удаляются — освобождаются и становятся без папки (released).\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `folder_not_found`.",
+        "operationId": "deleteAccountFoldersById",
         "parameters": [
           {
             "description": "",
             "in": "path",
-            "name": "folder",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"
@@ -5538,13 +6368,13 @@
         "x-summary-en": "Delete a folder"
       },
       "put": {
-        "description": "Право: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required).",
-        "operationId": "putAccountFoldersByFolder",
+        "description": "Право: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `folder_not_found`, `folder_name_invalid`.",
+        "operationId": "putAccountFoldersById",
         "parameters": [
           {
             "description": "",
             "in": "path",
-            "name": "folder",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"
@@ -5626,9 +6456,136 @@
         "x-summary-en": "Rename a folder"
       }
     },
+    "/v1/account-folders/{id}/accounts": {
+      "post": {
+        "description": "Переносит аккаунты в папку {id} (8 hex) или убирает из папок ({id} = none). Либо accountIds — явный список id аккаунтов (до 100 000, повторы схлопываются), либо фильтр таблицы: from — папка-источник (id, none или all), status — вкладка (active, expired, unknown, error), q — поиск; одновременно accountIds и фильтр нельзя. moved — сколько перемещено.\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `folder_not_found`, `invalid_request`.",
+        "operationId": "postAccountFoldersByIdAccounts",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "accountIds": [
+                  "acc_0123456789abcdef0123456789abcdef"
+                ]
+              },
+              "schema": {
+                "properties": {
+                  "accountIds": {
+                    "description": "ID аккаунтов (acc_…)",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "x-description-en": "Account IDs (acc_…)"
+                  },
+                  "from": {
+                    "description": "Папка-источник: id, none или all",
+                    "type": "string",
+                    "x-description-en": "Source folder: ID, none or all"
+                  },
+                  "q": {
+                    "description": "Поиск по имени, нику, uid или id",
+                    "type": "string",
+                    "x-description-en": "Search by username, nickname, uid or ID"
+                  },
+                  "status": {
+                    "enum": [
+                      "active",
+                      "expired",
+                      "unknown",
+                      "error"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "moved": 1
+                },
+                "schema": {
+                  "properties": {
+                    "moved": {
+                      "description": "Сколько перемещено",
+                      "type": "integer",
+                      "x-description-en": "Number moved"
+                    }
+                  },
+                  "required": [
+                    "moved"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Успешно",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "402": {
+            "$ref": "#/components/responses/PaymentRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "apiKey": [
+              "accounts:write"
+            ]
+          }
+        ],
+        "summary": "Переместить аккаунты в папку",
+        "tags": [
+          "accounts"
+        ],
+        "x-description-en": "Moves accounts into folder {id} (8 hex) or out of any folder ({id} = none). Either accountIds — an explicit list of account IDs (up to 100,000, duplicates collapsed), or a table filter: from — source folder (ID, none or all), status — tab (active, expired, unknown, error), q — search; accountIds and the filter cannot be combined. moved — how many were moved.",
+        "x-scope": "accounts:write",
+        "x-subscription": true,
+        "x-summary-en": "Move accounts into a folder"
+      }
+    },
     "/v1/accounts": {
       "get": {
-        "description": "Право: `accounts:read`. Коды ошибок операции: `job_not_found`.",
+        "description": "Право: `accounts:read`. Коды ошибок операции: `job_not_found`, `job_archived`.",
         "operationId": "getAccounts",
         "parameters": [
           {
@@ -5690,7 +6647,7 @@
             }
           },
           {
-            "description": "Аккаунты набора задания (ID задания): движок набирает аккаунты по папке задания (accountFolder; пусто — все) и вычитает пулы «Чекеры»/«Лайкеры». Это текущий состав папки — движок не отдаёт снимок набора на момент старта (его размер — accountsAssigned задания). Вместе с folder нельзя",
+            "description": "Аккаунты набора задания (ID задания). Задание, запущенное строго по списку accountIds (accountIdsCount > 0), — ровно этот список, зафиксированный при старте (без пулов «Чекеры»/«Лайкеры»; после 30-дневной ретенции журнала — 410 job_archived). Задание по папке: аккаунты папки задания (accountFolder; пусто — все) без пулов — это текущий состав папки, а не снимок на момент старта (размер набора при старте — accountsAssigned). Вместе с folder нельзя",
             "in": "query",
             "name": "task",
             "required": false,
@@ -5913,7 +6870,7 @@
     },
     "/v1/accounts/distribute-proxies": {
       "post": {
-        "description": "Равномерно распределяет прокси кабинета по аккаунтам в фоне. scope: tokora — только аккаунты на прокси Tokora, all — все.\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required).",
+        "description": "Равномерно распределяет прокси кабинета по аккаунтам в фоне. scope: tokora — только аккаунты на прокси Tokora, all — все. Аккаунты с политикой pinned и shop не трогаются.\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required).",
         "operationId": "postAccountsDistributeProxies",
         "requestBody": {
           "content": {
@@ -6002,7 +6959,7 @@
         "tags": [
           "accounts"
         ],
-        "x-description-en": "Evenly distributes the workspace proxies across accounts in the background. scope: tokora — only accounts on Tokora proxies, all — all.",
+        "x-description-en": "Evenly distributes the workspace proxies across accounts in the background. scope: tokora — only accounts on Tokora proxies, all — all. Accounts with policy pinned or shop are not touched.",
         "x-scope": "accounts:write",
         "x-subscription": true,
         "x-summary-en": "Distribute your proxies across accounts"
@@ -6092,9 +7049,194 @@
         "x-summary-en": "Remove expired accounts"
       }
     },
+    "/v1/accounts/identify": {
+      "post": {
+        "description": "Узнать по cookies, чья это сессия и есть ли такой аккаунт в кабинете (и в какой папке), ничего не создавая и не обновляя. Тело — как у POST /v1/accounts/import/file (файл любого формата импорта; JSON {\"cookies\":[…]} — одна запись), до 10 000 записей с cookies. Цена: на запись 2–3 запроса к TikTok через прокси (proxyId или прокси кабинета; трафик пакета, если прокси — пакет Tokora) — проверка сессии, без входа по паролю и без записи аккаунта. Записи логин:пароль — rejected/cookies_required. Идёт заданием движка: слот общий с импортом (одновременно проба ИЛИ импорт, иначе 409 import_busy). 202 — проба идёт, 200 — заданию нечего проверять (итоги окончательные). Ответ — как у GET /v1/accounts/identify/{id}. Idempotency-Key — как у импорта.\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `invalid_accounts_file`, `invalid_request`, `missing_proxies`, `import_busy`, `feature_unavailable`, `proxy_not_found`, `bot_proxy_ambiguous`, `bot_proxy_credentials_unknown`, `payload_too_large`, `idempotency_key_reused`, `idempotency_in_progress`.",
+        "operationId": "postAccountsIdentify",
+        "parameters": [
+          {
+            "description": "Свой прокси кабинета для всех записей (как у импорта: пробуйте через тот прокси, через который пойдёт импорт). Кабинет из TT-бота — не поддерживается",
+            "in": "query",
+            "name": "proxyId",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "description": "Файл аккаунтов",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountIdentifyResult"
+                }
+              }
+            },
+            "description": "Успешно",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountIdentifyResult"
+                }
+              }
+            },
+            "description": "Принято, выполняется",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "402": {
+            "$ref": "#/components/responses/PaymentRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "apiKey": [
+              "accounts:write"
+            ]
+          }
+        ],
+        "summary": "Проба UID без импорта",
+        "tags": [
+          "accounts"
+        ],
+        "x-description-en": "Find out from cookies whose session it is and whether that account is already in the workspace (and in which folder), creating and updating nothing. The body is the same as POST /v1/accounts/import/file (a file in any import format; JSON {\"cookies\":[…]} — one record), up to 10,000 cookie records. Cost: 2–3 TikTok requests per record through a proxy (proxyId or the workspace proxies; package traffic if the proxy is a Tokora package) — a session check, no password login and no account write. login:password records — rejected/cookies_required. Runs as an engine task sharing the import slot (a probe OR an import at a time, otherwise 409 import_busy). 202 — the probe is running, 200 — nothing to check (results are final). The response is as for GET /v1/accounts/identify/{id}. Idempotency-Key — as for import.",
+        "x-scope": "accounts:write",
+        "x-subscription": true,
+        "x-summary-en": "Identify accounts without importing"
+      }
+    },
+    "/v1/accounts/identify/{id}": {
+      "get": {
+        "description": "id — из ответа POST /v1/accounts/identify. state — как у импорта. counts: total = processed + remaining; processed = identified + failed + rejected + skipped + unknown. items — записи по номеру (recordNo, правило нумерации — как у импорта файлом): identified (accountId, uid, username; exists — был ли аккаунт в кабинете на момент пробы, folderId — его папка), failed (errorCode движка, например session_expired), rejected, skipped (duplicate_in_file), pending, unknown. Страницы по cursor (nextCursor). Хранится 30 суток.\n\nПраво: `accounts:read`. Коды ошибок операции: `identify_not_found`.",
+        "operationId": "getAccountsIdentifyById",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "nextCursor предыдущей страницы",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Размер страницы",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountIdentifyResult"
+                }
+              }
+            },
+            "description": "Успешно",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "apiKey": [
+              "accounts:read"
+            ]
+          }
+        ],
+        "summary": "Итоги пробы UID",
+        "tags": [
+          "accounts"
+        ],
+        "x-description-en": "id — from the POST /v1/accounts/identify response. state — as for import. counts: total = processed + remaining; processed = identified + failed + rejected + skipped + unknown. items — records by number (recordNo, numbered as for a file import): identified (accountId, uid, username; exists — whether the account was in the workspace at probe time, folderId — its folder), failed (the engine errorCode, e.g. session_expired), rejected, skipped (duplicate_in_file), pending, unknown. Pages by cursor (nextCursor). Kept for 30 days.",
+        "x-scope": "accounts:read",
+        "x-subscription": false,
+        "x-summary-en": "Identify results"
+      }
+    },
     "/v1/accounts/import": {
       "post": {
-        "description": "Cookies в JSON; прокси назначается из набора кабинета (proxyId — свой прокси). Ответ 201 — новый аккаунт, 200 — обновлён, 202 — принят, проверка идёт.\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `missing_proxies`, `invalid_cookies`, `invalid_proxy`, `plan_account_limit`.",
+        "description": "Cookies в JSON; прокси назначается из набора кабинета (proxyId — свой прокси). Ответ 201 — новый аккаунт, 200 — обновлён, 202 — принят, проверка идёт. mode=createOnly — существующий аккаунт не обновляется (409 account_exists с accountId). folderGuard=strict (нужен folderId) — аккаунт, который уже есть в ДРУГОЙ папке или «Без папки», не обновляется и не переносится (409 account_folder_conflict); в целевой папке — как по mode. Режим проверяет и движок — атомарно, после проверки сессии (запись аккаунта при отказе не меняется), поэтому cookies без multi_sids тоже принимаются; отказ движка — те же 409 с accountId. Если исполнитель задач движка режим пока не поддерживает, cookies без multi_sids — 422 uid_unresolved (UID проверить нечем). strict с явным прокси (proxy/proxyId) — cookies проверяются ТОЛЬКО через этот прокси, без отката на прокси кабинета, и аккаунт закрепляется на нём; proxySource=tokora — импорт сразу через строки пакета Tokora. proxyId кабинета из TT-бота (bot-…) — строку с логином подставит бот; по адресу несколько строк с разными логинами — 409 bot_proxy_ambiguous. folderGuard=strict требует явный прокси клиента (proxyId, proxy или proxySource=tokora), иначе 400 isolation_proxy_required: без него cookies проверялись бы через прокси из всего списка кабинета, возможно, другого клиента. folderId несуществующей папки — 404 folder_not_found. Заголовок Idempotency-Key (1–128 символов [A-Za-z0-9._:-]): повтор с тем же ключом 24 ч отдаёт ответ первого выполнения.\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `missing_proxies`, `invalid_cookies`, `invalid_proxy`, `plan_account_limit`, `account_exists`, `account_folder_conflict`, `uid_unresolved`, `folder_not_found`, `idempotency_key_reused`, `idempotency_in_progress`, `proxy_not_found`, `bot_proxy_credentials_unknown`, `bot_proxy_ambiguous`, `isolation_proxy_required`, `isolation_unavailable`.",
         "operationId": "postAccountsImport",
         "requestBody": {
           "content": {
@@ -6107,7 +7249,10 @@
                     "path": "/",
                     "value": "…"
                   }
-                ]
+                ],
+                "folderGuard": "strict",
+                "folderId": "0a1b2c3d",
+                "mode": "createOnly"
               },
               "schema": {
                 "$ref": "#/components/schemas/AccountImport"
@@ -6195,7 +7340,7 @@
         "tags": [
           "accounts"
         ],
-        "x-description-en": "Cookies as JSON; the proxy is taken from the workspace set (proxyId — a specific saved proxy). 201 — new account, 200 — updated, 202 — accepted, check in progress.",
+        "x-description-en": "Cookies as JSON; the proxy is taken from the workspace set (proxyId — a specific saved proxy). 201 — new account, 200 — updated, 202 — accepted, check in progress. mode=createOnly — an existing account is not updated (409 account_exists with accountId). folderGuard=strict (requires folderId) — an account that already exists in ANOTHER folder or without a folder is neither updated nor moved (409 account_folder_conflict); in the target folder it follows mode. The engine checks the mode too — atomically, after the session check (a refused account record is not changed), so cookies without multi_sids are accepted as well; an engine refusal is the same 409 with accountId. If the engine task runner does not support the mode yet, cookies without multi_sids — 422 uid_unresolved (nothing to check the UID with). strict with an explicit proxy (proxy/proxyId) — cookies are checked ONLY through that proxy, never falling back to the workspace proxies, and the account is pinned to it; proxySource=tokora — imports right through Tokora package lines. proxyId of a TT bot workspace (bot-…) — the bot fills in the line with its login; several lines with different logins at that address — 409 bot_proxy_ambiguous. folderGuard=strict requires the client's proxy explicitly (proxyId, proxy or proxySource=tokora), otherwise 400 isolation_proxy_required: without it the cookies would be checked through any workspace proxy, possibly another client's. A folderId of a missing folder — 404 folder_not_found. Idempotency-Key header (1–128 chars [A-Za-z0-9._:-]): a retry with the same key within 24 h returns the first response.",
         "x-scope": "accounts:write",
         "x-subscription": true,
         "x-summary-en": "Import an account from cookies"
@@ -6203,7 +7348,7 @@
     },
     "/v1/accounts/import/check": {
       "post": {
-        "description": "Тело — как у POST /v1/accounts/import (нужны только cookies). Ничего не импортирует и не ходит в TikTok. Аккаунт определяется по UID TikTok — тому же признаку, по которому импорт находит существующую запись. UID берётся из cookie multi_sids (пара с cookie sessionid). exists=true — аккаунт уже в кабинете, импорт обновит его сессию и ответит 200; exists=false — импорт создаст новый (201); exists=null — UID из cookies не определить (reason=uid_not_in_cookies), дубль выяснится только при импорте. hidden=true — аккаунт удалён на сайте, импорт вернёт его в список.\n\nПраво: `accounts:read`.",
+        "description": "Тело — как у POST /v1/accounts/import (нужны только cookies). Ничего не импортирует и не ходит в TikTok. Аккаунт определяется по UID TikTok — тому же признаку, по которому импорт находит существующую запись. UID берётся из cookie multi_sids (пара с cookie sessionid). exists=true — аккаунт уже в кабинете, импорт обновит его сессию и ответит 200; exists=false — импорт создаст новый (201); exists=null — UID из cookies не определить (reason=uid_not_in_cookies), дубль выяснится только при импорте. hidden=true — аккаунт удалён на сайте, импорт вернёт его в список. folderId — папка существующего аккаунта (null — «Без папки» или аккаунта нет). При reason=uid_not_in_cookies поле hint подсказывает пробу POST /v1/accounts/identify.\n\nПраво: `accounts:read`.",
         "operationId": "postAccountsImportCheck",
         "requestBody": {
           "content": {
@@ -6236,6 +7381,7 @@
                 "example": {
                   "accountId": "acc_0123456789abcdef0123456789abcdef",
                   "exists": true,
+                  "folderId": "0a1b2c3d",
                   "hidden": false,
                   "uid": "7300000000000000000"
                 },
@@ -6281,7 +7427,7 @@
         "tags": [
           "accounts"
         ],
-        "x-description-en": "Body is the same as POST /v1/accounts/import (only cookies are used). Imports nothing and makes no TikTok requests. An account is identified by its TikTok UID — the same key import uses to find an existing record. The UID is taken from the multi_sids cookie (the pair matching the sessionid cookie). exists=true — the account is already in the workspace, import will update its session and return 200; exists=false — import will create a new one (201); exists=null — the UID cannot be read from the cookies (reason=uid_not_in_cookies), a duplicate is only found on import. hidden=true — the account was removed on the website, import will bring it back.",
+        "x-description-en": "Body is the same as POST /v1/accounts/import (only cookies are used). Imports nothing and makes no TikTok requests. An account is identified by its TikTok UID — the same key import uses to find an existing record. The UID is taken from the multi_sids cookie (the pair matching the sessionid cookie). exists=true — the account is already in the workspace, import will update its session and return 200; exists=false — import will create a new one (201); exists=null — the UID cannot be read from the cookies (reason=uid_not_in_cookies), a duplicate is only found on import. hidden=true — the account was removed on the website, import will bring it back. folderId — the existing account's folder (null — no folder or no account). With reason=uid_not_in_cookies the hint field points to the POST /v1/accounts/identify probe.",
         "x-scope": "accounts:read",
         "x-subscription": false,
         "x-summary-en": "Check for a duplicate before import"
@@ -6289,8 +7435,69 @@
     },
     "/v1/accounts/import/file": {
       "post": {
-        "description": "Тело — файл как есть (≤10 МиБ): JSON, cookies.txt (Netscape), строка Cookie, ZIP/TAR/GZIP с ними. Берутся только cookies; создаётся задание импорта.\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `invalid_accounts_file`, `missing_proxies`.",
+        "description": "Тело — файл как есть (≤10 МиБ): JSON, cookies.txt (Netscape), строка Cookie, строки логин:пароль, ZIP/TAR/GZIP с ними. Создаётся задание импорта; importId — id для GET /v1/accounts/imports/{id} (итог по каждой записи файла с её номером). importTotal = importAccepted + importSkipped + importRejected + importConflicts. mode=createOnly — существующие аккаунты не обновляются (conflict/account_exists); folderGuard=strict (нужен folderId) — аккаунты из другой папки или «Без папки» не трогаются (conflict/account_folder_conflict). Такие записи движку не отправляются. Записи без UID (нет multi_sids, логин:пароль) уходят движку с тем же режимом: он проверяет их атомарно после проверки сессии, пропуск — conflict с тем же кодом и accountId; если исполнитель задач движка режим пока не поддерживает — rejected/uid_unresolved. strict с proxyId — cookies всех записей проверяются ТОЛЬКО через этот прокси (аккаунты закрепляются на нём); proxy=tokora — импорт сразу через строки пакета Tokora. folderGuard=strict требует явный прокси клиента: ?proxyId= или ?proxy=tokora; без него и с ?proxy=each — 400 isolation_proxy_required. Если отсеяно всё — 200 без задания (state=completed). Idempotency-Key — как у POST /v1/accounts/import.\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `invalid_accounts_file`, `missing_proxies`, `import_busy`, `plan_account_limit`, `folder_not_found`, `idempotency_key_reused`, `idempotency_in_progress`, `own_only_enabled`, `tokora_package_unavailable`, `proxy_not_found`, `bot_proxy_credentials_unknown`, `bot_proxy_ambiguous`, `isolation_proxy_required`, `isolation_unavailable`.",
         "operationId": "postAccountsImportFile",
+        "parameters": [
+          {
+            "description": "Папка для аккаунтов файла (8 hex); туда попадут и уже существующие аккаунты. Папки нет — 404 folder_not_found. Другие имена параметра игнорируются",
+            "in": "query",
+            "name": "folderId",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "upsert — существующий аккаунт обновляется; createOnly — не трогается (conflict/account_exists)",
+            "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "default": "upsert",
+              "enum": [
+                "upsert",
+                "createOnly"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "strict — аккаунт из другой папки или «Без папки» не трогается (conflict/account_folder_conflict); нужен folderId",
+            "in": "query",
+            "name": "folderGuard",
+            "required": false,
+            "schema": {
+              "default": "none",
+              "enum": [
+                "none",
+                "strict"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "each — каждому аккаунту свой прокси из своих; tokora — после импорта аккаунты переводятся на строки пакета «Прокси Tokora» (созданные и обновлённые записи итога; вместе с proxyId нельзя)",
+            "in": "query",
+            "name": "proxy",
+            "required": false,
+            "schema": {
+              "enum": [
+                "each",
+                "tokora"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Все аккаунты файла через этот свой прокси (кабинет из TT-бота — id строки бота bot-…)",
+            "in": "query",
+            "name": "proxyId",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/octet-stream": {
@@ -6304,6 +7511,21 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountImportFileFiltered"
+                }
+              }
+            },
+            "description": "Успешно",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
           "202": {
             "content": {
               "application/json": {
@@ -6352,10 +7574,317 @@
         "tags": [
           "accounts"
         ],
-        "x-description-en": "Body is the raw file (≤10 MiB): JSON, Netscape cookies.txt, a Cookie header line, or a ZIP/TAR/GZIP of them. Only cookies are used; an import task is created.",
+        "x-description-en": "Body is the raw file (≤10 MiB): JSON, Netscape cookies.txt, a Cookie header line, login:password lines, or a ZIP/TAR/GZIP of them. An import task is created; importId is the ID for GET /v1/accounts/imports/{id} (the result of every file record with its number). importTotal = importAccepted + importSkipped + importRejected + importConflicts. mode=createOnly — existing accounts are not updated (conflict/account_exists); folderGuard=strict (requires folderId) — accounts in another folder or without a folder are untouched (conflict/account_folder_conflict). Such records are not sent to the engine. Records without a UID (no multi_sids, login:password) go to the engine with the same mode: it checks them atomically after the session check, a skip is a conflict with the same code and accountId; if the engine task runner does not support the mode yet — rejected/uid_unresolved. strict with proxyId — cookies of all records are checked ONLY through that proxy (the accounts are pinned to it); proxy=tokora — imports right through Tokora package lines. folderGuard=strict requires the client's proxy explicitly: ?proxyId= or ?proxy=tokora; without it and with ?proxy=each — 400 isolation_proxy_required. If everything is filtered out — 200 without a task (state=completed). Idempotency-Key — as for POST /v1/accounts/import.",
         "x-scope": "accounts:write",
         "x-subscription": true,
         "x-summary-en": "Import accounts from a file"
+      }
+    },
+    "/v1/accounts/imports": {
+      "get": {
+        "description": "Импорты кабинета, новые первыми (срок хранения — expiresAt, 30 суток с создания): по ним бот восстанавливает состояние после рестарта.\n\nПраво: `accounts:read`.",
+        "operationId": "getAccountsImports",
+        "parameters": [
+          {
+            "description": "Размер страницы",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountImportList"
+                }
+              }
+            },
+            "description": "Успешно",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "apiKey": [
+              "accounts:read"
+            ]
+          }
+        ],
+        "summary": "Последние импорты файлом",
+        "tags": [
+          "accounts"
+        ],
+        "x-description-en": "The workspace's imports, newest first (kept until expiresAt, 30 days from creation): lets a bot restore its state after a restart.",
+        "x-scope": "accounts:read",
+        "x-subscription": false,
+        "x-summary-en": "Recent file imports"
+      }
+    },
+    "/v1/accounts/imports/{id}": {
+      "get": {
+        "description": "id — importId из POST /v1/accounts/import/file. state — состояние задания (running, paused, completed, completed_with_errors, stopped, failed, interrupted; unknown — задания у движка больше нет). counts: total = processed + remaining; processed = created + updated + failed + skipped + rejected + conflicts + unknown. Пока задание идёт, разложение обработанных записей — по счётчикам задания.\n\nПраво: `accounts:read`. Коды ошибок операции: `import_not_found`.",
+        "operationId": "getAccountsImportsById",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountImportState"
+                }
+              }
+            },
+            "description": "Успешно",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "apiKey": [
+              "accounts:read"
+            ]
+          }
+        ],
+        "summary": "Состояние импорта",
+        "tags": [
+          "accounts"
+        ],
+        "x-description-en": "id — importId from POST /v1/accounts/import/file. state — the task state (running, paused, completed, completed_with_errors, stopped, failed, interrupted; unknown — the engine no longer has the task). counts: total = processed + remaining; processed = created + updated + failed + skipped + rejected + conflicts + unknown. While the task runs, processed records are broken down by the task counters.",
+        "x-scope": "accounts:read",
+        "x-subscription": false,
+        "x-summary-en": "Import state"
+      }
+    },
+    "/v1/accounts/imports/{id}/records": {
+      "get": {
+        "description": "Каждая запись исходного файла по её номеру (recordNo, с 1 в порядке разбора, включая отброшенные). status: created, updated, failed, skipped (duplicate_in_file), rejected (код разбора или uid_unresolved), conflict (account_exists, account_folder_conflict — отсеяна сайтом до движка или пропущена движком по режиму), pending (ещё в работе), unknown (result_unavailable). Страницы по cursor: передайте nextCursor предыдущего ответа; null — записей больше нет.\n\nПраво: `accounts:read`. Коды ошибок операции: `import_not_found`.",
+        "operationId": "getAccountsImportsByIdRecords",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "nextCursor предыдущей страницы",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Размер страницы",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountImportRecordPage"
+                }
+              }
+            },
+            "description": "Успешно",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "apiKey": [
+              "accounts:read"
+            ]
+          }
+        ],
+        "summary": "Итоги импорта по записям файла",
+        "tags": [
+          "accounts"
+        ],
+        "x-description-en": "Every record of the source file by its number (recordNo, from 1 in parse order, rejected ones included). status: created, updated, failed, skipped (duplicate_in_file), rejected (a parse code or uid_unresolved), conflict (account_exists, account_folder_conflict — filtered out by the site before the engine or skipped by the engine under the mode), pending (still in progress), unknown (result_unavailable). Pages by cursor: pass nextCursor from the previous response; null — no more records.",
+        "x-scope": "accounts:read",
+        "x-subscription": false,
+        "x-summary-en": "Import results per file record"
+      }
+    },
+    "/v1/accounts/proxy-source": {
+      "post": {
+        "description": "Ставит политику источника прокси (policy: pinned | shop | any — как в PUT /v1/accounts/{id}/proxy) до 50 000 аккаунтам; повторы id схлопываются. Привязки не меняются. Ответ: updated + unchanged + missing + failed = число уникальных id; missing — аккаунтов нет в кабинете (или они удалены на сайте), failed — не изменены из-за временного сбоя (аккаунт занят дольше 60 с) — повторите для них. pinned — всё или ничего: если хоть у одного аккаунта нет привязанного прокси, не меняется ни один (400 proxy_pin_requires_proxy, первые id — в сообщении). shop при «только свои прокси» — 409 own_only_enabled; кабинет из TT-бота — 409 bot_proxies_readonly; обновление сервиса ещё не выкачено — 409 proxy_policy_unavailable (any — снять политику — работает всегда). ВНИМАНИЕ: pinned закрепляет ТЕКУЩУЮ привязку как есть. У аккаунта с политикой any сервис мог сам выбрать прокси из общего списка кабинета — в том числе прокси другого вашего клиента или строку пакета. Для изоляции клиентов закрепляйте с явной строкой клиента: PUT /v1/accounts/{id}/proxy {proxyId или proxy клиента, policy: pinned}; пакетно pinned — только для аккаунтов, чью привязку вы уже назначили сами. Заголовок Idempotency-Key: повтор с тем же ключом отдаёт первый ответ.\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `invalid_request`, `proxy_pin_requires_proxy`, `own_only_enabled`, `bot_proxies_readonly`, `proxy_policy_unavailable`, `idempotency_key_reused`, `idempotency_in_progress`.",
+        "operationId": "postAccountsProxySource",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "accountIds": [
+                  "acc_0123456789abcdef0123456789abcdef",
+                  "acc_fedcba9876543210fedcba9876543210"
+                ],
+                "policy": "pinned"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/AccountProxyPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "failed": [],
+                  "missing": [],
+                  "unchanged": 0,
+                  "updated": 2
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/AccountProxyPolicyResult"
+                }
+              }
+            },
+            "description": "Успешно",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "402": {
+            "$ref": "#/components/responses/PaymentRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "apiKey": [
+              "accounts:write"
+            ]
+          }
+        ],
+        "summary": "Политика прокси аккаунтов пакетно",
+        "tags": [
+          "accounts"
+        ],
+        "x-description-en": "Sets the proxy source policy (policy: pinned | shop | any — as in PUT /v1/accounts/{id}/proxy) for up to 50,000 accounts; repeated ids collapse. Bindings do not change. Response: updated + unchanged + missing + failed = number of unique ids; missing — accounts not in the workspace (or removed on the site), failed — not changed due to a temporary failure (account busy for over 60 s) — retry for them. pinned is all-or-nothing: if any account has no bound proxy, none is changed (400 proxy_pin_requires_proxy, the first ids are in the message). shop with own-proxies-only mode — 409 own_only_enabled; TT bot workspace — 409 bot_proxies_readonly; service update not rolled out yet — 409 proxy_policy_unavailable (any — removing the policy — always works). WARNING: pinned pins the CURRENT binding as is. For an account with policy any the service may have picked its proxy from the shared workspace list — including another client's proxy or a package line. To isolate clients, pin with the client's explicit line: PUT /v1/accounts/{id}/proxy {the client's proxyId or proxy, policy: pinned}; use batch pinned only for accounts whose binding you assigned yourself. Idempotency-Key header: a repeat with the same key returns the first response.",
+        "x-scope": "accounts:write",
+        "x-subscription": true,
+        "x-summary-en": "Set the proxy policy of many accounts"
       }
     },
     "/v1/accounts/purge": {
@@ -6447,7 +7976,7 @@
     },
     "/v1/accounts/rebind-proxies": {
       "post": {
-        "description": "Перераздаёт прокси из пула кабинета аккаунтам. scope: stale — только у кого прокси мёртвый, all — всем; folder — id папки (8 hex), none — без папки, пусто — все.\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required).",
+        "description": "Перераздаёт прокси из пула кабинета аккаунтам. scope: stale — только у кого прокси мёртвый, all — всем; folder — id папки (8 hex), none — без папки, пусто — все. Аккаунты с политикой pinned не трогаются (skippedPinned, они в unchanged); аккаунтам с политикой shop даются только строки пакета «Прокси Tokora» (пакета с остатком нет — skippedShop, в unchanged).\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required).",
         "operationId": "postAccountsRebindProxies",
         "requestBody": {
           "content": {
@@ -6485,6 +8014,8 @@
                   "busy": 6,
                   "proxies": 30,
                   "rebound": 44,
+                  "skippedPinned": 12,
+                  "skippedShop": 0,
                   "total": 120,
                   "unchanged": 70
                 },
@@ -6498,6 +8029,16 @@
                     },
                     "rebound": {
                       "type": "integer"
+                    },
+                    "skippedPinned": {
+                      "description": "Закреплённые (pinned) — не тронуты",
+                      "type": "integer",
+                      "x-description-en": "Pinned — not touched"
+                    },
+                    "skippedShop": {
+                      "description": "shop без пакета с остатком — не тронуты",
+                      "type": "integer",
+                      "x-description-en": "shop without package traffic — not touched"
                     },
                     "total": {
                       "type": "integer"
@@ -6557,7 +8098,7 @@
         "tags": [
           "accounts"
         ],
-        "x-description-en": "Reassigns proxies from the workspace pool to accounts. scope: stale — only those with a dead proxy, all — everyone; folder — folder ID (8 hex), none — without a folder, empty — all.",
+        "x-description-en": "Reassigns proxies from the workspace pool to accounts. scope: stale — only those with a dead proxy, all — everyone; folder — folder ID (8 hex), none — without a folder, empty — all. Accounts with policy pinned are not touched (skippedPinned, counted in unchanged); accounts with policy shop only get Tokora proxy package lines (no package traffic left — skippedShop, counted in unchanged).",
         "x-scope": "accounts:write",
         "x-subscription": true,
         "x-summary-en": "Rebind account proxies"
@@ -6829,7 +8370,7 @@
     },
     "/v1/accounts/{id}/proxy": {
       "put": {
-        "description": "Право: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required).",
+        "description": "Ровно один выбор: proxyId — свой прокси из GET /v1/proxies; proxy — полная строка (scheme://login:password@host:port); source=tokora — строка пакета «Прокси Tokora» с остатком трафика; пустое тело ({} или proxy=\"\") — снять привязку. В ответе — карточка: proxySource own (proxyId — id строки списка, к которой привязан аккаунт) или tokora (proxy и proxyId — null); proxyPolicy — политика прокси. policy (необязательно) — политика источника прокси: pinned — сервис НИКОГДА сам не меняет прокси аккаунта (ни в заданиях, ни в проверках, ни при «Перепривязать»); мёртвый прокси — аккаунт снимается с задания, а задание без работающих аккаунтов встаёт на паузу pauseReason=proxy_unavailable; shop — сервис сам выбирает и меняет прокси только среди строк пакетов «Прокси Tokora»; any — как раньше (из всего списка кабинета). С proxyId/proxy — привязка и политика меняются вместе; без них — только политика (привязка та же); pinned без привязки — 400 proxy_pin_requires_proxy. Явный proxyId/proxy разрешён при любой политике (политика сохраняется). source=tokora — строка пакета и политика shop: строку выбирает сервис строго среди строк пакета; уже на пакете с shop — без изменений. При режиме «только свои прокси» — 409 own_only_enabled; без пакета с остатком — 409 tokora_package_unavailable; policy вместе с source=tokora — только shop. Пока обновление сервиса не выкачено: policy — 409 proxy_policy_unavailable, а source=tokora работает по-старому — строку выбирает движок из общего пула прокси кабинета, и если он выбрал ваш прокси, а не пакет, прежняя привязка возвращается и ответ — 409 tokora_bind_unavailable. Кабинет из TT-бота: id строк — bot-… (стабильные, от адреса); привязать по такому id нельзя — логин и пароль строки хранит бот, сайт видит только адрес: есть в списке — 409 bot_proxy_credentials_unknown, нет — 404 proxy_not_found. Привязка полной строкой в поле proxy работает, и proxyId bot-… появляется в карточке сам. Политику pinned/shop кабинету из TT-бота с сайта не задать — 409 bot_proxies_readonly (прокси назначает бот).\n\nПраво: `accounts:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `invalid_request`, `proxy_address_forbidden`, `proxy_not_found`, `bot_proxy_credentials_unknown`, `tokora_proxy_required`, `own_only_enabled`, `tokora_package_unavailable`, `tokora_bind_unavailable`, `proxy_pin_requires_proxy`, `proxy_policy_unavailable`, `bot_proxies_readonly`.",
         "operationId": "putAccountsByIdProxy",
         "parameters": [
           {
@@ -6846,6 +8387,7 @@
           "content": {
             "application/json": {
               "example": {
+                "policy": "pinned",
                 "proxyId": "p_1a2b3c"
               },
               "schema": {
@@ -6904,6 +8446,7 @@
         "tags": [
           "accounts"
         ],
+        "x-description-en": "Exactly one choice: proxyId — your proxy from GET /v1/proxies; proxy — a full line (scheme://login:password@host:port); source=tokora — a line of a Tokora proxy package with traffic left; an empty body ({} or proxy=\"\") removes the binding. The response is the account: proxySource own (proxyId is the id of the list line the account is bound to) or tokora (proxy and proxyId are null). proxyPolicy in the response is the proxy policy. policy (optional) is the proxy source policy: pinned — the service NEVER changes the account's proxy by itself (not in tasks, checks or \"Rebind\"); a dead proxy removes the account from the task, and a task left without working accounts pauses with pauseReason=proxy_unavailable; shop — the service picks and replaces the proxy only among Tokora proxy package lines; any — as before (from the whole workspace list). With proxyId/proxy the binding and the policy change together; without them only the policy changes (the binding stays); pinned without a binding — 400 proxy_pin_requires_proxy. An explicit proxyId/proxy is allowed under any policy (the policy is kept). source=tokora — a package line plus policy shop: the service picks the line strictly among package lines; already on a package with shop — no change. With own-proxies-only mode — 409 own_only_enabled; with no package traffic left — 409 tokora_package_unavailable; policy together with source=tokora may only be shop. Until the service update is rolled out: policy — 409 proxy_policy_unavailable, and source=tokora works the old way — the engine picks the line from the shared workspace pool, and if it picked your proxy instead of the package, the previous binding is restored and the response is 409 tokora_bind_unavailable. TT bot workspace: line ids are bot-… (stable, derived from the address); binding by such an id is not possible — the bot keeps the line's login and password, the site sees only the address: present in the list — 409 bot_proxy_credentials_unknown, absent — 404 proxy_not_found. Binding with a full line in proxy works, and the bot-… proxyId then appears in the card by itself. Policy pinned/shop cannot be set for a TT bot workspace from the site — 409 bot_proxies_readonly (the bot assigns proxies).",
         "x-scope": "accounts:write",
         "x-subscription": true,
         "x-summary-en": "Set or remove the account proxy"
@@ -11335,7 +12878,7 @@
     },
     "/v1/proxies": {
       "delete": {
-        "description": "Право: `proxies:write`. Нужна активная подписка (иначе 402 subscription_required).",
+        "description": "Неизвестные id пропускаются. Кабинет из TT-бота: id — bot-… из списка; bot-<12 hex> — это адрес, поэтому удаляются ВСЕ строки бота с этим адресом (все логины), позиционный bot-<i> — одна строка; аккаунты удалённых строк бот перепривяжет, когда их возьмёт задача. Если бот удаление по id не поддерживает (движок без ссылок на строки) — 409 bot_proxies_readonly. Удалить последние рабочие прокси при идущих заданиях нельзя — 409 proxies_in_use.\n\nПраво: `proxies:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `bot_proxies_readonly`, `proxies_in_use`.",
         "operationId": "deleteProxies",
         "requestBody": {
           "content": {
@@ -11394,19 +12937,40 @@
         "tags": [
           "proxies"
         ],
+        "x-description-en": "Unknown IDs are skipped. TT bot workspace: IDs are bot-… from the list; bot-<12 hex> is an address, so ALL bot lines with that address (all logins) are removed, a positional bot-<i> is one line; the bot rebinds accounts of removed lines when a task takes them. If the bot does not support removal by ID (an engine without line references) — 409 bot_proxies_readonly. The last working proxies cannot be removed while tasks are running — 409 proxies_in_use.",
         "x-scope": "proxies:write",
         "x-subscription": true,
         "x-summary-en": "Remove selected proxies"
       },
       "get": {
-        "description": "Купленные «Прокси Tokora» приходят без адреса и реквизитов.\n\nПраво: `proxies:read`.",
+        "description": "Купленные «Прокси Tokora» приходят без адреса и реквизитов. Поля ownOnly и ownOnlySupported есть всегда: у веб-кабинета ownOnlySupported=true и ownOnly — текущий режим «только свои прокси» (значение читается строго: сбой чтения — 503 service_unavailable, а не false); у кабинета из TT-бота (mode=engine) режима нет — ownOnly=false, ownOnlySupported=false. Кабинет из TT-бота: список — из бота, строки без логинов и паролей, id стабильные (bot- и 12 hex-символов от адреса без логина; не зависят от позиции строки, один адрес с разными логинами — одна строка), прокси Tokora — только числом tokoraLines.\n\nПраво: `proxies:read`. Коды ошибок операции: `service_unavailable`.",
         "operationId": "getProxies",
         "responses": {
           "200": {
             "content": {
               "application/json": {
+                "example": {
+                  "items": [
+                    {
+                      "address": "http://203.0.113.10:8080",
+                      "createdAt": 1766300000000,
+                      "hasCredentials": true,
+                      "id": "6650a1b2c3d4e5f6a7b8c9d0",
+                      "status": "valid"
+                    }
+                  ],
+                  "ownOnly": false,
+                  "ownOnlySupported": true
+                },
                 "schema": {
-                  "$ref": "#/components/schemas/ProxyList"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ProxyList"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProxyListBotWorkspace"
+                    }
+                  ]
                 }
               }
             },
@@ -11447,13 +13011,13 @@
         "tags": [
           "proxies"
         ],
-        "x-description-en": "Purchased Tokora proxies come without an address or credentials.",
+        "x-description-en": "Purchased Tokora proxies come without an address or credentials. The ownOnly and ownOnlySupported fields are always present: for a web workspace ownOnlySupported=true and ownOnly is the current \"own proxies only\" mode (read strictly: a read failure is 503 service_unavailable, not false); a workspace linked to the TT bot (mode=engine) has no such mode — ownOnly=false, ownOnlySupported=false. TT bot workspace: the list comes from the bot, lines carry no logins or passwords, ids are stable (bot- plus 12 hex characters derived from the address without login; independent of line position, one address with different logins is one line), Tokora proxies are only counted in tokoraLines.",
         "x-scope": "proxies:read",
         "x-subscription": false,
         "x-summary-en": "List proxies"
       },
       "post": {
-        "description": "Право: `proxies:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `invalid_proxy`, `proxy_duplicate`, `plan_proxy_limit`.",
+        "description": "results — по одной записи на КАЖДЫЙ элемент lines в том же порядке: line (номер элемента с 1), status, proxyId, duplicateOf, error{code,message}. Статусы: added — добавлена (proxyId новой строки); duplicate — уже была в списке (proxyId существующей; дубль — точное совпадение адреса, логина и пароля); duplicate_in_request — повтор более ранней строки запроса (duplicateOf — её номер, proxyId — её id); invalid — не разобралась (proxy_line_invalid; у кабинета из TT-бота также proxy_resolution_failed — имя не резолвится); forbidden — адрес запрещён политикой (proxy_address_forbidden); empty — пустая строка; plan_limit — не поместилась в лимит тарифа (только partial); not_added — запрос отклонён целиком. Логин и пароль не возвращаются никогда. partial=false (по умолчанию) — всё-или-ничего: при любой плохой строке не добавляется ничего, ответ — прежняя ошибка (400 invalid_request «Field lines[i]» или 400 proxy_address_forbidden с line; 403 plan_proxy_limit с limit) и в нём же results (у плохих и пустых строк — их статус, у остальных not_added). partial=true — годные строки добавляются, плохие отмечаются, ответ 200; при лимите тарифа добавляется сколько помещается в порядке строк, остальным plan_limit. import: received (непустых строк) = added + duplicates + invalid + forbidden + planLimit; total — строк в списке после импорта. Временная недоступность проверки адреса — 503 service_unavailable (reason=host_check_unavailable) на весь запрос, ничего не добавлено. Idempotency-Key: повтор с тем же ключом в течение 24 ч отдаёт ответ первого выполнения (заголовок Idempotent-Replayed: true) и строки второй раз не добавляет; тот же ключ с другим телом — 422 idempotency_key_reused; первый ещё выполняется — 409 idempotency_in_progress; ответы 5xx не сохраняются. Кабинет из TT-бота (mode=engine): replaceEngine=true заменяет ВЕСЬ список в боте годными строками (прокси Tokora возвращаются из оплаченных пакетов); mode=append дописывает в конец списка бота — прежние строки, их порядок и логины остаются в боте (duplicate — точно такая строка уже есть, plan_limit — сверх лимита тарифа, проверка атомарна с записью). Если бот дописывание не поддерживает (движок без ссылок на строки), дописать можно, только пока своих строк в боте нет, иначе 409 bot_proxies_append_unavailable; без replaceEngine и mode — 409 bot_proxies_replace_confirm. Ответ — список бота плюс import и results; proxyId — стабильный id bot-… (от адреса). partial без единой годной строки у кабинета из TT-бота — отказ (пустой список очистил бы прокси бота).\n\nПраво: `proxies:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `invalid_request`, `proxy_address_forbidden`, `plan_proxy_limit`, `service_unavailable`, `bot_proxies_replace_confirm`, `bot_proxies_append_unavailable`, `proxy_resolution_failed`, `idempotency_key_reused`, `idempotency_in_progress`.",
         "operationId": "postProxies",
         "requestBody": {
           "content": {
@@ -11461,8 +13025,10 @@
               "example": {
                 "lines": [
                   "http://user:pass@203.0.113.10:8080",
-                  "socks5://203.0.113.11:1080"
-                ]
+                  "socks5://203.0.113.11:1080",
+                  "bad line"
+                ],
+                "partial": true
               },
               "schema": {
                 "$ref": "#/components/schemas/ProxyImportRequest"
@@ -11475,23 +13041,77 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {
-                  "allOf": [
+                "example": {
+                  "import": {
+                    "added": 2,
+                    "duplicates": 0,
+                    "forbidden": 0,
+                    "invalid": 1,
+                    "planLimit": 0,
+                    "received": 3,
+                    "total": 2
+                  },
+                  "items": [
                     {
-                      "$ref": "#/components/schemas/ProxyImportResult"
+                      "address": "http://203.0.113.10:8080",
+                      "createdAt": 1766300000000,
+                      "hasCredentials": true,
+                      "id": "6650a1b2c3d4e5f6a7b8c9d0",
+                      "status": "unknown"
                     },
                     {
-                      "properties": {
-                        "engineSync": {
-                          "description": "Запись в движок будет повторена",
-                          "enum": [
-                            "pending"
-                          ],
-                          "type": "string",
-                          "x-description-en": "Engine sync will be retried"
-                        }
+                      "address": "socks5://203.0.113.11:1080",
+                      "createdAt": 1766300000000,
+                      "hasCredentials": false,
+                      "id": "6650a1b2c3d4e5f6a7b8c9d1",
+                      "status": "unknown"
+                    }
+                  ],
+                  "results": [
+                    {
+                      "line": 1,
+                      "proxyId": "6650a1b2c3d4e5f6a7b8c9d0",
+                      "status": "added"
+                    },
+                    {
+                      "line": 2,
+                      "proxyId": "6650a1b2c3d4e5f6a7b8c9d1",
+                      "status": "added"
+                    },
+                    {
+                      "error": {
+                        "code": "proxy_line_invalid",
+                        "message": "Некорректный адрес прокси"
                       },
-                      "type": "object"
+                      "line": 3,
+                      "status": "invalid"
+                    }
+                  ]
+                },
+                "schema": {
+                  "anyOf": [
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/ProxyImportResult"
+                        },
+                        {
+                          "properties": {
+                            "engineSync": {
+                              "description": "Запись в движок будет повторена",
+                              "enum": [
+                                "pending"
+                              ],
+                              "type": "string",
+                              "x-description-en": "Engine sync will be retried"
+                            }
+                          },
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProxyImportResultBotWorkspace"
                     }
                   ]
                 }
@@ -11537,6 +13157,7 @@
         "tags": [
           "proxies"
         ],
+        "x-description-en": "results has one entry per EVERY element of lines, in the same order: line (1-based element number), status, proxyId, duplicateOf, error{code,message}. Statuses: added — added (proxyId of the new line); duplicate — already in the list (proxyId of the existing one; a duplicate is an exact match of address, login and password); duplicate_in_request — repeats an earlier line of the request (duplicateOf is its number, proxyId is its id); invalid — not parsed (proxy_line_invalid; for a TT bot workspace also proxy_resolution_failed — the host name does not resolve); forbidden — the address is forbidden by policy (proxy_address_forbidden); empty — an empty line; plan_limit — did not fit the plan limit (partial only); not_added — the whole request was rejected. Logins and passwords are never returned. partial=false (default) — all-or-nothing: if any line is bad nothing is added and the response is the previous error (400 invalid_request \"Field lines[i]\" or 400 proxy_address_forbidden with line; 403 plan_proxy_limit with limit) carrying results as well (bad and empty lines keep their status, the rest are not_added). partial=true — good lines are added, bad ones are marked, response 200; at the plan limit as many as fit are added in line order, the rest get plan_limit. import: received (non-empty lines) = added + duplicates + invalid + forbidden + planLimit; total is the number of lines in the list after the import. If the address check is temporarily unavailable the whole request is 503 service_unavailable (reason=host_check_unavailable), nothing is added. Idempotency-Key: a repeat with the same key within 24 h returns the first response (header Idempotent-Replayed: true) and does not add lines again; the same key with a different body is 422 idempotency_key_reused; while the first is running — 409 idempotency_in_progress; 5xx responses are not stored. TT bot workspace (mode=engine): replaceEngine=true replaces the WHOLE list in the bot with the good lines (Tokora proxies are restored from paid packages); mode=append appends to the end of the bot list — existing lines, their order and logins stay in the bot (duplicate — exactly that line is already there, plan_limit — over the plan limit, checked atomically with the write). If the bot does not support appending (an engine without line references), appending works only while the bot has no own lines, otherwise 409 bot_proxies_append_unavailable; without replaceEngine and mode — 409 bot_proxies_replace_confirm. The response is the bot list plus import and results; proxyId is the stable bot-… id (derived from the address). partial with no good line at all in a TT bot workspace is rejected (an empty list would clear the bot proxies).",
         "x-scope": "proxies:write",
         "x-subscription": true,
         "x-summary-en": "Add proxies from lines"
@@ -11779,9 +13400,143 @@
         "x-summary-en": "Start checking proxies"
       }
     },
+    "/v1/proxies/own-only": {
+      "get": {
+        "description": "supported=false — у кабинета из TT-бота режима нет (ownOnly всегда false). Значение читается строго: сбой чтения — 503 service_unavailable.\n\nПраво: `proxies:read`. Коды ошибок операции: `service_unavailable`.",
+        "operationId": "getProxiesOwnOnly",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "ownOnly": true,
+                  "supported": true
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ProxyOwnOnlyState"
+                }
+              }
+            },
+            "description": "Успешно",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "apiKey": [
+              "proxies:read"
+            ]
+          }
+        ],
+        "summary": "Режим «только свои прокси»",
+        "tags": [
+          "proxies"
+        ],
+        "x-description-en": "supported=false means a TT bot workspace has no such mode (ownOnly is always false). Read strictly: a read failure is 503 service_unavailable.",
+        "x-scope": "proxies:read",
+        "x-subscription": false,
+        "x-summary-en": "\"Own proxies only\" mode"
+      },
+      "put": {
+        "description": "Включён — прокси Tokora (купленные пакеты) в работе не участвуют: задачи, проверки и импорт идут только через свои прокси. Включить можно, только если есть хотя бы один не мёртвый свой прокси, иначе 409 own_proxies_required. При включении аккаунты, привязанные к прокси Tokora, переводятся на свои прокси по кругу В ФОНЕ: ответ приходит сразу с accountsRebind=started, перевод тысяч аккаунтов идёт до нескольких минут (сбой перевода режим не откатывает — повторить можно POST /v1/accounts/distribute-proxies {scope: tokora}). Выключение возвращает строки пакетов в работу, accountsRebind=none. Кабинет из TT-бота — 409 bot_proxies_readonly (режима там нет).\n\nПраво: `proxies:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `own_proxies_required`, `bot_proxies_readonly`, `service_unavailable`.",
+        "operationId": "putProxiesOwnOnly",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "on": true
+              },
+              "schema": {
+                "$ref": "#/components/schemas/ProxyOwnOnlyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "accountsRebind": "started",
+                  "ownOnly": true
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ProxyOwnOnlyResult"
+                }
+              }
+            },
+            "description": "Успешно",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "402": {
+            "$ref": "#/components/responses/PaymentRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "apiKey": [
+              "proxies:write"
+            ]
+          }
+        ],
+        "summary": "Включить или выключить «только свои прокси»",
+        "tags": [
+          "proxies"
+        ],
+        "x-description-en": "When on, Tokora proxies (purchased packages) are not used: tasks, checks and imports go only through your own proxies. It can be turned on only with at least one non-dead own proxy, otherwise 409 own_proxies_required. When turned on, accounts bound to Tokora proxies are moved to your own proxies round-robin IN THE BACKGROUND: the response comes immediately with accountsRebind=started, moving thousands of accounts takes up to several minutes (a failure does not roll the mode back — repeat with POST /v1/accounts/distribute-proxies {scope: tokora}). Turning it off brings package lines back, accountsRebind=none. TT bot workspace — 409 bot_proxies_readonly (no such mode there).",
+        "x-scope": "proxies:write",
+        "x-subscription": true,
+        "x-summary-en": "Turn \"own proxies only\" on or off"
+      }
+    },
     "/v1/proxies/{id}": {
       "patch": {
-        "description": "Право: `proxies:write`. Нужна активная подписка (иначе 402 subscription_required).",
+        "description": "Право: `proxies:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `proxy_duplicate`.",
         "operationId": "patchProxiesById",
         "parameters": [
           {
@@ -12665,12 +14420,16 @@
         "x-summary-en": "List tasks"
       },
       "post": {
-        "description": "Идемпотентно по requestId: повтор с тем же requestId вернёт то же задание (200). Без прокси — 400 missing_proxies. Аккаунты задания — по папке: accountFolder (id папки, none — без папки, пусто — все аккаунты кабинета); assets.accountIds не учитывается. Аккаунты набора запущенного задания — GET /v1/accounts?task=<id>.\n\nПраво: `tasks:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `missing_proxies`, `accounts_burned`, `invalid_job`, `job_busy`, `request_conflict`.",
+        "description": "Идемпотентно по requestId: повтор с тем же requestId вернёт то же задание (200). Без прокси — 400 missing_proxies. Аккаунты задания — по папке: accountFolder (id папки, none — без папки, пусто — все аккаунты кабинета). Строго по списку — поле верхнего уровня accountIds (до 50 000 id acc_…, повторы схлопываются): задание берёт только эти аккаунты (∩ accountFolder, если задана; пулы «Чекеры»/«Лайкеры» вычитаются; аккаунты, не подходящие способу публикации, отсеиваются — видно по accountsAssigned < accountIdsCount); 400 invalid_accounts (пустой список, неверный id), unknown_accounts (нет в кабинете или удалён на сайте), accounts_outside_folder (не в папке задания); первые id — в сообщении. Вместе с пулами checkerFolder/likerFolder нельзя — 400 accounts_with_pools_unsupported (пулы берутся из всей папки пула мимо списка). Перепроверки статусов (verify, отчёт, автоперепроверки) сужаются до набора только у заданий с accountIds — для изоляции клиентов передавайте accountIds всегда. assets.accountIds по-прежнему не учитывается. trafficLimitBytes — лимит трафика пакетов «Прокси Tokora» на задание: 1 000 000 … 10 000 000 000 000 байт (400 invalid_traffic_limit); дошёл — задание само встаёт на паузу pauseReason=traffic_limit. Пока обновление сервиса не выкачено — 409 account_list_unavailable / traffic_limit_unavailable. Аккаунты набора запущенного задания — GET /v1/accounts?task=<id>.\n\nПраво: `tasks:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `missing_proxies`, `accounts_burned`, `invalid_job`, `job_busy`, `request_conflict`, `invalid_accounts`, `unknown_accounts`, `accounts_outside_folder`, `accounts_with_pools_unsupported`, `invalid_traffic_limit`, `account_list_unavailable`, `traffic_limit_unavailable`.",
         "operationId": "postTasks",
         "requestBody": {
           "content": {
             "application/json": {
               "example": {
+                "accountIds": [
+                  "acc_0123456789abcdef0123456789abcdef",
+                  "acc_fedcba9876543210fedcba9876543210"
+                ],
                 "assets": {
                   "accountIds": [],
                   "commentTexts": [
@@ -12687,7 +14446,8 @@
                 "settings": {
                   "commentsPerVideo": 5,
                   "workers": 10
-                }
+                },
+                "trafficLimitBytes": 2000000000
               },
               "schema": {
                 "$ref": "#/components/schemas/TaskStart"
@@ -12802,7 +14562,7 @@
         "tags": [
           "tasks"
         ],
-        "x-description-en": "Idempotent by requestId: a repeat with the same requestId returns the same task (200). Without proxies — 400 missing_proxies. Task accounts are chosen by folder: accountFolder (folder ID, none — no folder, empty — all workspace accounts); assets.accountIds is ignored. Accounts of a started task's set — GET /v1/accounts?task=<id>.",
+        "x-description-en": "Idempotent by requestId: a repeat with the same requestId returns the same task (200). Without proxies — 400 missing_proxies. Task accounts are chosen by folder: accountFolder (folder ID, none — no folder, empty — all workspace accounts). Strictly by a list — the top-level accountIds field (up to 50,000 acc_… ids, repeats collapse): the task uses only these accounts (∩ accountFolder if set; the Checkers/Likers pools are subtracted; accounts unsuitable for the publishing method are filtered out — visible as accountsAssigned < accountIdsCount); 400 invalid_accounts (empty list, bad id), unknown_accounts (not in the workspace or removed on the site), accounts_outside_folder (not in the task folder); the first ids are in the message. Not combinable with the checkerFolder/likerFolder pools — 400 accounts_with_pools_unsupported (pools are taken from the whole pool folder, bypassing the list). Status re-checks (verify, report, automatic re-checks) are limited to the set only for tasks with accountIds — to isolate clients always pass accountIds. assets.accountIds is still ignored. trafficLimitBytes — Tokora proxy package traffic limit for the task: 1,000,000 … 10,000,000,000,000 bytes (400 invalid_traffic_limit); once reached the task pauses itself with pauseReason=traffic_limit. Until the service update is rolled out — 409 account_list_unavailable / traffic_limit_unavailable. Accounts of a started task's set — GET /v1/accounts?task=<id>.",
         "x-scope": "tasks:write",
         "x-subscription": true,
         "x-summary-en": "Start a task"
@@ -13078,7 +14838,7 @@
         "x-summary-en": "Delete a task"
       },
       "get": {
-        "description": "proxiesUsed — точное число разных прокси, через которые задание установило соединение за время выполнения. Повторные соединения считаются один раз. 0 означает, что таких соединений не было. При неполном учёте (лайки комментариев, публикации с лайками, импорт по паролю) proxiesUsed равен null, а proxiesUsedAtLeast показывает подтверждённый положительный минимум, если он известен. До завершения или при отсутствии данных оба поля равны null. proxyBytes — расход трафика прокси в байтах: всё прочитанное и записанное на TCP-соединениях задания с прокси (запрос CONNECT или рукопожатие SOCKS5, TLS, заголовки и тела в том виде, в каком они идут по сети). Значение обновляется по ходу выполнения вместе с прогрессом, после завершения это итог. 0 означает, что трафика через прокси не было. При неполном учёте (те же виды заданий, а также возобновление после сбоя исполнителя) proxyBytes равен null, а proxyBytesAtLeast показывает подтверждённый положительный минимум. Оба поля равны null, если данных нет, например у заданий, выполненных до появления учёта.\n\nПраво: `tasks:read`. Коды ошибок операции: `job_not_found`.",
+        "description": "proxiesUsed — точное число разных прокси, через которые задание установило соединение за время выполнения. Повторные соединения считаются один раз. 0 означает, что таких соединений не было. При неполном учёте (лайки комментариев, публикации с лайками, импорт по паролю) proxiesUsed равен null, а proxiesUsedAtLeast показывает подтверждённый положительный минимум, если он известен. До завершения или при отсутствии данных оба поля равны null. proxyBytes — расход трафика прокси в байтах: всё прочитанное и записанное на TCP-соединениях задания с прокси (запрос CONNECT или рукопожатие SOCKS5, TLS, заголовки и тела в том виде, в каком они идут по сети). Значение обновляется по ходу выполнения вместе с прогрессом, после завершения это итог. 0 означает, что трафика через прокси не было. При неполном учёте (те же виды заданий, а также возобновление после сбоя исполнителя) proxyBytes равен null, а proxyBytesAtLeast показывает подтверждённый положительный минимум. Оба поля равны null, если данных нет, например у заданий, выполненных до появления учёта. Из proxyBytes: proxyBytesShop — трафик, оплаченный пакетами «Прокси Tokora» (точно; при неполном учёте вместо него proxyBytesShopAtLeast — «не меньше»), proxyBytesOwn — через ваши прокси (точность как у proxyBytes). Остаток proxyBytes − proxyBytesShop − proxyBytesOwn — служебный трафик сервиса без списания с пакета (например, проверка видимости публикаций через наш пул). Нет этих полей — данных нет (задание до обновления). trafficLimitBytes — лимит по proxyBytesShop (нет поля — лимита нет; у завершённых заданий в списке GET /v1/tasks не приходит). На паузе: pauseReason — manual (вы), traffic_limit (исчерпан лимит), proxy_unavailable (у задания не осталось работающих аккаунтов из-за прокси) и pausedAt (мс). accountIdsCount — задание запущено строго по списку accountIds (число id списка).\n\nПраво: `tasks:read`. Коды ошибок операции: `job_not_found`.",
         "operationId": "getTasksById",
         "parameters": [
           {
@@ -13137,10 +14897,104 @@
         "tags": [
           "tasks"
         ],
-        "x-description-en": "proxiesUsed is the exact number of distinct proxies through which the task established a connection during execution. Repeat connections count once. Zero means no such connections. With partial coverage (comment likes, publications with likes, password imports), proxiesUsed is null and proxiesUsedAtLeast gives the positive confirmed minimum when available. Both fields are null before completion or when there is no data. proxyBytes is the proxy traffic in bytes: everything read and written on the task's TCP connections to proxies (the CONNECT request or SOCKS5 handshake, TLS, headers and bodies as they travel over the network). It is updated with task progress while the task runs and is final after completion. Zero means there was no proxy traffic. With partial coverage (the same task kinds, or a task resumed after a worker failure) proxyBytes is null and proxyBytesAtLeast gives the positive confirmed minimum. Both fields are null when there is no data, for example for tasks run before metering existed.",
+        "x-description-en": "proxiesUsed is the exact number of distinct proxies through which the task established a connection during execution. Repeat connections count once. Zero means no such connections. With partial coverage (comment likes, publications with likes, password imports), proxiesUsed is null and proxiesUsedAtLeast gives the positive confirmed minimum when available. Both fields are null before completion or when there is no data. proxyBytes is the proxy traffic in bytes: everything read and written on the task's TCP connections to proxies (the CONNECT request or SOCKS5 handshake, TLS, headers and bodies as they travel over the network). It is updated with task progress while the task runs and is final after completion. Zero means there was no proxy traffic. With partial coverage (the same task kinds, or a task resumed after a worker failure) proxyBytes is null and proxyBytesAtLeast gives the positive confirmed minimum. Both fields are null when there is no data, for example for tasks run before metering existed. Out of proxyBytes: proxyBytesShop — traffic paid by Tokora proxy packages (exact; with partial coverage proxyBytesShopAtLeast — \"at least\" — comes instead), proxyBytesOwn — through your proxies (same precision as proxyBytes). The rest proxyBytes − proxyBytesShop − proxyBytesOwn is service traffic not charged to a package (e.g. publication visibility checks through our pool). No such fields — no data (task before the update). trafficLimitBytes — the limit on proxyBytesShop (absent — no limit; not returned for finished tasks in the GET /v1/tasks list). While paused: pauseReason — manual (you), traffic_limit (limit exhausted), proxy_unavailable (the task has no working accounts left because of proxies) and pausedAt (ms). accountIdsCount — the task was started strictly by an accountIds list (number of ids).",
         "x-scope": "tasks:read",
         "x-subscription": false,
         "x-summary-en": "Task state"
+      }
+    },
+    "/v1/tasks/{id}/accounts/proxies": {
+      "post": {
+        "description": "Только для задания на паузе (state=paused; иначе 409 task_not_paused и ничего не меняется). Порядок: POST /v1/tasks/{id}/pause → дождаться state=paused → этот запрос → resume=true или POST /v1/tasks/{id}/resume. items — до 1000 аккаунтов без повторов: proxyId (свой прокси из GET /v1/proxies) либо source=tokora (строка пакета «Прокси Tokora» с остатком, политика shop); policy (pinned | shop | any) — политика прокси вместе с назначением: pinned — сразу закрепить, сервис сам этот прокси больше не сменит. Аккаунт должен входить в набор задания, как GET /v1/accounts?task=: у задания по списку accountIds — этот список, у задания по папке — её папка (accountFolder; пусто — все) без пулов «Чекеры»/«Лайкеры»; иначе статус not_in_task. Статусы элементов: updated, unchanged (привязка и политика те же), failed (привязка не сменена — error), not_in_task; proxyId/proxySource/proxyPolicy — после операции. Назначение передаётся сервису всегда, даже той же строкой: так аккаунт, снятый из-за недоступного прокси, возвращается в это же задание (вы починили свой прокси). Пауза proxy_unavailable (задание само встало: не осталось работающих аккаунтов из-за прокси): этот запрос → resume. resume=true продолжает задание, только если все элементы updated или unchanged; иначе resumed=false и resumeError, задание остаётся на паузе. Пауза — флаг: исполнение продолжается с места, выполненное не повторяется; прокси аккаунта берётся из текущей привязки на каждое действие. Если прокси аккаунта перестаёт работать: pinned — аккаунт снимается с задания (прокси не меняется); shop — замена только строкой пакета Tokora; any — сервис перепривязывает аккаунт на прокси из набора, снятого при старте задания (свои прокси и строки пакета Tokora на тот момент). Заголовок Idempotency-Key: повтор с тем же ключом отдаёт первый ответ и замену не повторяет.\n\nПраво: `tasks:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `task_not_paused`, `task_kind_unsupported`, `invalid_request`, `job_archived`, `idempotency_key_reused`, `idempotency_in_progress`.",
+        "operationId": "postTasksByIdAccountsProxies",
+        "parameters": [
+          {
+            "description": "ID задания",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "items": [
+                  {
+                    "accountId": "acc_0123456789abcdef0123456789abcdef",
+                    "policy": "pinned",
+                    "proxyId": "p_1a2b3c"
+                  },
+                  {
+                    "accountId": "acc_fedcba9876543210fedcba9876543210",
+                    "source": "tokora"
+                  }
+                ],
+                "resume": true
+              },
+              "schema": {
+                "$ref": "#/components/schemas/TaskProxiesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskProxiesResponse"
+                }
+              }
+            },
+            "description": "Успешно",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "402": {
+            "$ref": "#/components/responses/PaymentRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "apiKey": [
+              "tasks:write"
+            ]
+          }
+        ],
+        "summary": "Заменить прокси аккаунтам приостановленного задания",
+        "tags": [
+          "tasks"
+        ],
+        "x-description-en": "Only for a paused task (state=paused; otherwise 409 task_not_paused and nothing changes). Order: POST /v1/tasks/{id}/pause → wait for state=paused → this request → resume=true or POST /v1/tasks/{id}/resume. items — up to 1000 accounts without repeats: proxyId (your proxy from GET /v1/proxies) or source=tokora (a line of a Tokora proxy package with traffic left, policy shop); policy (pinned | shop | any) — the proxy policy together with the assignment: pinned pins right away, the service will not change this proxy by itself. An account must belong to the task's set, as GET /v1/accounts?task=: for a task started by an accountIds list — that list, for a folder task — its folder (accountFolder; empty — all) minus the Checkers/Likers pools; otherwise not_in_task. Item statuses: updated, unchanged (same binding and policy), failed (binding not changed — see error), not_in_task; proxyId/proxySource/proxyPolicy — after the operation. The assignment is always passed to the service, even with the same line: this returns an account removed because of an unavailable proxy back into this task (you fixed your proxy). Pause proxy_unavailable (the task paused itself: no working accounts left because of proxies): this request → resume. resume=true resumes the task only if every item is updated or unchanged; otherwise resumed=false with resumeError and the task stays paused. Pause is a flag: execution continues where it stopped, completed work is not repeated; an account's proxy is read from its current binding for every action. If an account's proxy stops working: pinned — the account is removed from the task (the proxy is not changed); shop — replaced only with a Tokora package line; any — the service rebinds the account to a proxy from the set captured when the task started (your proxies and Tokora package lines at that moment). Idempotency-Key header: a repeat with the same key returns the first response and does not repeat the replacement.",
+        "x-scope": "tasks:write",
+        "x-subscription": true,
+        "x-summary-en": "Replace proxies of a paused task's accounts"
       }
     },
     "/v1/tasks/{id}/archive": {
@@ -14481,7 +16335,7 @@
     },
     "/v1/tasks/{id}/resume": {
       "post": {
-        "description": "Право: `tasks:write`. Нужна активная подписка (иначе 402 subscription_required).",
+        "description": "Снимает и автоматическую паузу (pauseReason proxy_unavailable — после замены прокси; если ничего не поменять, задание тут же снова встанет на паузу). pauseReason=traffic_limit при исчерпанном лимите — 409 traffic_limit_reached: поднимите лимит PUT /v1/tasks/{id}/traffic-limit с resume=true.\n\nПраво: `tasks:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `traffic_limit_reached`, `missing_proxies`.",
         "operationId": "postTasksByIdResume",
         "parameters": [
           {
@@ -14558,6 +16412,7 @@
         "tags": [
           "tasks"
         ],
+        "x-description-en": "Also clears an automatic pause (pauseReason proxy_unavailable — after replacing proxies; if nothing changes, the task pauses again right away). pauseReason=traffic_limit with the limit exhausted — 409 traffic_limit_reached: raise the limit with PUT /v1/tasks/{id}/traffic-limit and resume=true.",
         "x-scope": "tasks:write",
         "x-subscription": true,
         "x-summary-en": "Resume a task"
@@ -14709,6 +16564,90 @@
         "x-scope": "tasks:read",
         "x-subscription": false,
         "x-summary-en": "Download collected texts"
+      }
+    },
+    "/v1/tasks/{id}/traffic-limit": {
+      "put": {
+        "description": "limitBytes — новый лимит по трафику пакетов «Прокси Tokora» (proxyBytesShop) идущего или приостановленного задания: 1 000 000 … 10 000 000 000 000 байт, 0 — снять лимит. resume=true — заодно снять паузу, если её причина traffic_limit (ручную паузу и proxy_unavailable не трогает). Лимит мягкий: проверяется перед каждым новым действием, начатые запросы дорабатывают — перелёт порядка «потоки × самый крупный запрос» (для лайков и проверок — сотни КБ, для публикаций с фото — до размера фото на поток). Считается только трафик пакетов Tokora: ваши прокси и служебный трафик сервиса в лимит не входят. 409 traffic_limit_below_used — лимит не больше уже израсходованного (proxyBytesShop), 409 job_finished — задание завершено, 409 traffic_limit_unavailable — обновление сервиса ещё не выкачено. Заголовок Idempotency-Key: повтор с тем же ключом отдаёт первый ответ.\n\nПраво: `tasks:write`. Нужна активная подписка (иначе 402 subscription_required). Коды ошибок операции: `invalid_traffic_limit`, `invalid_request`, `traffic_limit_below_used`, `job_finished`, `job_not_found`, `traffic_limit_unavailable`, `missing_proxies`, `idempotency_key_reused`, `idempotency_in_progress`.",
+        "operationId": "putTasksByIdTrafficLimit",
+        "parameters": [
+          {
+            "description": "ID задания",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "limitBytes": 3000000000,
+                "resume": true
+              },
+              "schema": {
+                "$ref": "#/components/schemas/TaskTrafficLimitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskSummary"
+                }
+              }
+            },
+            "description": "Успешно",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "402": {
+            "$ref": "#/components/responses/PaymentRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "apiKey": [
+              "tasks:write"
+            ]
+          }
+        ],
+        "summary": "Лимит трафика пакетов Tokora у задания",
+        "tags": [
+          "tasks"
+        ],
+        "x-description-en": "limitBytes — the new limit on Tokora proxy package traffic (proxyBytesShop) of a running or paused task: 1,000,000 … 10,000,000,000,000 bytes, 0 removes the limit. resume=true also clears the pause if its reason is traffic_limit (a manual pause and proxy_unavailable are not touched). The limit is soft: it is checked before every new action, requests in flight complete — the overshoot is about \"threads × largest request\" (hundreds of KB for likes and checks, up to the photo size per thread for photo publications). Only Tokora package traffic counts: your proxies and service traffic are not included. 409 traffic_limit_below_used — the limit is not above the traffic already used (proxyBytesShop), 409 job_finished — the task has finished, 409 traffic_limit_unavailable — the service update is not rolled out yet. Idempotency-Key header: a repeat with the same key returns the first response.",
+        "x-scope": "tasks:write",
+        "x-subscription": true,
+        "x-summary-en": "Tokora package traffic limit of a task"
       }
     },
     "/v1/tasks/{id}/usernames.csv": {

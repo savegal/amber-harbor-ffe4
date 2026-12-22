@@ -279,7 +279,11 @@ class AccountImportUI:
                         for entry in preview.accounts)
             if missing:
                 rows.append(('Без полной пары cookies',number(missing)))
-                notice=(notice+' ' if notice else '')+'Для проверки UID нужен полный экспорт сессии с multi_sids и sessionid.'
+                notice=(notice+' ' if notice else '')+(
+                    'Сервис проверит UID при защищённом импорте. Если формат не поддерживается, '
+                    'запись будет пропущена без обновления чужого аккаунта.'
+                    if getattr(self.db,'paid_tokora_only',False) or getattr(self.db,'owned_proxies_only',False)
+                    else 'Для проверки UID нужен полный экспорт сессии с multi_sids и sessionid.')
         if self.app.owner(uid):
             rows.append(('Импорт в',import_folder_label(data)))
         rich,plain=table_html('▤ Проверка импорта',rows,
@@ -795,8 +799,9 @@ class AccountImportUI:
                             or self.db.member_import_folder_assignee(folder_id) not in (None,target)):
                         raise ValueError('Настройки пула изменились. Повтори сборку.')
                     batch=sorted(ids[offset:offset+FOLDER_MOVE_BATCH])
-                    payload={'account_ids':batch}
-                    if source:payload['from']=source
+                    # Tokora accepts explicit IDs OR a source/filter, never both.
+                    # Passing only the verified IDs cannot move other members' sessions.
+                    payload={'accountIds':batch}
                     error=None
                     try:
                         reply=await self.app.api.call('POST',f'/v1/account-folders/{folder_id}/accounts',

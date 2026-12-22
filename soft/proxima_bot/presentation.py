@@ -198,7 +198,8 @@ ERROR_LABELS={
     'personal_proxy_checking':'Заказ ждёт подтверждения подключения или остатка трафика по прокси.',
     'personal_proxy_exhausted':'Заказ в ожидании. На привязанном прокси закончился трафик.',
     'personal_proxy_replacement':'Заказ в ожидании. Привязанный прокси не работает. Замена требует подтверждения.',
-    'purchased_proxy_required':'Заказ ждёт подключения аккаунтов к трафику из пакетов.',
+    'purchased_proxy_required':'Аккаунты не подключены к выбранному пакету прокси. Попроси владельца проверить привязки.',
+    'purchased_proxy_policy_required':'В кабинете несколько источников прокси. Нужна подтверждённая защита от перепривязки к чужим прокси.',
     'shared_proxy_stock_empty':'Трафик для запуска временно недоступен. Заказ остаётся в очереди.',
     'shared_proxy_check_pending':'Заказ в очереди. Проверяем доступность трафика.',
     'job_busy':'Сервис занят. Заказ остаётся в очереди, повторим запуск автоматически.',
@@ -223,6 +224,8 @@ ERROR_LABELS={
     'account_folder_mismatch':'Заказ ждёт сверки пула аккаунтов. Бот повторит проверку.',
     QUEUED_POOL_CHANGE:'Состав аккаунтов изменился. Подтверди новый пул в карточке заказа.',
     'account_check_unavailable':'Не удалось проверить пул аккаунтов. Бот повторит проверку.',
+    'slots_unavailable':'Сервис временно не сообщает состояние очереди. Заказ сохранён, запуск будет проверен повторно.',
+    'account_list_unavailable':'Сервис ещё не поддерживает безопасный запуск по списку аккаунтов. Заказ сохранён; запуск без изоляции запрещён.',
     'no_active_accounts':'В пуле заказа нет аккаунтов с активной сессией.',
     'not_enough_active_accounts':'После проверки доступно меньше аккаунтов, чем указано в настройках заказа.',
     'admin_action_required':'Требуется действие администратора',
@@ -472,7 +475,11 @@ def task_metrics(t:dict,*,queue_paused:bool=False)->list[tuple[str,str]]:
                  'short_link_retry':'Ожидание повторной проверки ссылки',
                  'account_folder_mismatch':'Ожидание сверки пула аккаунтов',
                  'account_check_unavailable':'Ожидание проверки пула аккаунтов',
+                 'slots_unavailable':'Сервис очереди временно недоступен',
+                 'account_list_unavailable':'Ожидание безопасного запуска',
                  'personal_proxy_checking':'Ожидание проверки прокси',
+                 'purchased_proxy_required':'Ожидание привязки аккаунтов к пакету',
+                 'purchased_proxy_policy_required':'Ожидание подтверждения источника прокси',
                  'personal_proxy_exhausted':'Ожидание трафика',
                  'personal_proxy_replacement':'Ожидание замены прокси'}.get(t.get('error_code'))
         if not stage and (t.get('account_pool_wait') or t.get('error_code')) in ('accounts_reserved','accounts_reserved_paused'):
@@ -655,7 +662,7 @@ def task_status(t:dict)->str:
     if account_launch_rejected(t):return '! Заказ не запущен'
     if state=='queued' and t.get('error_code')==QUEUED_POOL_CHANGE:return '! Нужно подтвердить новый пул'
     if state=='queued' and (t.get('fire_at') or 0)>now():return '◷ По расписанию'
-    if state=='queued' and t.get('error_code') in ('personal_proxy_required','personal_proxy_replacement','purchased_proxy_required'):
+    if state=='queued' and t.get('error_code') in ('personal_proxy_required','personal_proxy_replacement','purchased_proxy_required','purchased_proxy_policy_required'):
         return '! Ожидает проверки прокси'
     if state=='queued' and (t.get('proxy_held') or t.get('error_code')=='personal_proxy_exhausted'):
         return '◷ Ожидает трафика'

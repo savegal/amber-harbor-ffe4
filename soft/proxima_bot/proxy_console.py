@@ -61,7 +61,7 @@ def _check_state(status:dict)->str:
 async def execute_pool_operation(api, db, plan:dict)->dict:
     operation=plan['operation']
     with db.account_action(None):
-        if operation=='deleteAccountFoldersByFolder':
+        if operation=='deleteAccountFoldersById':
             folder=plan['path'].rsplit('/',1)[-1]
             if db.member_import_folder_assignee(folder) is not None:
                 raise ValueError('Сначала выбери другую папку импорта для трафера, которому назначена эта папка.')

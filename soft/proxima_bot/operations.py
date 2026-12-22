@@ -19,15 +19,18 @@ MANAGED_ACCOUNT_PROXY_OPERATIONS = {
     'postAccountsByIdCheck', 'postAccountsByIdProfileRefresh', 'putAccountsByIdProxy',
     'getAccountsByIdVideosByVideoComments', 'getAccountsByIdVideosByVideoCommentsByCidReplies',
     'putAccountsByIdVideosByVideoCommentsByCidLike', 'postProxiesCheck', 'deleteProxiesCheck', 'deleteProxies',
+    'postAccountsProxySource', 'putProxiesOwnOnly', 'postTasksByIdAccountsProxies',
+    'putTasksByIdTrafficLimit', 'postAccountsIdentify',
 }
 LOCAL_ONLY = {
     'postAccountsImport', 'postAccountsImportFile', 'postAccountsImportCheck', 'postProxies', 'patchProxiesById',
+    'getAccountsIdentifyById', 'getAccountsImports', 'getAccountsImportsById', 'getAccountsImportsByIdRecords',
     'getAccounts', 'getAccountsById', 'getAccountsCheck', 'getProxies', 'getProxiesCheck',
     'getSettings', 'patchSettings', 'postSettingsReset',
     'getPresets', 'postPresets', 'postPresetsApply', 'deletePresets',
 }
 POOL_WRITE_OPERATIONS = {
-    'postAccountFoldersByFolderdstAccounts', 'deleteAccountFoldersByFolder',
+    'postAccountFoldersByIdAccounts', 'deleteAccountFoldersById',
     'postAccountsDistributeProxies', 'postAccountsRebindProxies', 'deleteAccountsExpired',
 }
 VALID_ID=re.compile(r'^[a-zA-Z0-9_-]{1,128}$')

@@ -150,6 +150,7 @@ def test_mixed_cabinet_rechecks_paid_account_bindings_on_launch_and_rebind():
             rows=await super().accounts_for(ids)
             for row in rows.values():
                 row['proxySource']=self.source
+                row['proxyPolicy']='shop' if self.source=='tokora' else 'pinned'
             return rows
     async def run():
         app=new_app()

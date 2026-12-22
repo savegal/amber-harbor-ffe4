@@ -841,8 +841,8 @@ class Store(ProxyTrafficStore):
                         or not valid_task_folder(launch_payload.get('accountFolder'), allow_workspace=True)
                         or account_versions is None or not set(replay_scope) <= account_versions.keys()):
                     return False
-                # The wire request ignores accountIds. Reserve both the original pool and any
-                # accounts a replay can now reach if the first request never created a task.
+                # Legacy folder-only wire requests ignored accountIds. Conservatively
+                # reserve both the original pool and any accounts a replay could reach.
                 launch_ids.update(replay_scope)
                 reservation = {**launch_payload, 'assets': {**launch_payload['assets'], 'accountIds': sorted(launch_ids)}}
             is_owner=task['user_id']==owner_id

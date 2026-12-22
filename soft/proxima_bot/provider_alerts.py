@@ -98,18 +98,19 @@ class ProviderAlerts:
         self.recent:OrderedDict[tuple,float] = OrderedDict()
         self.proxy_balance_outages: set[str] = set()
 
-    def offer(self, key:tuple, message:str, markup:dict|None=None)->None:
+    def offer(self, key:tuple, message:str, markup:dict|None=None, *, repeat_seconds:int=REPEAT_SECONDS)->None:
         now = time.monotonic()
-        while self.recent and now-next(iter(self.recent.values()))>=REPEAT_SECONDS:
-            self.recent.popitem(last=False)
+        for expired, until in list(self.recent.items()):
+            if until<=now:
+                self.recent.pop(expired,None)
         if key in self.recent or (self.outbox is None and self.pending.full()):return
         # Bound memory even if many distinct requests fail during the cooldown.
         if len(self.recent)>=QUEUE_LIMIT*4:self.recent.popitem(last=False)
-        self.recent[key] = now
+        self.recent[key] = now+repeat_seconds
         if self.outbox is not None:
             from hashlib import sha256
             digest = sha256(repr(key).encode()).hexdigest()
-            self.outbox.enqueue(f"provider:{digest}:{int(time.time()) // REPEAT_SECONDS}",
+            self.outbox.enqueue(f"provider:{digest}:{int(time.time()) // repeat_seconds}",
                                 self.owner_id, "operations", "Диагностика TikTok",
                                 text=soft_notice(message), markup=markup)
         else:
@@ -159,6 +160,16 @@ class ProviderAlerts:
             rows.extend(extra_lines)
         if detail:rows.append('\n'+detail)
         key = (cabinet,operation,error.status,code,task_id,detail,error.required_scope,error.rate_scope)
+        if method.upper()=='GET' and path=='/v1/tasks/slots' and (500<=error.status<600 or error.code=='connection_unavailable'):
+            # A single slots outage can alternate between 502, 530 and timeouts.
+            # Retain its first diagnostic; never treat the outage as free capacity.
+            key = (workspace or cabinet, 'slots_gateway_unavailable')
+            rows.append('Очередь приостановлена до восстановления ответа сервиса.')
+            self.offer(key,'\n'.join(rows),markup=markup,repeat_seconds=1800)
+            return
+        if method.upper()=='POST' and path=='/v1/links/resolve' and error.status==400 and error.code=='short_link_unresolved':
+            # This is actionable in the user's own order, not a cabinet failure.
+            return
         self.offer(key,'\n'.join(rows),markup=markup)
 
     def launch(self,cabinet:str,task_id:str,error:ApiError,*,summary:dict[str,int]|None=None,markup:dict|None=None)->None:

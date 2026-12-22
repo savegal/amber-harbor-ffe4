@@ -412,6 +412,13 @@ class Tokora:
         if not valid_task_folder(folder, allow_workspace=True):
             raise ApiError('account_folder_required',400)
         body = dict(payload)
+        if 'accountIds' in payload:
+            ids=payload['accountIds']
+            internal=payload.get('assets',{}).get('accountIds')
+            if (not isinstance(ids,list) or not ids or len(ids)>50000
+                    or any(not isinstance(aid,str) or not VALID_ID.fullmatch(aid) for aid in ids)
+                    or len(ids)!=len(set(ids)) or not isinstance(internal,list) or ids!=internal):
+                raise ApiError('invalid_accounts',400)
         assets = {key:value for key,value in payload.get('assets',{}).items() if key != 'accountIds'}
         if assets:
             body['assets'] = assets

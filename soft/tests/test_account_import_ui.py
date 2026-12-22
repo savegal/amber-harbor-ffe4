@@ -673,10 +673,10 @@ class FolderRepairAPI(FakeAPI):
         if method=='POST' and path.startswith('/v1/account-folders/') and path.endswith('/accounts'):
             fid=path.split('/')[3]
             payload=kwargs['payload']
-            ids=payload['account_ids']
+            assert set(payload)=={'accountIds'}
+            ids=payload['accountIds']
             assert kwargs['retries']==0
             assert fid in self.folders and len(ids)==len(set(ids))
-            if 'from' in payload:assert all(self.rows[aid]['folderId']==payload['from'] for aid in ids)
             self.moves.append((fid,tuple(ids)))
             failure,self.failure=self.failure,None
             actual=ids[:1] if failure=='partial' else ids
@@ -830,7 +830,7 @@ def test_folder_repair_and_queued_launch_use_documented_http_contract():
 
     async def run():
         app=new_app()
-        ids=['acc7',*(f'acc_{i:032x}' for i in range(198))]
+        ids=['acc7',*(f'acc_{i:032x}' for i in range(219))]
         for aid in ids:app.db.assign(7,aid)
         # Account inventory exceeds one page; another user's account is not a candidate.
         rows={aid:{'accountId':aid,'status':'active','folderId':None}
@@ -865,15 +865,16 @@ def test_folder_repair_and_queued_launch_use_documented_http_contract():
             if path=='/v1/account-folders/1234abcd/accounts':
                 assert request.method=='POST'
                 data=await request.json()
-                assert set(data)=={'account_ids'} and set(data['account_ids'])<=set(ids)
-                writes.append(data['account_ids'])
-                for aid in data['account_ids']:
+                assert set(data)=={'accountIds'} and set(data['accountIds'])<=set(ids)
+                writes.append(data['accountIds'])
+                for aid in data['accountIds']:
                     assert rows[aid]['folderId'] is None
                     rows[aid]['folderId']='1234abcd'
-                return web.json_response({'moved':len(data['account_ids'])})
+                return web.json_response({'moved':len(data['accountIds'])})
             if path=='/v1/tasks' and request.method=='POST':
                 data=await request.json()
                 assert data['accountFolder']=='1234abcd' and 'assets' not in data
+                assert set(data['accountIds'])==set(ids)
                 assert {aid for aid,row in rows.items() if row['folderId']==data['accountFolder']}==set(ids)
                 launched.append(data)
                 return web.json_response({'id':'provider-task','state':'running'},status=201)
@@ -893,8 +894,8 @@ def test_folder_repair_and_queued_launch_use_documented_http_contract():
                 worker=Worker(app.db,app.api,FakeTelegram(),Config('fake','fake',99,dispatch_enabled=True))
                 await worker.tick()
                 assert app.db.task(tid)['error_code']=='account_folder_mismatch' and not launched
-                assert await app.account_imports.repair_member_folder(99,7)==('1234abcd',199,199)
-                assert [len(batch) for batch in writes]==[100,99]
+                assert await app.account_imports.repair_member_folder(99,7)==('1234abcd',220,220)
+                assert [len(batch) for batch in writes]==[100,100,20]
                 await worker.tick()
                 assert app.db.task(tid)['state']=='running' and len(launched)==1
                 assert rows['acc8']['folderId'] is None and rows['common']['folderId'] is None

@@ -158,7 +158,7 @@ async def verify_shared_proxy_inventory(api):
 
 
 async def verify_tokora_accounts(api, ids, *, accounts=None):
-    await verify_shared_proxy_inventory(api)
+    manual_count = await verify_shared_proxy_inventory(api)
     if not shared_proxy_remaining(await api.call('GET', PROXY_BALANCE_PATH, retries=0)):
         return 'shared_proxy_stock_empty'
     if accounts is None:
@@ -167,6 +167,10 @@ async def verify_tokora_accounts(api, ids, *, accounts=None):
             or any(row.get('accountId') != aid or not tokora_account_ready(row)
                    for aid, row in accounts.items())):
         return 'purchased_proxy_required'
+    # In a mixed cabinet the current binding alone is insufficient: an
+    # account with policy any may be reassigned to a different user's proxy.
+    if manual_count and any(row.get('proxyPolicy')!='shop' for row in accounts.values()):
+        return 'purchased_proxy_policy_required'
     return ''
 
 
@@ -223,7 +227,8 @@ def personal_account_has_proxy(account):
 def personal_binding_ready(account, ready_ids):
     pid=account.get('proxyId')
     return (isinstance(pid,str) and pid in ready_ids
-            and account.get('proxySource') in (None,'own','personal'))
+            and account.get('proxySource') in (None,'own','personal')
+            and account.get('proxyPolicy') in (None,'pinned'))
 
 
 def tokora_account_ready(account):

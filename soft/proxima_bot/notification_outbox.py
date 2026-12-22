@@ -198,6 +198,13 @@ class NotificationOutbox:
                     and parts[2] in ("proxy_balance_low", "proxy_balance_exhausted")):
                 self.finish(row, "superseded")
                 return
+            if len(parts)==5 and parts[0]=='worker' and parts[2]=='folder-mismatch':
+                cabinet=self.app.cabinets.get(parts[1])
+                current=cabinet.app.db.task(parts[3]) if cabinet else None
+                if (not current or current['state'] not in ('queued','reconcile')
+                        or current['error_code']!='account_folder_mismatch'):
+                    self.finish(row,'superseded')
+                    return
             is_likes_notice = event_key.startswith("pl:")
             if is_likes_notice:
                 user_row = self.app.db.user(uid) if hasattr(self.app, "db") else None

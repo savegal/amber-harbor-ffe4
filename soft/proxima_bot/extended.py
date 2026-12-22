@@ -81,7 +81,7 @@ log=logging.getLogger(__name__)
 SAFE_ID=re.compile(r'^[a-zA-Z0-9_-]{1,128}$')
 COLLECTED_VIEWS={'all':'Все','comments':'Комментарии','replies':'Ответы'}
 COLLECTED_SORTS={'tiktok':'Порядок сбора','new':'Сначала новые','old':'Сначала старые'}
-FOLDER_OPERATIONS={'postAccountFolders','putAccountFoldersByFolder'}
+FOLDER_OPERATIONS={'postAccountFolders','putAccountFoldersById'}
 LEGACY_SETTINGS_PANELS={'settings','presets','settlement','preset_new','posts_settings'}
 # The live entries endpoint accepts 1–100 even though OpenAPI declares 200.
 EXPORT_ENTRIES_PAGE_SIZE=100
@@ -3753,8 +3753,8 @@ class ProximaApp(HomeCoverMixin, PaymentsMixin, FlashMixin, ProxyTrafficMixin, P
                 raise ApiError('invalid_response')
             return 'Папка · '+h(result['name'][:100])+' · <code>'+h(result['id'][:128])+'</code>'
         fields={
-            'postAccountFoldersByFolderdstAccounts':{'moved':'Аккаунтов перемещено'},
-            'deleteAccountFoldersByFolder':{'released':'Аккаунтов переведено в список без папки'},
+            'postAccountFoldersByIdAccounts':{'moved':'Аккаунтов перемещено'},
+            'deleteAccountFoldersById':{'released':'Аккаунтов переведено в список без папки'},
             'deleteAccountsExpired':{'deleted':'Истёкших аккаунтов удалено'},
             'postAccountsRebindProxies':{'total':'Всего','rebound':'Перепривязано','unchanged':'Пропущено без изменений',
                                          'busy':'Занято','proxies':'Прокси в пуле'},
