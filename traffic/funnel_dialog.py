@@ -3,7 +3,9 @@
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from html import escape
+import json
 import re
 from types import SimpleNamespace
 
@@ -138,19 +140,26 @@ def record_exposure(bot_id, user_id, link_id, shown_at):
                     funnel.auto_link_id = link_id
 
 
-def offer_screen(text, offer, link, *, extra=(), check=True, custom_url="", media_id=None):
-    join = "Подать заявку" if offer.billing_basis != "subscriber" else "Подписаться"
-    verify = "✓ Я подал заявку" if offer.billing_basis != "subscriber" else "✓ Я подписался"
+def offer_button_labels(offer, cfg):
+    subscriber = offer and offer.billing_basis == "subscriber"
+    return (
+        cfg.get("offer_button") or ("Подписаться" if subscriber else "Подать заявку"),
+        cfg.get("verify_button") or ("✓ Я подписался" if subscriber else "✓ Я подал заявку"),
+    )
+
+
+def offer_screen(text, offer, link, *, cfg=None, extra=(), check=True, custom_url="", media_id=None):
+    join, verify = offer_button_labels(offer, cfg or {})
     custom = ((("Открыть ссылку", custom_url),),) if custom_url and reference_key(custom_url) != reference_key(link.invite_link) else ()
     return Screen(text, keyboard(*custom, ((join, link.invite_link),), *extra,
                                  ((verify, f"fv:verify:{link.id}"),) if check else ()),
                   invitation=(link.id, utcnow()), media_id=media_id)
 
 
-def switch_gate_screen(offer, link):
+def switch_gate_screen(offer, link, cfg):
     action = "Подпишитесь на новый канал" if offer.billing_basis == "subscriber" else "Подайте заявку в новый канал"
     return offer_screen(f"Ваш прогресс сохранён. {action} и нажмите «Продолжить».", offer, link,
-                        extra=((("Продолжить", f"fv:resume:{link.id}"),),), check=False)
+                        cfg=cfg, extra=((("Продолжить", f"fv:resume:{link.id}"),),), check=False)
 
 
 def offer_switch_screen():
@@ -292,7 +301,7 @@ def viewer_action(bot_id, generation, user_id, update_id, action, *, photo="", a
                 if action == "resume" and parts[1:] == [str(link.id)]:
                     return Screen("Действие пока не найдено. Откройте канал и попробуйте ещё раз.", alert=True)
                 viewer.last_update = update_id
-                return persist(switch_gate_screen(offer, link), "switch_gate", viewer.stage)
+                return persist(switch_gate_screen(offer, link, cfg), "switch_gate", viewer.stage)
             viewer.switch_gate_pending = False
             action = "start"
             if viewer.finished_at:
@@ -321,7 +330,7 @@ def viewer_action(bot_id, generation, user_id, update_id, action, *, photo="", a
             viewer.last_update = update_id
             if viewer.finished_at:
                 return persist(
-                    offer_screen(render_offer(cfg["final"], offer, link, transit), offer, link,
+                    offer_screen(render_offer(cfg["final"], offer, link, transit), offer, link, cfg=cfg,
                                  custom_url=cfg.get("custom_url", ""), media_id=cfg.get("media", {}).get("final")),
                     "final", viewer.stage,
                 )
@@ -335,7 +344,7 @@ def viewer_action(bot_id, generation, user_id, update_id, action, *, photo="", a
                 viewer.photos = {}
                 _plan_reminder(viewer, link, cfg["delay"], current, kind="final", stage=-1)
                 return persist(
-                    offer_screen(render_offer(cfg["final"], offer, link, transit), offer, link,
+                    offer_screen(render_offer(cfg["final"], offer, link, transit), offer, link, cfg=cfg,
                                  custom_url=cfg.get("custom_url", ""), media_id=cfg.get("media", {}).get("final")),
                     "final", viewer.stage,
                 )
@@ -346,8 +355,8 @@ def viewer_action(bot_id, generation, user_id, update_id, action, *, photo="", a
             prefix = "Предпросмотр\n\n" if viewer.test else ""
             return persist(
                 offer_screen(prefix + render_offer(cfg["intro"], offer, link, transit,
-                                                   tasks=bool(cfg["stages"])),
-                             offer, link, extra=extra, check=not cfg["stages"], custom_url=cfg.get("custom_url", ""),
+                                                   tasks=bool(cfg["stages"]), tasks_button=cfg["intro_button"]),
+                             offer, link, cfg=cfg, extra=extra, check=not cfg["stages"], custom_url=cfg.get("custom_url", ""),
                              media_id=cfg.get("media", {}).get("intro")),
                 "intro", -1,
             )
@@ -413,7 +422,7 @@ def viewer_action(bot_id, generation, user_id, update_id, action, *, photo="", a
         viewer.photos = {}
         _plan_reminder(viewer, link, cfg["delay"], current, kind="final", stage=-1)
         return persist(
-            offer_screen(render_offer(cfg["final"], offer, link, transit), offer, link,
+            offer_screen(render_offer(cfg["final"], offer, link, transit), offer, link, cfg=cfg,
                          custom_url=cfg.get("custom_url", ""), media_id=cfg.get("media", {}).get("final")),
             "final", viewer.stage,
         )
@@ -491,7 +500,7 @@ def due_reminders(bot_id, generation, *, limit=1):
                     screen = offer_screen(
                         reminder, offer, link,
                         extra=(((tasks_label, f"fv:next:{link.id}"),),),
-                        check=False, custom_url=cfg.get("custom_url", ""), media_id=media_id,
+                        check=False, cfg=cfg, custom_url=cfg.get("custom_url", ""), media_id=media_id,
                     )
                     screen.screen_kind = "start"
                 else:
@@ -549,7 +558,7 @@ def due_reminders(bot_id, generation, *, limit=1):
             viewer.reminder_stage = -1
             media_id = None if media_already else media.get("reminder")
             screen = offer_screen(
-                render_offer(cfg["reminder"], offer, link, transit), offer, link,
+                render_offer(cfg["reminder"], offer, link, transit), offer, link, cfg=cfg,
                 custom_url=cfg.get("custom_url", ""), media_id=media_id,
             )
             screen.screen_kind = "final"
@@ -599,13 +608,15 @@ def admin_context(s, bot_id, generation, user_id):
 
 _TEXTS = {
     "intro": ("Приветствие", 1600), "intro_button": ("Кнопка продолжения", 50),
+    "offer_button": ("Кнопка перехода в оффер", 50), "verify_button": ("Кнопка проверки действия", 50),
     "final": ("Финал", 1600), "reminder": ("Напоминание", 1600), "success": ("Подтверждение", 1600),
     "custom_url": ("Дополнительная ссылка", 2048),
     "start_reminder": ("Не открыл задания", 1600),
     "screenshots_reminder": ("Остановился на скриншотах", 1600),
     "broadcast": ("Текст рассылки", 1600),
 }
-_MEDIA_FIELDS = set(_TEXTS) - {"intro_button", "custom_url"}
+_OFFER_BUTTONS = {"offer_button", "verify_button"}
+_MEDIA_FIELDS = set(_TEXTS) - {"intro_button", "custom_url"} - _OFFER_BUTTONS
 _STAGE_FIELDS = {"text": "Текст этапа", "photos": "Количество скриншотов", "phrases": "Фразы для подстановки"}
 _ENTRY_FIELDS = {"intro", "intro_button", "custom_url"}
 _DELAYS = {"delay": ("Финал и напоминание", "напоминания", "мин", (0, 15, 30, 60, 120)),
@@ -613,12 +624,14 @@ _DELAYS = {"delay": ("Финал и напоминание", "напоминан
            "start_delay": ("Напоминания в процессе", "до начала заданий", "мин", (0, 15, 20, 30)),
            "screenshots_delay": ("Напоминания в процессе", "на этапе со скриншотами", "мин", (0, 15, 20, 30))}
 _STAGE_ACTIONS = {"stage", "field", "drop", "drop_confirm", "move"}
-_MUTATIONS = {"save_template", "reset", "new", "drop", "move", "gate", "unique_photos", "publish", "cancel_broadcast",
+_MUTATIONS = {"save_template", "apply_template", "reset", "new", "drop", "move", "gate", "unique_photos", "publish", "cancel_broadcast",
               *("set_" + key for key in _DELAYS)}
 _HOME = (("‹ К настройкам", "fa:home"),)
 
 
 def _text_section(key):
+    if key in _OFFER_BUTTONS:
+        return "offer_buttons"
     if key in _ENTRY_FIELDS:
         return "entry"
     if key in {"start_reminder", "screenshots_reminder"}:
@@ -649,6 +662,11 @@ def _media_target(cfg, args, funnel):
 
 def _versioned(route, funnel):
     return f"{route}:v:{funnel.config_version}"
+
+
+def _template_signature(template):
+    payload = json.dumps(template.config, sort_keys=True, ensure_ascii=False).encode()
+    return sha256(payload).hexdigest()[:16]
 
 
 def _stage_index(args, cfg):
@@ -761,8 +779,10 @@ def _preview(s, funnel, cfg, args, user_id):
         sample = render_offer(cfg[args[1]], offer or SimpleNamespace(billing_basis="join_request"),
                               link or SimpleNamespace(invite_link="«ссылка оффера»"), transition_url(cfg),
                               tasks=args[1] == "intro" and bool(cfg["stages"]), tasks_button=cfg["intro_button"])
-        if args[1] == "intro" and cfg["stages"] and cfg["intro_button"]:
-            sample += f"\n\nКнопка · {cfg['intro_button']}"
+        if args[1] in {"intro", "final", "reminder"}:
+            join, verify = offer_button_labels(offer, cfg)
+            secondary = cfg["intro_button"] if args[1] == "intro" and cfg["stages"] else verify
+            sample += f"\n\nКнопки · {join} · {secondary}"
         if args[1] != "success" and cfg.get("custom_url"):
             if args[1] in {"intro", "final", "reminder"}:
                 sample += f"\n\nДополнительная ссылка · {cfg['custom_url']}"
@@ -860,6 +880,26 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                 s.add(FunnelTemplate(worker_id=funnel.worker_id, config=cfg))
             action = "template"
             note = "✓ Шаблон сохранён.\n\n"
+        elif action in {"apply_template_confirm", "apply_template"}:
+            saved = s.get(FunnelTemplate, funnel.worker_id)
+            back = (("‹ К шаблону", "fa:template"),)
+            if not saved:
+                return Screen("Сначала сохрани настройки одной из воронок как шаблон.", keyboard(back))
+            signature = _template_signature(saved)
+            if action == "apply_template_confirm":
+                target = _versioned(f"fa:apply_template:{signature}", funnel)
+                return Screen("**Применить шаблон к этому боту?**\n\n"
+                              "Для новых посетителей заменятся тексты, этапы, медиа и напоминания. "
+                              "Оффер, ссылка и статистика сохранятся.",
+                              keyboard((("Применить", target, "primary"),), back))
+            if args[1:] != [signature]:
+                return Screen("Шаблон изменился. Открой подтверждение заново.", keyboard(back))
+            cfg = settings(saved)
+            if not link_access(s, user_id).existing_allowed:
+                cfg = clean_funnel_config(cfg, known_urls(s, worker.id))
+            _save(funnel, cfg)
+            action = "template"
+            note = "✓ Шаблон применён.\n\n"
         if action == "reset":
             cfg = default_config()
             _save(funnel, cfg)
@@ -946,9 +986,12 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                 value = url
             elif not allows_input(s, worker, (value,), previous_texts=(cfg[action],)):
                 return Screen(RESTRICTED, retry_input=True)
-            if action == "broadcast" and value == "-":
+            optional = {"custom_url", "broadcast"} | _OFFER_BUTTONS
+            if action in optional - {"custom_url"} and value == "-":
                 value = ""
-            if (not value and action not in {"custom_url", "broadcast"}) or len(value) > limit:
+            if action in _OFFER_BUTTONS:
+                value = " ".join(value.split())
+            if (not value and action not in optional) or len(value) > limit:
                 return Screen(f"Введите текст длиной до {limit} символов.", retry_input=True)
             cfg[action] = value
             _save(funnel, cfg)
@@ -991,21 +1034,29 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
         if action == "reset_confirm":
             return Screen("**Восстановить базовые настройки?**\n\n"
                           "Заменятся текущие тексты, этапы, напоминание и параметры скриншотов. "
-                          "Сохранённый шаблон для следующего бота останется доступен.",
+                          "Сохранённый шаблон останется доступен.",
                           keyboard((("Восстановить", _versioned("fa:reset", funnel), "danger"),),
                                    (("‹ К шаблонам", "fa:template"),)))
         if action == "template":
             saved = s.get(FunnelTemplate, funnel.worker_id)
             status = ("Сохранённая копия в актуальном состоянии." if saved and saved.config == cfg else
                       "Есть сохранённая копия. Текущие настройки отличаются." if saved else
-                      "Копия для следующего бота ещё не сохранена.")
+                      "Сохрани настройки, чтобы перенести их в другую свою воронку.")
             return Screen(f"**Шаблон воронки**\n\n{note}{status}", keyboard(
-                (("Сохранить для следующего бота", _versioned("fa:save_template", funnel), "primary"),),
+                (("Сохранить текущие настройки как шаблон", _versioned("fa:save_template", funnel)),),
+                (("Применить сохранённый шаблон", "fa:apply_template_confirm", "primary"),) if saved else (),
                 (("Восстановить базовые настройки", "fa:reset_confirm"),), _HOME))
+        if action == "offer_buttons":
+            offer, _ = route(s, funnel)
+            join, verify = offer_button_labels(offer, cfg)
+            return Screen(f"**Кнопки оффера**\n\n{note}Переход · {join}\nПроверка · {verify}", keyboard(
+                (("Изменить подпись перехода", "fa:offer_button"),),
+                (("Изменить подпись проверки", "fa:verify_button"),),
+                (("‹ К первому экрану", "fa:entry"),), _HOME))
         if action == "entry":
             return Screen(f"**Первый экран**\n\n{note}Кнопка · {cfg['intro_button'] or 'без подписи'}", keyboard(
                 (("Текст приветствия", "fa:intro"), ("Подпись кнопки", "fa:intro_button")),
-                (("Дополнительная ссылка", "fa:custom_url"),),
+                (("Кнопки оффера", "fa:offer_buttons"), ("Дополнительная ссылка", "fa:custom_url")),
                 (("Медиа приветствия", _versioned("fa:media:intro", funnel)),),
                 ((f"Проверка перед заданиями · {'Вкл.' if cfg['gate'] == 'offer' else 'Выкл.'}",
                   _versioned("fa:gate", funnel)),),
@@ -1090,6 +1141,8 @@ def admin_prompt(bot_id, generation, user_id, args, *, expected=None):
             elif key == "custom_url":
                 hint = ("Отправьте ссылку HTTP/HTTPS. Чтобы убрать её, отправьте «-». "
                         "Сторонние ссылки доступны по подписке TikTok Soft.")
+            elif key in _OFFER_BUTTONS:
+                hint += "\nОтправьте «-», чтобы вернуть подпись по типу оффера."
             elif key == "broadcast":
                 hint += "\nМожно вставить {offer_link}. Чтобы убрать текст, отправьте «-»."
             elif key == "start_reminder":

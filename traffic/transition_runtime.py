@@ -608,6 +608,10 @@ def worker_transition_summary(worker_id: int, transition_id=None) -> dict[str, A
             or 0
         )
         offer = s.get(Offer, int(transition.current_offer_id)) if transition.current_offer_id else None
+        can_choose = transition_choice_tx(s, worker_id, transition.id, allow_switch=True) is not None
+        open_ids = list(s.scalars(select(Offer.id).where(
+            Offer.is_open.is_(True), Offer.channel_id.is_not(None)).limit(2))) if can_choose else []
+        target = transition_offer(s, transition) if can_choose else None
         status = str(transition.status or "error")
         status_reason = str(transition.status_reason or "")
         if transition.binding_pending:
@@ -642,7 +646,9 @@ def worker_transition_summary(worker_id: int, transition_id=None) -> dict[str, A
             "candidate_count": candidate_count,
             "total": s.scalar(select(func.count()).select_from(TransitionChannel).where(
                 TransitionChannel.worker_id == worker_id)),
-            "can_choose": bool(transition_choice_tx(s, worker_id, transition.id, allow_switch=True)),
+            "can_choose": can_choose,
+            "only_open_offer_id": open_ids[0] if len(open_ids) == 1 else None,
+            "next_offer_title": target.title if target and target.id != transition.current_offer_id else "",
         }
 
 

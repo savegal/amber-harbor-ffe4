@@ -41,7 +41,7 @@ def main() -> int:
     assert rows(markup)[0] == [("→ Тестовый оффер", f"offer_open:{offer_id}:from:menu")]
     assert any(("◈ Бот-воронка", "fb:home") in row for row in rows(markup))
     assert rows(kb_main(is_admin=False, active_offers_count=0))[2] == [
-        ("≡ История", "history"), ("₽ Выплата", "payout:traffic"),
+        ("≡ История", "history"), ("₽ Мои средства", "hub:funds"),
     ]
 
     items = list(range(13))

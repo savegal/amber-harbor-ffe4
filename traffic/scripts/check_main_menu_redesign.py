@@ -33,7 +33,7 @@ def main() -> int:
     )
     assert zero_rows[0] == [("▣ Офферы", "offers")]
     assert zero_rows[1] == [("▤ Общая статистика", "my_stats")]
-    assert zero_rows[2] == [("≡ История", "history"), ("₽ Выплата", "payout:traffic")]
+    assert zero_rows[2] == [("≡ История", "history"), ("₽ Мои средства", "hub:funds")]
     assert zero_rows[3] == [("◎ Профиль", "profile")]
 
     one_rows = _rows(

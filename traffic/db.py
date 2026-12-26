@@ -4929,9 +4929,11 @@ def _migrate_recruitment_funnel_columns() -> None:
 
 
 def _migrate_funnel_columns() -> None:
-    """Add funnel reminder/broadcast tracking columns to existing databases."""
+    """Add funnel routing and delivery columns to existing databases."""
     timestamp_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name == "postgresql" else "DATETIME"
     specifications = {
+        "funnels": {"target_offer_id": "INTEGER REFERENCES offers(id) ON DELETE SET NULL"},
+        "extra_funnels": {"target_offer_id": "INTEGER REFERENCES offers(id) ON DELETE SET NULL"},
         "funnel_viewers": {
             "offer_id": "BIGINT",
             "assigned_link_id": "BIGINT",

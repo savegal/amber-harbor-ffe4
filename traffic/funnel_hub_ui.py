@@ -13,14 +13,14 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from config import CFG
-from db import Offer, Setting, Worker, WorkerOfferLink, session
+from db import Offer, Setting, Worker, WorkerOfferLink, begin_sqlite_immediate, session
 from funnel_models import ExtraFunnel, Funnel, FunnelBot, worker_funnels
 from funnel_service import FunnelCohort, PERIODS, cohort_metrics, period_buttons
 from funnel_service import cancel_reminders, offer_breakdown, open_offers, report, report_days, report_offers, route, save_identity
 from notifier_control import TOKEN_RE, encrypt_token
 from offer_tool_links import (
-    FUNNEL, GLOBAL_KEY, REPLY, TRANSITION, active_links, active_slots, assignment,
-    globally_enabled, link_permissions, live_bot, slot_kind, valid_link, worker_enabled,
+    GLOBAL_KEY, REPLY, TRANSITION, active_links, active_slots, assignment, funnel_slot,
+    globally_enabled, live_bot, slot_kind, valid_link, worker_enabled,
 )
 from recruitment_presentation import compact_table
 from rich_ui import RichPanel
@@ -159,7 +159,10 @@ def _bot_list(s, worker, connected, action):
         offer, link = route(s, item, allocations=allocations)
         status = _status(item, identity)
         if status == "на связи":
-            status = offer.title[:26] if link else ("ждёт ссылку" if offer else "нужен оффер")
+            if offer:
+                status = offer.title[:26] if link else f"{offer.title[:23]} · ждёт ссылку"
+            else:
+                status = "нужен оффер"
         target = action if choose else "home"
         rows.append(((f"@{identity.username} · {status}", f"fb:{target}:b:{identity.bot_id}"),))
     prefix = f"fb:choose:{action.split(':')[1]}" if choose else "fb:list"
@@ -315,14 +318,13 @@ def worker_card(tg_id, action):
             _, _, trail = action.partition(":")
             offer_id, _, raw_page = trail.partition(":")
             offer = s.get(Offer, int(offer_id))
-            if not offer or not offer.is_open:
-                return worker, "<b>Оффер закрыт</b>", card_buttons((("Выбрать другой оффер", "fb:offers"),), card_back)
+            if not offer or not offer.is_open or not offer.channel_id:
+                return worker, "<b>Оффер недоступен</b>", card_buttons((("Выбрать другой оффер", "fb:offers"),), card_back)
             links = [row for row in active_links(s, worker.id, offer) if valid_link(row, worker.id, offer)]
-            limit, _ = link_permissions(s, worker.id, offer.id)
             maximum = max((len(links) - 1) // 8, 0)
             page = min(int(raw_page or 0), maximum)
             text = f"<b>{escape(offer.title)} · выбор ссылки</b>\nДля @{escape(identity.username)}"
-            shown = links[:1] if limit == 1 else links[page * 8:page * 8 + 8]
+            shown = links[page * 8:page * 8 + 8]
             _, current = route(s, funnel)
             rows = []
             for row in shown:
@@ -331,11 +333,15 @@ def worker_card(tg_id, action):
                 rows.append(((("✓ " if selected else "") + name + " · …" + row.invite_link[-5:],
                              f"fb:use:{row.id}", "success" if selected else "primary"),))
             if links:
-                text += "\nНажми на ссылку, чтобы назначить её для новых посетителей."
-            if not links:
-                text += "\n\nПолучите личную ссылку в карточке оффера."
-                rows.append((("→ Мои ссылки", f"offer_links:{offer.id}"),))
-            if limit > 1 and maximum:
+                text += "\n\nВыбери личную ссылку для новых посетителей."
+            elif funnel.auto:
+                text += "\n\nЛичной ссылки пока нет. Назначь оффер, и бот подберёт или запросит ссылку."
+            else:
+                text += "\n\nЛичной ссылки пока нет. Получи её в оффере или включи автозамену."
+                rows.append((("→ Мои ссылки оффера", f"offer_links:{offer.id}"),))
+            if funnel.auto:
+                rows.append((("↻ Назначить оффер · подобрать ссылку", f"fb:target:{offer.id}"),))
+            if maximum:
                 rows.append(tuple((label, f"fb:links:{offer.id}:{index}") for label, index in
                                   (("‹ Ранее", page - 1), ("Далее ›", page + 1)) if 0 <= index <= maximum))
             back_to_offers = (("‹ К офферам", "fb:offers:0"),) if len(open_offers(s)) > 1 else ()
@@ -348,16 +354,19 @@ def worker_card(tg_id, action):
             if funnel.auto:
                 slots, _ = active_slots(s, worker.id)
                 distributed, _, _, _ = assignment(s, worker.id, offer, slots)
-                if distributed:
-                    labels = {FUNNEL: "Бот", REPLY: "Автоответчик", TRANSITION: "Переходник"}
-                    pending = [labels[slot_kind(slot)] for slot, row in distributed.items()
-                               if (slot == REPLY and slots[slot][1].button_url != row.invite_link)
-                               or (slot_kind(slot) == TRANSITION and slots[slot].current_link_id != row.id)]
-                    if pending:
-                        text += "\n\nОбновление ссылок ещё не подтверждено · " + ", ".join(f"{name} × {pending.count(name)}" if pending.count(name) > 1 else name
-                                                                          for name in dict.fromkeys(pending))
+                shared = any(slot != funnel_slot(funnel) and row.id == link.id for slot, row in distributed.items())
+                pending = set()
+                for slot, row in distributed.items():
+                    if slot == REPLY and slots[slot][1].button_url != row.invite_link:
+                        pending.add("автоответчик")
+                    if slot_kind(slot) == TRANSITION and slots[slot].current_link_id != row.id:
+                        pending.add("переходники")
+                if shared:
+                    text += "\nЭту ссылку используют несколько инструментов. Статистика по ней общая."
+                if pending:
+                    text += "\nОбновление ссылок ещё не подтверждено · " + ", ".join(sorted(pending))
         else:
-            text += "\nОффер · " + (f"{escape(offer.title)} · ждём ссылку" if offer else
+            text += "\nОффер · " + (f"<b>{escape(offer.title)}</b> · {'ждём ссылку' if funnel.auto else 'назначьте ссылку'}" if offer else
                                       "выберите оффер и ссылку" if open_offers(s) else "пока нет открытых офферов")
         text += f"\nАвтозамена · {'включена' if funnel.auto else 'выключена'}"
         buttons_rows = []
@@ -366,6 +375,8 @@ def worker_card(tg_id, action):
             text += f"\n\nДля трафика · <code>{escape(public_url)}</code>"
         if identity.status != "invalid":
             buttons_rows.append((("⚙ Открыть настройки в своём боте", f"https://t.me/{identity.username}?start=admin"),))
+        if offer and not link:
+            buttons_rows.append((("⧉ Мои ссылки оффера", f"offer_links:{offer.id}"),))
         buttons_rows.extend([
             (("→ Выбрать оффер / ссылку", "fb:offers"),),
             ((f"Автозамена · {'Вкл' if funnel.auto else 'Выкл'}", f"fb:auto:{int(not funnel.auto)}"),
@@ -382,6 +393,7 @@ def worker_card(tg_id, action):
 def mutate_worker(tg_id, action):
     action, target_id = _bot_action(action)
     with session() as s, s.begin():
+        begin_sqlite_immediate(s)
         worker = s.scalar(select(Worker).where(Worker.tg_id == tg_id).with_for_update())
         if not worker_enabled(worker):
             return False
@@ -402,10 +414,21 @@ def mutate_worker(tg_id, action):
             offer = s.get(Offer, link.offer_id) if link else None
             if not valid_link(link, worker.id, offer):
                 return False
+            funnel.target_offer_id = offer.id
             funnel.manual_link_id = link.id
             if funnel.auto:
                 funnel.auto_link_id = link.id
             funnel.restored_link_id = None
+        elif kind == "target":
+            offer = s.get(Offer, int(value))
+            if not funnel.auto or not offer or not offer.is_open or not offer.channel_id:
+                return False
+            funnel.target_offer_id = offer.id
+            funnel.manual_link_id = None
+            funnel.restored_link_id = None
+            current = s.get(WorkerOfferLink, funnel.auto_link_id) if funnel.auto_link_id else None
+            if not valid_link(current, worker.id, offer):
+                funnel.auto_link_id = None
         elif kind == "detach":
             if funnel.generation != int(value):
                 return False
@@ -534,7 +557,7 @@ async def open_card(event, action="home"):
 
 
 def register(dp, is_owner):
-    @dp.callback_query(F.data.regexp(r"^fb:(?:home|add|addtoken|list:\d{1,5}|choose:\d+:\d{1,5}|notice|stats|days:(?:7|30)(?::[0-2])?|conversion:(?:1|7|30)|compare:(?:1|7|30):\d{1,5}|breakdown:\d{1,3}|breakoffer:\d{1,18}:\d{1,3}:\d{1,3}|warning|token|unlink|detach:\d+|offers(?::\d{1,3})?|links:\d+(?::\d{1,3})?|use:\d+|auto:[01]|pause:[01])(?::b:\d{1,18})?$"))
+    @dp.callback_query(F.data.regexp(r"^fb:(?:home|add|addtoken|list:\d{1,5}|choose:\d+:\d{1,5}|notice|stats|days:(?:7|30)(?::[0-2])?|conversion:(?:1|7|30)|compare:(?:1|7|30):\d{1,5}|breakdown:\d{1,3}|breakoffer:\d{1,18}:\d{1,3}:\d{1,3}|warning|token|unlink|detach:\d+|offers(?::\d{1,3})?|links:\d+(?::\d{1,3})?|(?:target|use):\d{1,10}|auto:[01]|pause:[01])(?::b:\d{1,18})?$"))
     async def worker_callback(c, state):
         if not c.message or c.message.chat.type != "private":
             return await c.answer("Откройте личный чат с ботом.", show_alert=True)
@@ -564,7 +587,7 @@ def register(dp, is_owner):
                 return await c.answer("Откройте карточку бота заново.", show_alert=True)
             await state.set_state(FunnelToken.waiting)
             await state.set_data({"funnel_generation": result[0], "target": result[1], "add": action == "addtoken"})
-        if action.startswith(("detach:", "use:", "auto:", "pause:")):
+        if action.startswith(("detach:", "target:", "use:", "auto:", "pause:")):
             if not await asyncio.to_thread(mutate_worker, c.from_user.id, raw):
                 return await c.answer("Настройки изменились. Откройте карточку заново.", show_alert=True)
             if action.startswith("detach:"):

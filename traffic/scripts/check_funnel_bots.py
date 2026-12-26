@@ -301,7 +301,7 @@ async def click_funnel_admin(bot_id, worker_id):
         assert api.panel.message_id != previous and "Первый экран" in api.panel.text
         previous = api.panel.message_id
         yield event(prefix="fa:preview:intro:entry")
-        assert api.panel.message_id == previous and "Кнопка ·" in api.panel.text
+        assert api.panel.message_id == previous and "Кнопки ·" in api.panel.text
         yield event(prefix="fa:entry")
         yield event(prefix="fa:intro")
         yield event(text="Приветствие https://unknown.example.org")
@@ -1656,6 +1656,7 @@ async def run():
     change_status(123000, 1, "invalid")
     with db.session() as s:
         assert len(list(s.scalars(select(db.WorkerNotification)))) == 1
+        previous_config = s.get(Funnel, wid).config
     assert save_identity(9001, 123001, "second_funnel_bot", "encrypted", 1) is None
     change_status(123000, 1, "invalid")
     with db.session() as s:
@@ -1663,7 +1664,7 @@ async def run():
         assert s.get(FunnelBot, 123000).ciphertext == ""
         assert report(s, wid)["Заявки по показанной ссылке"][-1] == 1
         assert route(s, s.get(Funnel, wid))[1].id == first_id
-        assert len(s.get(Funnel, wid).config["stages"]) == 3
+        assert s.get(Funnel, wid).config == previous_config
     with db.session() as s, s.begin():
         s.get(db.Offer, oid).is_open = False
     await provision(api, wid, direct_id, asyncio.to_thread)

@@ -13,6 +13,7 @@ class FunnelSettings:
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     paused: Mapped[bool] = mapped_column(Boolean, default=False)
     auto: Mapped[bool] = mapped_column(Boolean, default=True)
+    target_offer_id: Mapped[int | None] = mapped_column(ForeignKey("offers.id", ondelete="SET NULL"))
     manual_link_id: Mapped[int | None] = mapped_column(ForeignKey("worker_offer_links.id", ondelete="SET NULL"))
     auto_link_id: Mapped[int | None] = mapped_column(ForeignKey("worker_offer_links.id", ondelete="SET NULL"))
     restored_link_id: Mapped[int | None] = mapped_column(ForeignKey("worker_offer_links.id", ondelete="SET NULL"))

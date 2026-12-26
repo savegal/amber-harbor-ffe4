@@ -20,10 +20,10 @@ os.environ.update(PROXIMA_DISABLE_DOTENV="true", DATABASE_URL=f"sqlite:///{scrat
 import app
 import db
 import transition_runtime as tr
-from funnel_models import FunnelBot, FunnelViewer, bot_funnel, worker_funnels
+from funnel_models import Funnel, FunnelBot, FunnelViewer, bot_funnel, worker_funnels
 from funnel_service import save_identity, route, report, trusted_bot_urls
 from funnel_hub_ui import worker_card, mutate_worker, owner_mutate
-from funnel_runner import desired_bots
+from funnel_runner import allocation_work, desired_bots
 from offer_tool_links import assignment, assigned_link, TRANSITION
 
 
@@ -256,6 +256,78 @@ def check_tools():
     return wid, a.id
 
 
+def check_funnel_configuration(wid, previous_offer_id):
+    from funnel_dialog import admin_action, viewer_action
+    from funnel_service import check_worker_routes, default_config
+
+    assert save_identity(7001, 8003, "template_bot", "test", 0, add=True) is None
+    with db.session() as s, s.begin():
+        offer = db.Offer(title="Новый оффер", description="", channel_id=-1051,
+                         price_uah=150, is_open=True, start_at=datetime.now(timezone.utc))
+        s.add(offer)
+        s.flush()
+        offer_id = offer.id
+    target = f"target:{offer_id}:b:8003"
+    assert not mutate_worker(7002, target)
+    assert mutate_worker(7001, target)
+    with db.session() as s:
+        first, new = worker_funnels(s, wid)[0], bot_funnel(s, s.get(FunnelBot, 8003))
+        assert route(s, first)[0].id == previous_offer_id
+        assert route(s, new) == (s.get(db.Offer, offer_id), None)
+        generation, version = new.generation, new.config_version
+        first_generation, first_version = first.generation, first.config_version
+    assert (wid, offer_id, True) in allocation_work()[0]
+    assert "ждём ссылку" in worker_card(7001, "home:b:8003")[1]
+
+    origin_text = "Сценарий первого бота"
+    assert "Сохранено" in admin_action(8001, first_generation, 7001, ["intro"],
+                                     expected=first_version, value=origin_text).text
+    assert "Сохранено" in admin_action(8001, first_generation, 7001, ["offer_button"],
+                                     expected=first_version + 1, value="Начать участие").text
+    assert "Сохранено" in admin_action(8001, first_generation, 7001, ["verify_button"],
+                                     expected=first_version + 2, value="Проверить заявку").text
+    saved = admin_action(8001, first_generation, 7001, ["save_template"], expected=first_version + 3)
+    assert "Шаблон сохранён" in saved.text
+    confirm = admin_action(8003, generation, 7001, ["apply_template_confirm"])
+    _, action, signature, _, raw_version = confirm.markup.inline_keyboard[0][0].callback_data.split(":")
+    assert int(raw_version) == version
+    assert "Шаблон изменился" in admin_action(8003, generation, 7001, [action, "stale"], expected=version).text
+    assert "Шаблон применён" in admin_action(8003, generation, 7001, [action, signature], expected=version).text
+    assert "изменились" in admin_action(8003, generation, 7001, [action, signature], expected=version).text
+
+    with db.session() as s, s.begin():
+        link = db.WorkerOfferLink(worker_id=wid, offer_id=offer_id, invite_link="https://t.me/+new_tool",
+                                  invite_code="new_tool", link_name="New route", is_active=True,
+                                  expected_join_mode="approval_required")
+        s.add(link)
+        s.flush()
+        link_id = link.id
+        first = s.get(Funnel, wid)
+        assert first.config["intro"] == origin_text
+        first.config = {**first.config, "intro": "Текущая версия первого бота"}
+        new = bot_funnel(s, s.get(FunnelBot, 8003))
+        assert new.config["intro"] == origin_text and route(s, new)[1].id == link_id
+        new.config = {**new.config, "stages": []}
+    screen = viewer_action(8003, generation, 7001, 1, "start", test=True)
+    assert origin_text in screen.text
+    assert [row[0].text for row in screen.markup.inline_keyboard] == ["Начать участие", "Проверить заявку"]
+    assert "Сохранено" in admin_action(8003, generation, 7001, ["offer_button"],
+                                     expected=version + 1, value="-").text
+    assert save_identity(7001, 8004, "updated_primary", "test", first_generation, target_bot_id=8001) is None
+    with db.session() as s, s.begin():
+        assert s.get(Funnel, wid).config["intro"] == "Текущая версия первого бота"
+        assert default_config()["offer_button"] == ""
+        s.get(db.Offer, offer_id).is_open = False
+    check_worker_routes(wid)
+    with db.session() as s, s.begin():
+        offer = s.get(db.Offer, offer_id)
+        offer.is_open = True
+        s.flush()
+        new = bot_funnel(s, s.get(FunnelBot, 8003))
+        assert route(s, new)[0].id == previous_offer_id
+        offer.is_open = False
+
+
 async def check_panels(wid, offer_id):
     from check_optional_payout_wallet import Callback
     from hub_workspace import tool_statuses
@@ -276,6 +348,7 @@ async def check_panels(wid, offer_id):
             routes = [button.callback_data for row in menu.inline_keyboard for button in row]
             assert routes[0] == (f"offer_open:{offer_id}:from:menu" if count == 1 else "offers"), routes
             assert "transition:menu:traffic" in routes and "hub:links" in routes
+            assert "hub:funds" in routes
             await app.cb_offers(Callback("offers:page:99", 7001))
             text, markup = edit.call_args.args[2:4]
             buttons = [btn for row in markup.inline_keyboard for btn in row]
@@ -286,6 +359,14 @@ async def check_panels(wid, offer_id):
                 assert any(btn.text.startswith("✓") for btn in cards), text
             if count == 9:
                 assert "2 из 2" in text
+    funds = Callback("hub:funds", 7001)
+    with patch.object(app, "edit_panel", AsyncMock()) as edit, patch.object(
+            app, "_load_hub_worker", return_value=worker), patch.object(app, "_pause_hub_form", AsyncMock()):
+        from check_optional_payout_wallet import State
+        await app.cb_hub_funds(funds, State())
+        text, markup = edit.call_args.args[2:4]
+        assert "На проверке" in text and "по всем доступным проектам" in text
+        assert any(button.callback_data == "payout:funds" for row in markup.inline_keyboard for button in row)
     await db.async_engine.dispose()
 
 
@@ -293,7 +374,8 @@ async def check_payment(wid, offer_id):
     from check_optional_payout_wallet import Callback, State, WALLET
     for bad in ["https://", "ftp://example.org/pay", "https://user@test.com/a", "https://x.y/a b", "javascript:x"]:
         assert not app._payout_url(bad)
-    for idx, case in enumerate(("ok", "saved", "failed", "stale", "unknown", "duplicate")):
+    assert app._payout_url("https://payment.example/?receipt=demo")
+    for idx, case in enumerate(("ok", "saved", "failed", "stale", "unknown", "duplicate", "compare_after_send")):
         with db.session() as s, s.begin():
             pay = db.Payment(worker_id=wid, amount_uah=120, usdt_trc20=WALLET if case == "saved" else "",
                              payout_network="trc20" if case == "saved" else "external")
@@ -324,6 +406,13 @@ async def check_payment(wid, offer_id):
                 cb.bot.send_message.side_effect = TelegramForbiddenError(method=None, message="blocked")
             if case == "unknown":
                 cb.bot.send_message.side_effect = TimeoutError()
+            if case == "compare_after_send":
+                async def change_amount(**kwargs):
+                    with db.session() as s, s.begin():
+                        s.get(db.Payment, pid).amount_uah += 1
+                    return SimpleNamespace(message_id=24)
+
+                cb.bot.send_message.side_effect = change_amount
             await app.payment_link_send(cb, state)
             await app.payment_link_send(cb, State(old))
             assert cb.bot.send_message.call_count == (0 if case in {"duplicate", "stale"} else 1), (case, cb.answers)
@@ -339,7 +428,21 @@ async def check_payment(wid, offer_id):
                     assert paid.status == "pending"
                     if case == "failed":
                         assert s.get(db.PaymentLinkDelivery, pid) is None
+                        assert state.current_state == app.PaymentLinkForm.waiting
+                        assert not state.data.get("link_url") and not state.data.get("link_token")
+                    if case == "unknown":
+                        assert s.get(db.PaymentLinkDelivery, pid).status == "unknown"
+                    if case == "compare_after_send":
+                        attempt = s.get(db.PaymentLinkDelivery, pid)
+                        assert (attempt.status, attempt.message_id) == ("sent", 24)
                 assert all(url not in str(row.context_json) for row in s.scalars(select(db.AdminActionConfirmation)))
+            if case == "failed":
+                cb.bot.send_message.side_effect = None
+                await app.payment_link_preview(msg, state)
+                cb.data = msg.answer.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+                await app.payment_link_send(cb, state)
+                with db.session() as s:
+                    assert s.get(db.Payment, pid).payout_network == "link"
 
 
 if __name__ == "__main__":
@@ -348,6 +451,7 @@ if __name__ == "__main__":
     db.ensure_schema()
     check_upgrade()
     args = check_tools()
+    check_funnel_configuration(*args)
     asyncio.run(check_panels(*args))
     asyncio.run(check_payment(*args))
     check_scale()

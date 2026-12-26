@@ -186,7 +186,7 @@ def main() -> int:
                 start_panels.append((args, kwargs))
 
             start_callback = SimpleNamespace(
-                from_user=SimpleNamespace(
+                data="transition:bind", from_user=SimpleNamespace(
                     id=int(worker.tg_id), username="testworker", full_name="Траффер",
                 ),
                 bot=object(), message=object(), answer=answer,
@@ -222,6 +222,9 @@ def main() -> int:
             class State:
                 cleared = False
 
+                async def get_data(self):
+                    return {}
+
                 async def clear(self):
                     self.cleared = True
 
@@ -243,11 +246,14 @@ def main() -> int:
                 "→ Открыть исходную публикацию",
                 "https://t.me/worker_bridge/21", None,
             ) in reply_buttons
-            assert (
-                "↻ Проверить готовность", None, "transition:menu",
-            ) in reply_buttons
             with Session() as s:
-                transition = s.get(db.TransitionChannel, transition_id)
+                original = s.get(db.TransitionChannel, transition_id)
+                assert original.channel_id == -100123 and original.message_id == 6
+                transition = s.scalar(app.select(db.TransitionChannel).where(
+                    db.TransitionChannel.worker_id == worker_id, db.TransitionChannel.channel_id == origin_chat.id))
+                assert transition.id != transition_id
+                transition_id = transition.id
+                assert ("↻ Проверить готовность", None, f"transition:menu:id:{transition_id}") in reply_buttons
                 assert transition.status == "awaiting_sync"
                 assert transition.binding_pending
                 assert transition.message_id == 21

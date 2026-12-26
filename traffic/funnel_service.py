@@ -15,7 +15,7 @@ from db import (
     OfferWorkerLinkLeadSource, OfferWorkerRateOverride, SubscriberParticipation, SubscriberProjectFinalLine,
     Worker, WorkerNotification, WorkerOfferLink, begin_sqlite_immediate, session,
 )
-from funnel_models import ExtraFunnel, bot_funnel, worker_funnels, Funnel, FunnelBot, FunnelExposure, FunnelOutbox, FunnelTemplate, FunnelViewer
+from funnel_models import ExtraFunnel, bot_funnel, worker_funnels, Funnel, FunnelBot, FunnelExposure, FunnelOutbox, FunnelViewer
 from offer_tool_links import assignment, globally_enabled, live_bot, valid_link, worker_enabled
 
 
@@ -68,6 +68,8 @@ def default_config():
             "1️⃣ {offer_action} по ссылке ниже.\n{offer_link}{tasks_hint}"
         ),
         "intro_button": "🚀 К заданиям",
+        "offer_button": "",
+        "verify_button": "",
         "gate": "off",
         "stages": [
             {"text": (
@@ -139,7 +141,10 @@ def route(s, funnel, *, allocations=None):
         return offer, link
     link = s.get(WorkerOfferLink, funnel.manual_link_id) if funnel.manual_link_id else None
     offer = s.get(Offer, link.offer_id) if link else None
-    return (offer, link) if valid_link(link, funnel.worker_id, offer) else (None, None)
+    if valid_link(link, funnel.worker_id, offer):
+        return offer, link
+    selected = s.get(Offer, funnel.target_offer_id) if funnel.target_offer_id else None
+    return (selected, None) if selected and selected.is_open and selected.channel_id else (None, None)
 
 
 def available(s, funnel, identity):
@@ -231,11 +236,6 @@ def save_identity(tg_id, bot_id, username, ciphertext, expected_generation, *, t
             funnel.restored_link_id = link.id if valid_link(link, worker.id, offer) else None
             old.status, old.ciphertext = "archived", ""
             cancel_reminders(s, old.bot_id)
-        if isinstance(funnel, Funnel) and (not old or old.bot_id != bot_id):
-            saved = s.get(FunnelTemplate, worker.id)
-            if saved:
-                funnel.config = deepcopy(saved.config)
-                funnel.config_version += 1
         if existing is None:
             existing = FunnelBot(bot_id=bot_id, worker_id=worker.id)
             s.add(existing)
@@ -319,6 +319,9 @@ def _check_funnel_route(s, worker, funnel, allocations):
         return
     offer, link = route(s, funnel, allocations=allocations)
     current = "active" if link else ("link" if offer else "offer")
+    if funnel.auto and link and funnel.target_offer_id and funnel.target_offer_id != offer.id:
+        # Keep the installed fallback when a previously closed offer reopens.
+        funnel.target_offer_id = offer.id
     if funnel.auto and link and funnel.auto_link_id != link.id:
         previous_link = s.get(WorkerOfferLink, funnel.auto_link_id) if funnel.auto_link_id else None
         funnel.auto_link_id = link.id

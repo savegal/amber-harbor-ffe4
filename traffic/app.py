@@ -7837,11 +7837,7 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
         load_teamlead_access(int(worker.tg_id))
         if HUB_FEATURES.teamleads and not owner_account else None
     )
-    subtitle = (
-        "Выбери оффер и получи ссылку. Заказы доступны в кабинете TikTok."
-        if _worker_can_enter(worker, "soft") else
-        "Выбери оффер и получи свою ссылку. Здесь можно смотреть результаты и запросить выплату."
-    )
+    subtitle = "Выбери оффер и получи личную ссылку."
     if active_offers_count == 0:
         subtitle = "Пока можно проверить настройки, посмотреть начисления и запросить выплату."
     elif active_offers_count == 1:
@@ -7915,15 +7911,15 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
         balance_money = _hub_money(balance)
         today_text = f"{approx}{count_word} · {approx}{earned_money}"
         summary_rows.append(["Сегодня (Киев)", f"<b>{html.escape(today_text)}</b>"])
-        summary_rows.append(["К выплате", f"<b>{html.escape(balance_money)}</b>"])
+        summary_rows.append(["Остаток по закрытым офферам", f"<b>{html.escape(balance_money)}</b>"])
         lines.append(f"├ Сегодня · *{today_text}*")
         if pending:
             pending_money = _hub_money(today.get("pending_payout_cents", 0))
             summary_rows.append(["На проверке", f"<b>{html.escape(pending_money)}</b>"])
-            lines.append(f"├ К выплате · *{balance_money}*")
+            lines.append(f"├ Остаток по закрытым офферам · *{balance_money}*")
             lines.append(f"└ На проверке · *{pending_money}*")
         else:
-            lines.append(f"└ К выплате · *{balance_money}*")
+            lines.append(f"└ Остаток по закрытым офферам · *{balance_money}*")
         footer_notes.append("Сегодня — по времени Киева.")
         if approx:
             footer_notes.append("Отметка ≈ — примерное значение.")
@@ -9229,7 +9225,7 @@ def _assert_payment_subscriber_finals_payable_tx(s, payment_id: int) -> None:
         offer_ids = ", ".join(f"#{int(row[0])}" for row in blocked)
         raise ValueError(
             "Подписной финал изменился или имеет нерешённые расхождения "
-            f"({offer_ids}). Онови чек после проверки проекта."
+            f"({offer_ids}). Обнови чек после проверки проекта."
         )
 
 
@@ -13918,7 +13914,8 @@ async def cb_offers(c: CallbackQuery, state: FSMContext | None = None):
         )
         if jump_row:
             kb.row(*jump_row)
-    kb.row(InlineKeyboardButton(text=BTN_MAIN_MENU, callback_data="menu"))
+    kb.row(InlineKeyboardButton(text="⧉ Мои ссылки", callback_data="hub:links"),
+           InlineKeyboardButton(text="‹ Офферы и доход", callback_data="hub:traffic"))
     
     await edit_panel(
         bot,
@@ -16382,7 +16379,9 @@ def _payout_url(value):
     try:
         parsed = urlsplit(url)
         host = parsed.hostname or ""
-        if parsed.scheme != "https" or parsed.netloc.lower() != host or not parsed.path.strip("/"):
+        if parsed.scheme != "https" or parsed.netloc.lower() != host:
+            return None
+        if not (parsed.path.strip("/") or parsed.query or parsed.fragment):
             return None
         if "." not in host or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
                                   for label in host.split(".")) or host.split(".")[-1].isdigit():
@@ -16432,6 +16431,15 @@ def _link_payment_controls(pay_id, back, *, token=None):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+async def _show_link_payment_prompt(c, pay_id, back, target, *, note=""):
+    admin = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
+    if note:
+        note = f"\n\n{note}"
+    await edit_panel(c.bot, admin, f"<b>↗ Выплата по ссылке</b>\n\n{target}{note}\n\n"
+                     "Пришли одну HTTPS-ссылку на чек. Перед отправкой проверь получателя и сумму.",
+                     _link_payment_controls(pay_id, back), parse_mode="HTML", message=c.message)
+
+
 @dp.callback_query(F.data.regexp(r"^pl[ck]:\d+(?::.*)?$"))
 async def payment_link_start(c: CallbackQuery, state: FSMContext):
     from db import PaymentLinkDelivery
@@ -16457,11 +16465,8 @@ async def payment_link_start(c: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(PaymentLinkForm.waiting)
     await state.update_data(link_payment_id=pay_id, link_worker_id=worker.id, link_back=back)
-    admin = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
-    await edit_panel(c.bot, admin, f"<b>↗ Выплата по ссылке</b>\n\n{target}\n\n"
-                     "Пришли одну HTTPS-ссылку на чек. Перед отправкой проверь получателя и сумму.",
-                     _link_payment_controls(pay_id, back), parse_mode="HTML", message=c.message)
     await c.answer()
+    await _show_link_payment_prompt(c, pay_id, back, target)
 
 
 @dp.message(PaymentLinkForm.waiting, F.chat.type == "private")
@@ -16537,6 +16542,7 @@ async def payment_link_send(c: CallbackQuery, state: FSMContext):
                 s.add(PaymentLinkDelivery(payment_id=pay_id, admin_id=c.from_user.id, status="sending",
                                           url_hash=_confirmation_hash(url)))
                 recipient, amount = worker.tg_id, pay.amount_uah
+                target = _link_payment_target(pay, worker)
         except ValueError as exc:
             return await c.answer(str(exc)[:190], show_alert=True)
         except IntegrityError:
@@ -16549,17 +16555,27 @@ async def payment_link_send(c: CallbackQuery, state: FSMContext):
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(text="↗ Получить выплату", url=url, style="success")]]),
             )
-        except (TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter):
+        except (TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter) as exc:
             with session() as s, s.begin():
                 s.delete(s.get(PaymentLinkDelivery, pay_id))
-            return await c.answer("Telegram отклонил отправку. Чек не оплачен. Проверь ссылку и доступ к чату.",
-                                  show_alert=True)
-        except Exception:
+            await state.update_data(link_url=None, link_token=None)
+            await state.set_state(PaymentLinkForm.waiting)
+            if isinstance(exc, TelegramRetryAfter):
+                note = f"Telegram просит подождать {exc.retry_after} сек. Затем пришли ссылку заново."
+            elif isinstance(exc, TelegramForbiddenError):
+                note = "Трафферу нужно открыть личный чат с ботом и нажать /start. Затем пришли ссылку заново."
+            else:
+                note = "Telegram отклонил сообщение. Проверь ссылку и пришли её снова."
+            await c.answer("Чек ожидает оплаты.")
+            return await _show_link_payment_prompt(c, pay_id, data["link_back"], target, note=note)
+        except Exception as exc:
             with session() as s, s.begin():
                 s.get(PaymentLinkDelivery, pay_id).status = "unknown"
+            logging.warning("Payout link delivery for payment %s is unconfirmed (%s)", pay_id, type(exc).__name__)
             await state.clear()
-            return await c.answer("Доставка не подтверждена. Чек не закрыт. Сверь получение с траффером до оплаты.",
-                                  show_alert=True)
+            await c.answer("Доставка не подтверждена. Сверь получение с траффером перед ручной отметкой.",
+                           show_alert=True)
+            return await adm_payment_detail(c.model_copy(update={"data": data["link_back"]}), answer_callback=False)
         try:
             with session() as s, safe_begin(s):
                 pay, worker = _link_payment_tx(s, pay_id, c.from_user.id, lock=True)
@@ -16573,10 +16589,18 @@ async def payment_link_send(c: CallbackQuery, state: FSMContext):
                                    summary=f"Отправил выплату по ссылке · чек #{pay_id}",
                                    target_type="Чек", target_id=pay_id, target_label=f"Чек #{pay_id}",
                                    details={"status": "Оплачено по ссылке", "amount": f"{_fmt_money_cents(amount)} ₽"})
-        except Exception:
+        except Exception as exc:
+            logging.error("Payout link was sent for payment %s but closing failed (%s)", pay_id, type(exc).__name__)
+            try:
+                with session() as s, s.begin():
+                    record = s.get(PaymentLinkDelivery, pay_id)
+                    if record and record.status == "sending":
+                        record.status, record.message_id = "sent", sent.message_id
+            except SQLAlchemyError as record_error:
+                logging.error("Could not record delivery for payment %s (%s)", pay_id, type(record_error).__name__)
             await state.clear()
-            return await c.answer("Ссылка отправлена, но запись оплаты не подтверждена. Сверь чек вручную. Повтор заблокирован.",
-                                  show_alert=True)
+            await c.answer("Ссылка отправлена. Проверь состав чека и подтверди оплату вручную.", show_alert=True)
+            return await adm_payment_detail(c.model_copy(update={"data": data["link_back"]}), answer_callback=False)
     await state.clear()
     _invalidate_admin_analytics_cache()
     await c.answer("✓ Ссылка отправлена. Чек оплачен.")
@@ -16608,6 +16632,7 @@ class PayForm(StatesGroup):
 
 def _worker_funds_snapshot(worker_id: int) -> tuple[int, int, int, int]:
     with session() as database:
+        _channel_admins.begin_report_snapshot(database)
         balance = _calculate_worker_balance(database, worker_id)
         choices, _, _, _ = _collect_payout_offer_choices(database, worker_id)
         available = _calculate_pending_payout_total_cents(
@@ -16631,16 +16656,13 @@ async def cb_hub_funds(c: CallbackQuery, state: FSMContext):
     await _pause_hub_form(worker.tg_id, state)
     available, balance, pending, paid = await asyncio.to_thread(_worker_funds_snapshot, worker.id)
     lines = ["<b>₽ Мои средства</b>", "",
-             f"Доступно к выплате · <b>{_hub_money(available)}</b>",
+             f"Выплата по всем доступным проектам · <b>{_hub_money(available)}</b>",
              f"Остаток по закрытым офферам · {_hub_money(balance)}",
              f"На проверке · {_hub_money(pending)}",
              f"Выплачено за всё время · {_hub_money(paid)}"]
-    if balance > available:
-        lines.insert(4, f"Пока недоступно · {_hub_money(balance - available)}")
-        lines.append("\nПричины указаны в списке проектов для выплаты.")
     rows = [[("₽ Запросить выплату" if available else "▣ Статусы проектов", "payout:funds")],
             [("≡ История операций", "history_ops")],
-            [("? Как считается сумма", "help:payments"), ("⌂ Главная", "hub:main")]]
+            [("? Как считается сумма", "help:payments"), ("‹ Офферы и доход", "hub:traffic")]]
     await edit_panel(bot, worker, "\n".join(lines), _hub_notice_keyboard(rows), parse_mode="HTML", message=c.message)
 
 
@@ -16662,6 +16684,8 @@ async def cb_payout(c: CallbackQuery, state: FSMContext):
         requested_ids = {int(preselected_offer_id)} if preselected_offer_id else set()
         selected_ids = _sanitize_selected_payout_offer_ids(s, w.id, requested_ids)
         items, _blocked, _delayed, _pending = _collect_payout_offer_choices(s, int(w.id))
+        if not preselected_offer_id and len(items) == 1:
+            selected_ids = {int(items[0]["offer_id"])}
         can_request = bool(items) or _sum_pending_payout_adjustments_cents(
             s, int(w.id), set(), adjustment_only=True,
         ) > 0
@@ -18419,10 +18443,14 @@ def _collect_payout_offer_choices(
     list[tuple[int, str]],
 ]:
     selected_ids = selected_ids or set()
+    pricing_by_offer = _get_worker_effective_pricing_by_offer(s, worker_id)
+    adjustment_projects = select(FinancialAdjustment.offer_id).where(
+        FinancialAdjustment.worker_id == worker_id, FinancialAdjustment.kind != _ADMIN_DEDUCTION_KIND)
+    claimed_projects = select(PaymentProjectClaim.offer_id).where(PaymentProjectClaim.worker_id == worker_id)
     closed = s.scalars(
         select(Offer)
-        .where(Offer.is_open == False)
-        .where(Offer.auto_start_queued == False)
+        .where(Offer.is_open.is_(False), Offer.auto_start_queued.is_(False))
+        .where(or_(Offer.id.in_(pricing_by_offer), Offer.id.in_(adjustment_projects), Offer.id.in_(claimed_projects)))
         .order_by(func.coalesce(Offer.stop_at, Offer.start_at).desc(), Offer.id.desc())
     ).all()
     items: list[dict[str, Any]] = []
@@ -18431,8 +18459,9 @@ def _collect_payout_offer_choices(
     pending_items: list[tuple[int, str]] = []
 
     closed_offer_ids = [int(ofr.id) for ofr in closed]
-    effective_leads_by_offer = _get_effective_worker_leads_map_by_offer(s, worker_id, closed_offer_ids)
-    pricing_by_offer = _get_worker_effective_pricing_by_offer(s, worker_id, closed_offer_ids)
+    unpriced_ids = set(closed_offer_ids) - pricing_by_offer.keys()
+    if unpriced_ids:
+        pricing_by_offer.update(_get_worker_effective_pricing_by_offer(s, worker_id, unpriced_ids))
     payment_status_by_offer = _get_active_project_claim_status_by_offer(s, worker_id, closed_offer_ids)
     pending_adjustment_offer_ids = {
         int(offer_id)
@@ -18455,9 +18484,9 @@ def _collect_payout_offer_choices(
     )
 
     for ofr in closed:
-        effective_leads = int(pricing_by_offer.get(int(ofr.id), {}).get("leads", effective_leads_by_offer.get(int(ofr.id), 0)) or 0)
-        visible_leads = max(effective_leads, 0)
-        full_project_cents = int(pricing_by_offer.get(int(ofr.id), {}).get("amount_cents") or 0)
+        pricing = pricing_by_offer.get(ofr.id, {})
+        visible_leads = max(int(pricing.get("leads", pricing.get("quantity")) or 0), 0)
+        full_project_cents = int(pricing.get("amount_cents") or 0)
         settled_project_cents = int(settled_by_offer.get(int(ofr.id), 0) or 0)
         remaining_project_cents = max(full_project_cents - settled_project_cents, 0)
         adjustment_cents = int(adjustment_totals_by_offer.get(int(ofr.id), 0) or 0)
@@ -18482,8 +18511,14 @@ def _collect_payout_offer_choices(
             # absent from the payout screen.
             pending_items.append((ofr.id, display_title))
             continue
-        if pricing_by_offer.get(int(ofr.id), {}).get("owner_unpriced"):
+        if pricing.get("owner_unpriced"):
             blocked_items.append((ofr.id, f"{display_title} · цена заказчика не задана"))
+            continue
+        if _billing_basis_of(ofr) == BILLING_SUBSCRIBER and (
+            not pricing.get("is_final") or pricing.get("blocking_reasons")
+        ):
+            if visible_leads or remaining_project_cents or has_project_adjustment:
+                blocked_items.append((ofr.id, f"{display_title} · идёт сверка подписчиков"))
             continue
         payment_state = _offer_payment_state(ofr)
         if payment_state == "delayed":
@@ -18537,11 +18572,12 @@ def _build_payout_selection_panel(
             ("Заблокирована", blocked_items, "подача заблокирована"),
             ("Оплата задерживается", delayed_items, "ожидай открытия оплаты"),
         )
-        lines = [
-            f"• *{label}:* {fmt_count(len(rows))} — {description}"
-            for label, rows, description in statuses
-            if rows
-        ]
+        lines = []
+        for label, rows, description in statuses:
+            if rows:
+                names = ", ".join(_md_escape(title[:54]) for _, title in rows[:2])
+                more = f" и ещё {fmt_count(len(rows) - 2)}" if len(rows) > 2 else ""
+                lines.append(f"• *{label}:* {names}{more} · {description}")
         return "\n".join(lines)
 
     if items:
@@ -23246,7 +23282,12 @@ async def adm_payment_detail(c: CallbackQuery, *, answer_callback=True):
         wallet_lines = _payment_wallet_lines(pay)
         link_attempt = s.get(PaymentLinkDelivery, payment_id)
         if pay.status == "pending" and link_attempt:
-            wallet_lines.append("! Ссылка отправлялась. Сверь доставку с траффером до ручной отметки оплаты.")
+            if link_attempt.status == "sent":
+                wallet_lines.append("! Ссылка доставлена. Сверь сумму и подтверди оплату вручную.")
+            elif _link_delivery_busy(s, payment_id):
+                wallet_lines.append("◌ Выплата по ссылке отправляется. Обнови чек через несколько секунд.")
+            else:
+                wallet_lines.append("! Доставка ссылки не подтверждена. Сверь её с траффером перед ручной оплатой.")
         items_total_cents = sum(int(item.subtotal_uah or 0) for item in items)
         detached_adjustment_delta_cents = 0
         if pay.status == "declined" and not payment_adjustments:
@@ -23317,8 +23358,8 @@ async def adm_payment_detail(c: CallbackQuery, *, answer_callback=True):
             wallet_heading,
             *wallet_lines,
         ])
-        if pay.status == "pending" and can_manage_payment:
-            lines.append("Администратор выбирает кошелёк или подтверждает оплату другим способом, согласованным в личке.")
+        if pay.status == "pending" and can_manage_payment and not link_attempt:
+            lines.append("Можно отправить ссылку на чек или подтвердить уже выполненный перевод.")
 
         if items:
             lines.extend([
@@ -23479,9 +23520,10 @@ async def adm_payment_detail(c: CallbackQuery, *, answer_callback=True):
                         InlineKeyboardButton(text="₽ Отметить оплаченным", callback_data=f"pay_approve:{payment_id}{context_suffix}"),
                         InlineKeyboardButton(text="× Отклонить", callback_data=f"adm_payment_detail_reject:{payment_id}{context_suffix}"),
                     )
-                    if can_manage_payment and pay.amount_uah > 0 and not link_attempt:
+                    if (can_manage_payment and pay.amount_uah > 0 and accounting_total_matches and not link_attempt
+                            and getattr(c.message.chat, "type", None) == "private"):
                         kb.row(InlineKeyboardButton(text="↗ Отправить ссылку",
-                                                    callback_data=f"plk:{payment_id}{context_suffix}"))
+                                                    callback_data=f"plk:{payment_id}{context_suffix}", style="primary"))
             elif is_manual_admin_paid and can_manage_payment:
                 if confirm_manual_unpay:
                     kb.row(
@@ -23874,6 +23916,8 @@ async def adm_payment_adjustment_delete_apply(c: CallbackQuery):
                     _acquire_worker_financial_lock_tx(
                         s, worker_id=int(worker_id), offer_ids=()
                     )
+                    if _link_delivery_busy(s, payment_id):
+                        return await c.answer("Выплата по ссылке уже отправляется.", show_alert=True)
                     pay = s.get(Payment, payment_id)
                     adjustment = s.get(FinancialAdjustment, adjustment_id)
                     if not pay or not adjustment or int(getattr(adjustment, "payment_id", 0) or 0) != payment_id:
@@ -46161,7 +46205,7 @@ def _transition_choice_markup(s, worker, channel, *, offer=None, page=0):
             callback_data=f"ts:offer:{key}:{row.id}", style="primary",
         )] for row in rows[:size]]
         page_route = f"ts:list:{key}:"
-        back = InlineKeyboardButton(text="Ⅱ Приостановить автозамену", callback_data=f"transition:toggle:{key}:0")
+        back = None
     else:
         rows = [row for row in active_links(s, worker.id, offer) if valid_link(row, worker.id, offer)]
         rows = rows[page * size:(page + 1) * size + 1]
@@ -46179,7 +46223,8 @@ def _transition_choice_markup(s, worker, channel, *, offer=None, page=0):
         paging.append(InlineKeyboardButton(text="Далее ›", callback_data=f"{page_route}{page + 1}"))
     if paging:
         buttons.append(paging)
-    buttons.append([back])
+    if back:
+        buttons.append([back])
     buttons.append([InlineKeyboardButton(text="‹ К переходнику", callback_data=f"transition:menu:id:{channel.id}")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -46250,7 +46295,10 @@ def _transition_menu_markup(
             from transition_runtime import OFFER_SELECTION_REQUIRED
 
             if summary.get("can_choose") or summary.get("auto_enabled") and summary.get("status_reason") == OFFER_SELECTION_REQUIRED:
-                kb.button(text="→ Выбрать оффер / ссылку", callback_data=f"ts:list:{transition_id}:{transition_version}:0",
+                key = f"{transition_id}:{transition_version}"
+                only_offer_id = summary.get("only_open_offer_id")
+                kb.button(text="→ Назначить текущий оффер" if only_offer_id else "→ Выбрать оффер / ссылку",
+                          callback_data=f"ts:offer:{key}:{only_offer_id}" if only_offer_id else f"ts:list:{key}:0",
                           style="primary")
             kb.button(
                 text=(
@@ -46299,6 +46347,8 @@ def _transition_menu_markup(
 
 
 def _transition_list(worker_id, page, enabled, back):
+    from transition_runtime import OFFER_REPLACEMENT_QUEUED, OFFER_SELECTION_REQUIRED
+
     with session() as s:
         query = select(TransitionChannel).where(TransitionChannel.worker_id == worker_id)
         count = s.scalar(select(func.count()).select_from(query.subquery()))
@@ -46318,7 +46368,10 @@ def _transition_list(worker_id, page, enabled, back):
             elif not enabled or not item.auto_replace_enabled:
                 label = "Ⅱ Пауза"
             elif item.status_reason:
-                label = "Проверь настройку"
+                label = {
+                    OFFER_REPLACEMENT_QUEUED: "Ссылка в очереди",
+                    OFFER_SELECTION_REQUIRED: "Выбери оффер",
+                }.get(item.status_reason, "Проверь настройку")
             else:
                 label = offer_title if is_open else "Ждёт оффер"
             details.append((str(index), name[:26], label[:30]))
@@ -46391,6 +46444,9 @@ async def _render_transition_menu(c: CallbackQuery, *, notice: str | None = None
             f"├ Права проверены: {last_checked}\n"
             f"└ Успешно: {last_success}"
         )
+        if summary.get("next_offer_title"):
+            title = _md_escape(summary["next_offer_title"])
+            text += f"\n\n→ К установке · *{title}*"
         if reason:
             text += f"\n\n! *Причина*\n{_md_escape(reason[:700])}"
         action_hint = _transition_action_hint(summary)

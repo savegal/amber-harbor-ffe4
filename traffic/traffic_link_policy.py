@@ -184,7 +184,7 @@ def clean_funnel_config(config, known):
 
     defaults = default_config()
     result = dict(config)
-    for field in ("intro", "intro_button", "final", "reminder", "success",
+    for field in ("intro", "intro_button", "offer_button", "verify_button", "final", "reminder", "success",
                   "start_reminder", "screenshots_reminder", "broadcast"):
         if field in config:
             text = clean_text(config[field], known)
