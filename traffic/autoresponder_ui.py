@@ -17,7 +17,6 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BusinessMessagesDeleted,
     CallbackQuery,
-    CopyTextButton,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -60,10 +59,6 @@ def keyboard(rows):
             return disabled_button(label)
         if data.startswith("url:"):
             return InlineKeyboardButton(text=label, url=data[4:])
-        if data.startswith("copy:"):
-            return InlineKeyboardButton(
-                text=label, copy_text=CopyTextButton(text=data[5:])
-            )
         return InlineKeyboardButton(text=label, callback_data=data)
 
     return InlineKeyboardMarkup(
@@ -568,7 +563,6 @@ async def action(c: CallbackQuery, state: FSMContext):
                 text,
                 keyboard(
                     [
-                        [("▤ Скопировать ссылку", "copy:" + url)],
                         [("↻ Проверить подключение", "ar:paircheck")],
                         [("← Автоответчик", "ar:home")],
                     ]

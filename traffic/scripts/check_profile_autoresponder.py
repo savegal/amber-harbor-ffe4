@@ -372,9 +372,8 @@ async def checks():
         expect_error(repo.claim_pairing, old_token, User(id=ACCOUNT, is_bot=False, first_name="Account"))
         await feed(callback="ar:connect")
         connection_panel = api.calls[-1]
-        copy = connection_panel.reply_markup.inline_keyboard[0][0]
-        assert copy.copy_text and not copy.url and not copy.callback_data
-        raw = copy.copy_text.text.split("?start=ar_", 1)[1]
+        assert not any(btn.copy_text for row in connection_panel.reply_markup.inline_keyboard for btn in row)
+        raw = connection_panel.text.split("?start=ar_", 1)[1].split("</code>", 1)[0]
         pending_id = repo.pending_pairing(A)["id"]
         await feed(callback="ar:pair_status")
         assert api.calls[-1].reply_markup.inline_keyboard[0][0].callback_data == "ar:paircheck"
