@@ -12,6 +12,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import func, select, update
 
 from db import Offer, Worker, WorkerOfferLink, begin_sqlite_immediate, session
+from funnel_models import bot_funnel
 from funnel_models import Funnel, FunnelBot, FunnelBroadcast, FunnelExposure, FunnelMedia, FunnelOutbox, FunnelTemplate, FunnelViewer
 from funnel_service import (
     MAX_PHRASE_LENGTH, MAX_STAGE_PHRASES, STAGE_VARIANTS, available, default_config, offer_action_done,
@@ -130,7 +131,7 @@ def record_exposure(bot_id, user_id, link_id, shown_at):
             s.add(FunnelExposure(bot_id=bot_id, user_id=user_id, link_id=link_id,
                                  shown_at=shown_at.replace(microsecond=0)))
         if identity and link:
-            funnel = s.get(Funnel, identity.worker_id, with_for_update=True)
+            funnel = bot_funnel(s, identity, lock=True)
             if funnel and funnel.auto and funnel.bot_id == bot_id:
                 _, current = route(s, funnel)
                 if current and current.id == link_id:
@@ -186,7 +187,7 @@ def viewer_action(bot_id, generation, user_id, update_id, action, *, photo="", a
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
         identity = s.get(FunnelBot, bot_id)
-        funnel = s.get(Funnel, identity.worker_id) if identity else None
+        funnel = bot_funnel(s, identity)
         if not available(s, funnel, identity) or funnel.generation != generation:
             return Screen("Бот временно недоступен.")
         if test and s.get(Worker, funnel.worker_id).tg_id != user_id:
@@ -432,7 +433,7 @@ def due_reminders(bot_id, generation, *, limit=1):
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
         identity = s.get(FunnelBot, bot_id)
-        funnel = s.get(Funnel, identity.worker_id) if identity else None
+        funnel = bot_funnel(s, identity)
         if not available(s, funnel, identity) or funnel.generation != generation or funnel.paused:
             return []
         permission = link_access(s, s.get(Worker, funnel.worker_id).tg_id)
@@ -587,7 +588,7 @@ def reminder_result(bot_id, user_id, success, retry=0, *, media_sent=False):
 
 def admin_context(s, bot_id, generation, user_id):
     identity = s.get(FunnelBot, bot_id)
-    funnel = s.get(Funnel, identity.worker_id) if identity else None
+    funnel = bot_funnel(s, identity)
     if not funnel or funnel.bot_id != bot_id or funnel.generation != generation:
         return None
     worker = s.get(Worker, funnel.worker_id)
@@ -786,7 +787,7 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
         if not funnel:
             return Screen("Действие недоступно.", alert=True)
         if writing and expected is not None:
-            funnel = s.get(Funnel, funnel.worker_id, with_for_update=True, populate_existing=True)
+            funnel = bot_funnel(s, s.get(FunnelBot, bot_id), lock=True, refresh=True)
             if not admin_context(s, bot_id, generation, user_id):
                 return Screen("Карточка изменилась. Откройте /admin.", alert=True)
         cfg = settings(funnel)
@@ -795,6 +796,19 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
             target = "fa:preview" if action == "preview" else "fa:stages" if action in _STAGE_ACTIONS | {"new"} else "fa:home"
             return Screen("Настройки уже изменились. Откройте актуальный экран и повторите действие.",
                           keyboard((("↻ Открыть актуальный экран", target),)))
+        if action == "stats":
+            from funnel_service import FunnelCohort, PERIODS, cohort_metrics, period_buttons
+
+            days = int(args[1]) if len(args) == 2 and args[1] in {"1", "7", "30"} else 7
+            data = cohort_metrics(s, worker.id, [bot_id], days).get(bot_id, FunnelCohort())
+            lines = [f"**▤ Статистика · {PERIODS[days]}**", "Первые запуски по времени Киева", ""]
+            if data.starts:
+                lines.extend(f"{label} · **{count}** · {share}" for label, count, share in data.rows())
+                lines.extend(("", "Доля от всех запустивших за период. Проверка в боте не означает начисление."))
+            else:
+                lines.append("За период новых посетителей пока нет. Тестовые запуски исключены.")
+            return Screen("\n".join(lines), keyboard(period_buttons("fa:stats", days),
+                          (("↻ Обновить", f"fa:stats:{days}"),), _HOME))
         note = ""
         if action == "media" and value is not None:
             target = _media_target(cfg, args, funnel)
@@ -1029,7 +1043,7 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
             f"**Настройки воронки**\n\n{status}\nОффер · {title}\nЭтапов · {len(cfg['stages'])}",
             keyboard((("Первый экран", "fa:entry"), ("Этапы", "fa:stages")),
                      (("Финал и напоминание", "fa:finish"), ("Приём скриншотов", "fa:protection")),
-                     (("▶ Предпросмотр", "fa:preview", "primary"),),
+                     (("▶ Предпросмотр", "fa:preview", "primary"), ("▤ Статистика", "fa:stats:7")),
                      (("Напоминания в процессе", "fa:followups"), ("Рассылка", "fa:broadcast_menu")),
                      (("Шаблон воронки", "fa:template"),)),
         )

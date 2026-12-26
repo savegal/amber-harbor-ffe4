@@ -7,15 +7,16 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from autoresponder_models import ReplyProfile
 from autoresponder_presentation import responder_state
 from autoresponder_service import Repository, ReplyError, _access_denied, traffer_autoresponder_feature_enabled_tx
-from db import Offer, session
+from sqlalchemy import select
+from db import Offer, TransitionChannel, session
 from funnel_hub_ui import profile_status
-from funnel_models import Funnel
+from funnel_models import worker_funnels
 from funnel_service import route
-from offer_tool_links import known_offer_link, valid_link
+from offer_tool_links import known_offer_link, live_bot, valid_link
 from recruitment_presentation import compact_table
 from rich_ui import RichPanel
 from transition_runtime import (
-    OFFER_SELECTION_REQUIRED, automation_enabled_tx, transition_choice_tx, transition_offer, worker_transition_tx,
+    OFFER_SELECTION_REQUIRED, automation_enabled_tx, transition_choice_tx, transition_offer,
 )
 from utils import fmt_count, fmt_price, price_from_cents
 
@@ -27,15 +28,34 @@ def tool_statuses(worker):
         denied = reply_allowed and _access_denied(s, worker.id)
         reply_configured = reply_allowed and not denied and s.get(ReplyProfile, worker.id) is not None
         funnel_status = profile_status(s, worker.id)
-        funnel = s.get(Funnel, worker.id)
-        if funnel_status == "на связи":
-            offer, link = route(s, funnel)
+        connected = [item for item in worker_funnels(s, worker.id) if item.bot_id]
+        group_state = None
+        if funnel_status and len(connected) > 1:
+            allocations = {}
+            ready = sum(1 for item in connected
+                        if not item.paused and (bot := live_bot(s, item)) and bot.status == "online"
+                        and route(s, item, allocations=allocations)[1])
+            funnel_status = f"работают · {ready} из {len(connected)}"
+            group_state = "ready" if ready == len(connected) else "warning"
+        elif funnel_status == "на связи" and connected:
+            offer, link = route(s, connected[0])
             funnel_status = "работает" if link else "ждёт ссылку" if offer else "ждёт оффер"
-        channel = worker_transition_tx(s, worker.id)
+        channels = list(s.scalars(select(TransitionChannel).where(TransitionChannel.worker_id == worker.id)))
+        channel = channels[0] if channels else None
         if not automation_enabled_tx(s):
             transition = ("neutral", "автозамена недоступна", "")
         elif not channel:
             transition = ("neutral", "не подключён", "transition:menu")
+        elif len(channels) > 1:
+            ready = 0
+            for item in channels:
+                if item.binding_pending or item.status != "active" or not item.auto_replace_enabled or item.status_reason:
+                    continue
+                target = transition_offer(s, item)
+                _, link, _ = known_offer_link(s, worker.id, item.current_source_url)
+                ready += int(valid_link(link, worker.id, target))
+            transition = ("ready" if ready == len(channels) else "warning",
+                          f"работают · {ready} из {len(channels)}", "transition:menu")
         elif channel.binding_pending or channel.status != "active":
             transition = ("warning", "проверьте привязку и доступ", "transition:menu")
         elif not channel.auto_replace_enabled:
@@ -71,7 +91,7 @@ def tool_statuses(worker):
                     "временный сбой связи": "warning", "ждёт ссылку": "warning", "ждёт оффер": "warning"}
     return [
         ("Автоответчик", *reply),
-        ("Бот-воронка", funnel_state.get(funnel_status, "neutral"), funnel_status or "доступ закрыт",
+        ("Бот-воронка", group_state or funnel_state.get(funnel_status, "neutral"), funnel_status or "доступ закрыт",
          "fb:home" if funnel_status else ""),
         ("Переходник", *transition),
     ]

@@ -181,7 +181,13 @@ async def click_hub_funnel():
             assert all(f"<th>{period}</th>" in panel for period in ("Сегодня", "7 дней", "Всё время"))
             assert "1\u00a0286" in panel and "<td>Заявки</td>" in panel and "Подписчики сейчас" not in panel
             await press(worker_tg_id, "fb:days:7")
+            assert "По дням" in api.calls[-1].rich_message["html"]
+            assert api.calls[-1].rich_message["html"].count("<tr>") == 8
+            api.rich_enabled = False
+            await press(worker_tg_id, "fb:days:30")
             assert "По дням" in api.panels[worker_tg_id].text
+            await press(worker_tg_id, "fb:days:30:1")
+            assert "Старше" in str(api.panels[worker_tg_id].reply_markup)
 
         await event(worker_tg_id, route="afb:home")
         assert api.calls[-1].show_alert and api.calls[-1].text == "Доступ владельца."

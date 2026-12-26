@@ -59,6 +59,7 @@ from db import (
 )
 from funnel_service import trusted_bot_urls
 from offer_tool_links import (
+    channel_routes,
     TRANSITION, active_links, assigned_link, known_offer_link, link_permissions,
     transition_offer, transition_selection, transition_selection_key, valid_link,
 )
@@ -568,12 +569,11 @@ def _load_snapshot(raw_value: str | None) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def worker_transition_tx(s, worker_id: int) -> TransitionChannel | None:
-    return s.scalar(
-        select(TransitionChannel)
-        .where(TransitionChannel.worker_id == int(worker_id))
-        .limit(1)
-    )
+def worker_transition_tx(s, worker_id: int, transition_id=None) -> TransitionChannel | None:
+    query = select(TransitionChannel).where(TransitionChannel.worker_id == int(worker_id))
+    if transition_id is not None:
+        query = query.where(TransitionChannel.id == transition_id)
+    return s.scalar(query.order_by(TransitionChannel.id).limit(1))
 
 
 def confirmed_transition_channel_tx(s, channel_id: int) -> TransitionChannel | None:
@@ -593,9 +593,9 @@ def transition_channel_used_by_offer_tx(s, channel_id: int) -> bool:
     ) is not None
 
 
-def worker_transition_summary(worker_id: int) -> dict[str, Any] | None:
+def worker_transition_summary(worker_id: int, transition_id=None) -> dict[str, Any] | None:
     with session() as s:
-        transition = worker_transition_tx(s, int(worker_id))
+        transition = worker_transition_tx(s, int(worker_id), transition_id)
         if transition is None:
             return None
         candidate_count = int(
@@ -639,6 +639,9 @@ def worker_transition_summary(worker_id: int) -> dict[str, Any] | None:
             "last_success_at": transition.last_success_at,
             "current_offer_title": str(offer.title or "") if offer else "",
             "candidate_count": candidate_count,
+            "total": s.scalar(select(func.count()).select_from(TransitionChannel).where(
+                TransitionChannel.worker_id == worker_id)),
+            "can_choose": bool(transition_choice_tx(s, worker_id, transition.id, allow_switch=True)),
         }
 
 
@@ -1197,9 +1200,17 @@ def save_binding_tx(
     message_id: int,
     snapshot: dict[str, Any],
     awaiting_confirmation: bool = False,
+    replace_id: int | None = None,
+    replace_version: int | None = None,
 ) -> TransitionChannel:
     now = utc_now()
-    transition = worker_transition_tx(s, int(worker_id))
+    transition = worker_transition_tx(s, worker_id, replace_id) if replace_id is not None else s.scalar(
+        select(TransitionChannel).where(TransitionChannel.worker_id == worker_id,
+                                        TransitionChannel.channel_id == channel_id))
+    if transition:
+        s.refresh(transition, with_for_update=True)
+    if replace_id is not None and (not transition or transition.version != replace_version):
+        raise ValueError("Карточка изменилась. Открой переходник заново.")
     keeps_channel_claim = bool(
         transition is not None
         and int(transition.channel_id) == int(channel_id)
@@ -1564,8 +1575,9 @@ def queue_offer_transition_jobs_tx(s, offer: Offer) -> int:
         .order_by(TransitionChannel.id.asc())
     ).all()
     queued = 0
+    routes = channel_routes(s, transitions)
     for transition in transitions:
-        target = transition_offer(s, transition)
+        target = routes[transition.id][0]
         if not target or target.id != offer.id:
             continue
         queue_transition_job_tx(s, transition, offer)
@@ -1608,36 +1620,37 @@ def recover_current_offer_jobs() -> int:
             if transition.disabled_reason == "multiple_open_offers":
                 transition.auto_replace_enabled, transition.disabled_reason = True, ""
                 transition.version += 1
-            if not transition.auto_replace_enabled:
-                continue
-            target = transition_offer(s, transition)
+        enabled = [row for row in transitions if row.auto_replace_enabled]
+        routes = channel_routes(s, enabled)
+        for transition in enabled:
+            target, _, source = routes[transition.id]
             if target:
                 if transition.status_reason == OFFER_SELECTION_REQUIRED:
                     transition.status_reason = ""
                 queue_transition_job_tx(s, transition, target)
             elif transition.current_source_url and transition.status_reason != OFFER_SELECTION_REQUIRED:
-                known, _, old_offer = known_offer_link(s, transition.worker_id, transition.current_source_url)
+                known, _, old_offer = source
                 if known and old_offer and open_offer_count_tx(s, linkable=True) > 1:
                     transition.status_reason = OFFER_SELECTION_REQUIRED
                     old = s.get(Offer, old_offer)
                     _queue_worker_notice_tx(s, transition.worker_id,
                         category=f"transition_select_offer:{transition.id}:{transition.version}",
-                        text=f"↻ Переходник ожидает выбора\n\nОффер «{old.title if old else 'предыдущий'}» завершён.\n\n{OFFER_SELECTION_REQUIRED}")
+                        text=f"↻ Переходник · {transition.channel_title or transition.channel_id} ожидает выбора\n\nОффер «{old.title if old else 'предыдущий'}» завершён.\n\n{OFFER_SELECTION_REQUIRED}")
         s.flush()
         queued = s.scalar(select(func.count(TransitionJob.id))) - before
         s.commit()
         return queued
 
 
-def transition_choice_tx(s, worker_id):
+def transition_choice_tx(s, worker_id, transition_id=None, *, allow_switch=False):
     worker = s.get(Worker, worker_id)
-    channel = worker_transition_tx(s, worker_id)
+    channel = worker_transition_tx(s, worker_id, transition_id)
     if (not worker or not worker.is_approved or worker.is_blocked or not channel or not automation_enabled_tx(s)
             or channel.status != "active" or channel.binding_pending or not channel.auto_replace_enabled
-            or transition_offer(s, channel) is not None):
+            or (not allow_switch and transition_offer(s, channel) is not None)):
         return None
     known, _, previous = known_offer_link(s, worker_id, channel.current_source_url)
-    return channel if known and previous and open_offer_count_tx(s, linkable=True) > 1 else None
+    return channel if known and previous and open_offer_count_tx(s, linkable=True) > (0 if allow_switch else 1) else None
 
 
 def choose_transition_destination(worker_id, transition_id, version, *, offer_id=None, link_id=None):
@@ -1649,7 +1662,7 @@ def choose_transition_destination(worker_id, transition_id, version, *, offer_id
             s.refresh(offer, with_for_update=True)
         s.get(Worker, worker_id, with_for_update=True)
         channel = s.get(TransitionChannel, transition_id, with_for_update=True)
-        if (not channel or channel.version != version or channel is not transition_choice_tx(s, worker_id)
+        if (not channel or channel.version != version or channel is not transition_choice_tx(s, worker_id, transition_id, allow_switch=True)
                 or not offer or not offer.is_open or not offer.channel_id
                 or (link_id is not None and not valid_link(link, worker_id, offer))):
             return False
@@ -1688,7 +1701,7 @@ def set_auto_enabled(
                 "Меняй ссылки офферов вручную."
             )
         worker = s.get(Worker, int(worker_id), with_for_update=True)
-        transition = worker_transition_tx(s, int(worker_id))
+        transition = worker_transition_tx(s, int(worker_id), expected_transition_id)
         if transition is None:
             return False, "Переходник ещё не подключён."
         s.refresh(transition, with_for_update=True)
@@ -1774,9 +1787,10 @@ def unlink_transition(
     expected_version: int | None = None,
 ) -> bool:
     with session() as s:
-        if not automation_enabled_tx(s):
-            return False
-        transition = worker_transition_tx(s, int(worker_id))
+        begin_sqlite_immediate(s)
+        transition = worker_transition_tx(s, worker_id, expected_transition_id)
+        if transition:
+            s.refresh(transition, with_for_update=True)
         if transition is None:
             return False
         if (
@@ -1792,6 +1806,7 @@ def unlink_transition(
             int(transition.id),
             "Траффер отвязал переходник. Замени ссылку нового оффера вручную.",
         )
+        s.execute(delete(Setting).where(Setting.key == transition_selection_key(transition.id)))
         s.delete(transition)
         s.commit()
         return True
@@ -1801,8 +1816,8 @@ def promote_candidate(worker_id: int, candidate_id: int) -> tuple[bool, str]:
     with session() as s:
         if not automation_enabled_tx(s):
             return False, "Автозамена временно отключена администратором."
-        transition = worker_transition_tx(s, int(worker_id))
         candidate = s.get(TransitionPostCandidate, int(candidate_id))
+        transition = worker_transition_tx(s, worker_id, candidate.transition_id) if candidate else None
         if (
             transition is None
             or transition.binding_pending
@@ -1848,9 +1863,9 @@ def promote_candidate(worker_id: int, candidate_id: int) -> tuple[bool, str]:
         return True, "Новый пост привязан."
 
 
-def latest_candidate(worker_id: int) -> dict[str, Any] | None:
+def latest_candidate(worker_id: int, transition_id=None) -> dict[str, Any] | None:
     with session() as s:
-        transition = worker_transition_tx(s, int(worker_id))
+        transition = worker_transition_tx(s, int(worker_id), transition_id)
         if transition is None or transition.binding_pending:
             return None
         candidates = s.scalars(
@@ -2200,7 +2215,7 @@ def _record_channel_post_locked(
                         transition.disabled_reason = ""
                         sole = transition_offer(s, transition)
                         if sole is not None:
-                            chosen = assigned_link(s, transition.worker_id, sole, TRANSITION)
+                            chosen = assigned_link(s, transition.worker_id, sole, TRANSITION, transition_id=transition.id)
                             if not chosen or chosen.id != transition.current_link_id:
                                 queue_transition_job_tx(s, transition, sole)
                     ready_notification_id = _queue_worker_notice_tx(
@@ -2225,7 +2240,7 @@ def _record_channel_post_locked(
                     if transition.auto_replace_enabled and own_urls:
                         sole = transition_offer(s, transition)
                         if sole is not None:
-                            target_link = assigned_link(s, transition.worker_id, sole, TRANSITION)
+                            target_link = assigned_link(s, transition.worker_id, sole, TRANSITION, transition_id=transition.id)
                             target_present = bool(
                                 target_link is not None
                                 and link_fingerprint(target_link.invite_link)
@@ -2492,7 +2507,7 @@ def _job_context(job_id: int) -> dict[str, Any] | None:
             return {"skip": "Для переходника выбран другой оффер или нужен ручной выбор ссылки."}
         _, selected_id = transition_selection(s, transition)
         selected = s.get(WorkerOfferLink, selected_id) if selected_id else None
-        link = selected if valid_link(selected, worker.id, offer) else assigned_link(s, worker.id, offer, TRANSITION)
+        link = selected if valid_link(selected, worker.id, offer) else assigned_link(s, worker.id, offer, TRANSITION, transition_id=transition.id)
         source_link = (
             s.get(WorkerOfferLink, int(transition.current_link_id))
             if transition.current_link_id is not None
@@ -2764,7 +2779,7 @@ async def _ensure_target_link(
             target = transition_offer(s, transition)
             if not target or target.id != context["offer_id"]:
                 raise TransitionContextChanged("Назначение переходника изменилось.")
-            existing = assigned_link(s, context["worker_id"], offer, TRANSITION)
+            existing = assigned_link(s, context["worker_id"], offer, TRANSITION, transition_id=transition.id)
             if existing is not None:
                 if job_id > 0:
                     planned_job = s.get(TransitionJob, job_id)
@@ -2904,7 +2919,7 @@ async def _ensure_target_link(
                 or worker.is_blocked
             ):
                 raise RuntimeError("Оффер или доступ траффера изменился во время создания ссылки.")
-            existing = assigned_link(s, worker.id, offer, TRANSITION)
+            existing = assigned_link(s, worker.id, offer, TRANSITION, transition_id=transition.id)
             if existing is not None:
                 s.commit()
                 return int(existing.id), str(existing.invite_link)
@@ -3380,7 +3395,7 @@ def _link_cleanup_batch(after_id, limit):
                 known.update(reference_key(value) for value in references if reference_key(value) not in blocked)
             if all(is_allowed(value, known) for value in references):
                 continue
-            fallback = fallback_offer_url(s, worker.id, "transition", post.current_source_url)
+            fallback = fallback_offer_url(s, worker.id, "transition", post.current_source_url, transition_id=post.id)
             snapshot.pop("_link_policy_blocked", None)
             work.append(({
                 "link_policy_cleanup": True, "transition_id": post.id, "worker_id": worker.id,
@@ -3503,7 +3518,7 @@ def _mark_success(
         if notification is None and not already_current:
             _queue_worker_notice_tx(
                 s, worker.id, category=f"transition_link_changed:{transition.id}:{link_id}:{current_version}",
-                text=f"Ссылка в переходнике обновлена. Текущий оффер: {offer.title}",
+                text=f"Ссылка в переходнике «{transition.channel_title or transition.channel_id}» обновлена. Оффер: {offer.title}",
             )
         s.commit()
         return True

@@ -917,7 +917,7 @@ class TransitionLinkHistory(Base):
 
 
 class TransitionChannel(Base):
-    """One optional transition channel/post connected by one traffer."""
+    """One channel and its tracked post. A worker may own several channels."""
 
     __tablename__ = "transition_channels"
 
@@ -968,7 +968,7 @@ class TransitionChannel(Base):
     last_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_success_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     __table_args__ = (
-        UniqueConstraint("worker_id", name="uq_transition_channel_worker"),
+        Index("idx_transition_worker_channel", "worker_id", "channel_id", unique=True),
         Index(
             "idx_transition_channel_confirmed_unique",
             "channel_id",
@@ -985,6 +985,7 @@ class TransitionChannel(Base):
             "last_checked_at",
             "id",
         ),
+        {"sqlite_autoincrement": True},
     )
 
 
@@ -3031,6 +3032,18 @@ class Payment(Base):
         Index("idx_payments_worker_status", "worker_id", "status"),
     )
 
+class PaymentLinkDelivery(Base):
+    """Durable send reservation. Never persist the redeemable link itself."""
+    __tablename__ = "payment_link_deliveries"
+
+    payment_id: Mapped[int] = mapped_column(ForeignKey("payments.id", ondelete="CASCADE"), primary_key=True)
+    url_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    admin_id: Mapped[int] = mapped_column(BigInteger)
+    status: Mapped[str] = mapped_column(String(16))
+    message_id: Mapped[Optional[int]] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class PaymentItem(Base):
     __tablename__ = "payment_items"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -3925,7 +3938,7 @@ def _verify_schema_complete() -> None:
         "offer_access_warning_deliveries": {"warning_id", "admin_tg_id"},
         "invite_link_alert_deliveries": {"worker_offer_link_id", "admin_tg_id"},
         "transition_link_history": {"worker_id", "link_fingerprint"},
-        "transition_channels": {"worker_id"},
+        "transition_channels": {"worker_id", "channel_id"},
         "transition_post_candidates": {"transition_id", "message_id"},
         "transition_jobs": {"job_key"},
         "transition_alerts": {"dedupe_key"},
@@ -4527,6 +4540,49 @@ def _migrate_transition_binding_claims() -> None:
         con.exec_driver_sql("DROP INDEX IF EXISTS idx_transition_channel_chat_unique")
 
 
+def _migrate_multiple_transitions() -> None:
+    """Keep IDs and child rows intact while removing the old per-worker constraint."""
+    from sqlalchemy.schema import CreateTable
+
+    table = TransitionChannel.__table__
+    with engine.connect() as con:
+        legacy = [u for u in inspect(con).get_unique_constraints(table.name)
+                  if u["column_names"] == ["worker_id"]]
+        if not legacy:
+            return
+        con.commit()
+        if con.dialect.name == "postgresql":
+            with con.begin():
+                for constraint in legacy:
+                    name = con.dialect.identifier_preparer.quote(constraint["name"])
+                    con.exec_driver_sql(f"ALTER TABLE transition_channels DROP CONSTRAINT IF EXISTS {name}")
+                con.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS idx_transition_worker_channel "
+                                    "ON transition_channels(worker_id, channel_id)")
+            return
+        if con.dialect.name != "sqlite":
+            raise RuntimeError("Unsupported transition_channels migration")
+        con.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        try:
+            con.exec_driver_sql("BEGIN IMMEDIATE")
+            ddl = str(CreateTable(table).compile(con)).replace(
+                "CREATE TABLE transition_channels", "CREATE TABLE transition_channels_new", 1
+            )
+            con.exec_driver_sql(ddl)
+            columns = ", ".join(column.name for column in table.columns)
+            con.exec_driver_sql(f"INSERT INTO transition_channels_new ({columns}) "
+                                f"SELECT {columns} FROM transition_channels")
+            con.exec_driver_sql("DROP TABLE transition_channels")
+            con.exec_driver_sql("ALTER TABLE transition_channels_new RENAME TO transition_channels")
+            for index in table.indexes:
+                index.create(bind=con)
+            if con.exec_driver_sql("PRAGMA foreign_key_check").first():
+                raise RuntimeError("Foreign key violation during transition migration")
+            con.commit()
+        finally:
+            con.rollback()
+            con.exec_driver_sql("PRAGMA foreign_keys=ON")
+
+
 def _backfill_transition_link_history() -> None:
     """Incrementally copy invite ownership into deletion-resistant history."""
     from transition_posts import link_fingerprint
@@ -4690,6 +4746,7 @@ def ensure_schema():
             _migrate_observed_invite_link_columns()
             _migrate_transition_safety_columns()
             _migrate_transition_binding_claims()
+            _migrate_multiple_transitions()
             _migrate_notifier_control_columns()
             _migrate_notifier_owner_feed()
             _migrate_audience_account_origin_column()

@@ -8,10 +8,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from db import Base, Worker
 
 
-class Funnel(Base):
-    __tablename__ = "funnels"
-
-    worker_id: Mapped[int] = mapped_column(ForeignKey("workers.id", ondelete="CASCADE"), primary_key=True)
+class FunnelSettings:
     bot_id: Mapped[int | None] = mapped_column(BigInteger, unique=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     paused: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -23,6 +20,42 @@ class Funnel(Base):
     config_version: Mapped[int] = mapped_column(Integer, default=1)
     generation: Mapped[int] = mapped_column(Integer, default=0)
     route_status: Mapped[str] = mapped_column(String(80), default="")
+
+
+class Funnel(FunnelSettings, Base):
+    """Original slot also owns worker-wide permissions, media and templates."""
+    __tablename__ = "funnels"
+
+    worker_id: Mapped[int] = mapped_column(ForeignKey("workers.id", ondelete="CASCADE"), primary_key=True)
+
+
+class ExtraFunnel(FunnelSettings, Base):
+    __tablename__ = "extra_funnels"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    worker_id: Mapped[int] = mapped_column(ForeignKey("funnels.worker_id", ondelete="CASCADE"), index=True)
+
+
+def worker_funnels(s, worker_id, *, lock=False):
+    first = s.get(Funnel, worker_id, with_for_update=lock)
+    if not first:
+        return []
+    query = select(ExtraFunnel).where(ExtraFunnel.worker_id == worker_id).order_by(ExtraFunnel.id)
+    return [first, *s.scalars(query.with_for_update() if lock else query)]
+
+
+def bot_funnel(s, identity, *, lock=False, refresh=False):
+    """Resolve the exact running bot, never another bot of the same owner."""
+    if not identity:
+        return None
+    root = s.get(Funnel, identity.worker_id, with_for_update=lock, populate_existing=refresh)
+    if not root or root.bot_id == identity.bot_id:
+        return root
+    query = select(ExtraFunnel).where(ExtraFunnel.worker_id == identity.worker_id,
+                                      ExtraFunnel.bot_id == identity.bot_id)
+    if lock:
+        query = query.with_for_update()
+    return s.scalar(query.execution_options(populate_existing=refresh))
 
 
 class FunnelTemplate(Base):
@@ -173,11 +206,11 @@ def cancel_reminders_on_access_loss(_mapper, connection, worker):
     state = inspect(worker).attrs
     changed = state.is_blocked.history.has_changes() or state.is_approved.history.has_changes()
     if changed and (worker.is_blocked or not worker.is_approved) and inspect(connection).has_table("funnel_viewers"):
-        bot = select(Funnel.bot_id).where(Funnel.worker_id == worker.id).scalar_subquery()
-        connection.execute(update(FunnelViewer).where(FunnelViewer.bot_id == bot).values(
+        bots = select(FunnelBot.bot_id).where(FunnelBot.worker_id == worker.id)
+        connection.execute(update(FunnelViewer).where(FunnelViewer.bot_id.in_(bots)).values(
             reminder_at=None, reminder_kind="", reminder_stage=-1, reminder_media_sent=False,
         ))
         if inspect(connection).has_table("funnel_outbox"):
             connection.execute(update(FunnelOutbox).where(
-                FunnelOutbox.bot_id == bot, FunnelOutbox.status.in_(("pending", "claimed", "retry")),
+                FunnelOutbox.bot_id.in_(bots), FunnelOutbox.status.in_(("pending", "claimed", "retry")),
             ).values(status="superseded", retry_at=None))

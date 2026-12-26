@@ -116,12 +116,11 @@ def known_urls(s, worker_id):
         WorkerOfferLink.revoked_at.is_(None),
     ))
     known = {reference_key(link.invite_link) for link, offer in rows if valid_link(link, worker_id, offer)}
-    from funnel_models import Funnel, FunnelBot
-
-    funnel = s.get(Funnel, worker_id)
-    bot = s.get(FunnelBot, funnel.bot_id) if funnel and funnel.bot_id else None
-    if bot and funnel.enabled and bot.status in {"starting", "online", "network"}:
-        known.add(reference_key(f"https://t.me/{bot.username.casefold()}"))
+    from funnel_models import FunnelBot, worker_funnels
+    for funnel in worker_funnels(s, worker_id):
+        bot = s.get(FunnelBot, funnel.bot_id) if funnel.bot_id else None
+        if bot and funnel.enabled and bot.status in {"starting", "online", "network"}:
+            known.add(reference_key(f"https://t.me/{bot.username.casefold()}"))
     return known
 
 
@@ -241,7 +240,7 @@ def remember_reply_offer_url(s, worker_id, current_url):
         row.value = current_url
 
 
-def fallback_offer_url(s, worker_id, slot, preferred=""):
+def fallback_offer_url(s, worker_id, slot, preferred="", *, transition_id=None):
     from offer_tool_links import assigned_link, valid_link
 
     rows = s.execute(select(WorkerOfferLink, Offer).join(Offer, Offer.id == WorkerOfferLink.offer_id).where(
@@ -254,7 +253,7 @@ def fallback_offer_url(s, worker_id, slot, preferred=""):
     offer_ids = {offer.id for _, offer in usable}
     if len(offer_ids) == 1:
         link, offer = usable[0]
-        assigned = assigned_link(s, worker_id, offer, slot)
+        assigned = assigned_link(s, worker_id, offer, slot, transition_id=transition_id)
         return (assigned or link).invite_link
     return ""
 
@@ -395,10 +394,11 @@ def clean_saved_settings(after_id=0, limit=50):
             worker = s.get(Worker, worker_id, with_for_update=True)
             if worker is None:
                 continue
-            funnel = s.get(Funnel, worker_id, with_for_update=True)
+            from funnel_models import worker_funnels
+            funnels = worker_funnels(s, worker_id, lock=True)
             template = s.get(FunnelTemplate, worker_id, with_for_update=True)
-            if funnel:
-                known = known_urls(s, worker_id)
+            known = known_urls(s, worker_id)
+            for funnel in funnels:
                 cleaned = clean_funnel_config(funnel.config or {}, known)
                 if cleaned != funnel.config:
                     cleaned["_external_links_removed_at"] = time.time()

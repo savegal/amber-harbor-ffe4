@@ -6613,8 +6613,15 @@ def _render_offer_links(
         detail_start = len(lines)
         if total_pages > 1:
             lines.extend([f"*Ссылки {start_idx + 1}–{min(end_idx, len(links))} из {len(links)}*", ""])
+        copy_buttons = []
         for idx, link in enumerate(page_links, start=start_idx + 1):
             link_url = (getattr(link, "invite_link", "") or "").strip()
+            if (offer_is_open and not archive_view and 0 < len(link_url) <= 256
+                    and _funnel_ui.valid_link(link, worker.id, ofr)):
+                copy_buttons.append(InlineKeyboardButton(
+                    text="⧉ Скопировать ссылку" if len(page_links) == 1 else f"⧉ №{idx}",
+                    copy_text=CopyTextButton(text=link_url),
+                ))
             link_count = int(counts_by_link.get(link_url, 0))
             link_delta = int(link_deltas.get(link_url, 0))
             amount = (int(earnings_by_link.get(link_url, 0))
@@ -6632,8 +6639,9 @@ def _render_offer_links(
                 show_today=quick_links,
                 today=link_today["links"].get(link_url, 0) if link_today is not None else None))
             lines.append("")
-        if not archive_view:
-            lines.append("Нажми на активную ссылку, чтобы скопировать." if quick_links else "Нажми на ссылку, чтобы скопировать.")
+        if copy_buttons:
+            lines.append("Кнопка ⧉ копирует ссылку с тем же номером." if len(page_links) > 1
+                         else "Нажми ⧉, чтобы скопировать ссылку.")
         if subscriber_basis:
             lines.append("ⓘ По ссылкам — заявки. Оплата за подписчиков считается отдельно.")
         elif not breakdown_is_exact:
@@ -6643,6 +6651,8 @@ def _render_offer_links(
         text = "\n".join(lines)
 
         kb = InlineKeyboardBuilder()
+        if copy_buttons:
+            kb.row(*copy_buttons)
         if total_pages > 1:
             kb.row(*build_pagination_row(
                 page=page,
@@ -6680,12 +6690,12 @@ def _render_offer_links(
                 callback_data=f"offer_request_links:{offer_id}:page:{page}:op:{offer_page}",
             ))
         kb.row(*action_row)
-        if transition_available:
+        if transition_available and offer_is_open:
             kb.row(InlineKeyboardButton(
                 text="≋ Настроить переходник",
                 callback_data=f"transition:menu:{offer_id}:{page}:{offer_page}",
             ))
-        if funnel_available and offer_is_open and current_count > 1:
+        if funnel_available and offer_is_open and current_count > 0:
             kb.row(InlineKeyboardButton(text="◈ Ссылка для воронки", callback_data=f"fb:links:{offer_id}"))
         if _worker_can_enter(worker, "soft"):
             kb.row(InlineKeyboardButton(
@@ -7548,7 +7558,7 @@ _TEAMLEAD_DIRECT_WORKER_CALLBACK_INDEX = {
     "lcap": 2,
 }
 _TEAMLEAD_PAYMENT_CALLBACK_HEADS = frozenset({
-    "pay_approve", "pay_ok", "pay_wallet", "pay_confirm", "pcf",
+    "plk", "plc", "pls", "pay_approve", "pay_ok", "pay_wallet", "pay_confirm", "pcf",
     "pay_reject", "pay_decline", "pay_chat_ping", "pmuc", "pmua", "padc", "pada",
     "adm_payment_detail_reject", "adm_payment_manual_unpay_confirm",
     "adm_payment_manual_unpay_apply", "adm_payment_adjustment_del_confirm",
@@ -7558,6 +7568,7 @@ _TEAMLEAD_LINK_REQUEST_CALLBACK_HEADS = frozenset({
     "link_req_approve", "link_req_reject", "link_req_reject_apply",
 })
 _TEAMLEAD_STATE_WORKER_KEYS = {
+    "payments.manage": "link_worker_id",
     "workers.rates": "worker_rate_wid",
     "workers.limits": "worker_lead_limit_wid",
     "links.manage": "worker_id",
@@ -7819,8 +7830,12 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
     active_offers_count, active_offer_id = _main_menu_offer_state()
     owner_account = is_owner(int(worker.tg_id))
     worker_id = getattr(worker, "id", None)
+    transition_available = reply_available = False
     try:
         with session() as database:
+            if isinstance(worker_id, int):
+                transition_available = _transition_automation_enabled_tx(database)
+                reply_available = _autoresponder.traffer_autoresponder_feature_enabled_tx(database, worker.tg_id)
             funnel_available = _funnel_ui.profile_status(database, worker_id) is not None
     except SQLAlchemyError:
         logging.warning("Could not load funnel access for the main menu", exc_info=True)
@@ -7834,6 +7849,12 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
         if _worker_can_enter(worker, "soft") else
         "Выбери оффер и получи свою ссылку. Здесь можно смотреть результаты и запросить выплату."
     )
+    if active_offers_count == 0:
+        subtitle = "Пока можно проверить настройки, посмотреть начисления и запросить выплату."
+    elif active_offers_count == 1:
+        subtitle = "Открой оффер, получи личную ссылку и выбери, куда её поставить."
+    elif active_offers_count:
+        subtitle = "Для каждого переходника и бота можно выбрать свой оффер и личную ссылку."
     lines = [f"*{BTN_HUB_OFFERS}*", "", subtitle]
     rich_parts = [f"<h2>{html.escape(BTN_HUB_OFFERS)}</h2>", f"<p>{html.escape(subtitle)}</p>"]
     summary_rows: list[list[str]] = []
@@ -7943,6 +7964,9 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
         show_request_waves=owner_account,
         show_soft=_worker_can_enter(worker, "soft"),
         show_funnel=funnel_available,
+        show_transition=transition_available,
+        show_reply=reply_available,
+        show_links=True,
         admin_label=(
             None
             if owner_account
@@ -9274,7 +9298,9 @@ async def _deliver_worker_notification(
                 s.commit()
                 return False
             if category_parts[0] == "funnel_invalid" and len(category_parts) == 3:
-                funnel = s.get(Funnel, notification.worker_id)
+                from funnel_models import worker_funnels
+                funnel = next((item for item in worker_funnels(s, notification.worker_id)
+                               if str(item.bot_id) == category_parts[1]), None)
                 identity = s.get(FunnelBot, funnel.bot_id) if funnel and funnel.bot_id else None
                 if (not identity or identity.status != "invalid"
                         or (str(identity.bot_id), str(funnel.generation)) != tuple(category_parts[1:])):
@@ -9282,21 +9308,23 @@ async def _deliver_worker_notification(
                     s.commit()
                     return False
                 reply_markup = reply_markup or InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text="↻ Заменить токен бота", callback_data="fb:notice", style="primary")
+                    InlineKeyboardButton(text="↻ Заменить токен бота", callback_data=f"fb:notice:b:{identity.bot_id}", style="primary")
                 ]])
-            if category_name == "funnel_link_required":
-                funnel = s.get(Funnel, notification.worker_id)
+            if category_parts[0] == "funnel_link_required":
+                from funnel_models import worker_funnels
+                funnel = next((item for item in worker_funnels(s, notification.worker_id)
+                               if item.bot_id and (len(category_parts) == 1 or str(item.bot_id) == category_parts[1])), None)
                 if not funnel or funnel.route_status not in {"offer", "link"}:
                     notification.status = "superseded"
                     s.commit()
                     return False
                 reply_markup = reply_markup or InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text="Открыть бота-воронку", callback_data="fb:home")
+                    InlineKeyboardButton(text="Открыть бота-воронку", callback_data=f"fb:home:b:{funnel.bot_id}")
                 ]])
             if category_parts[0] == "transition_select_offer":
                 from transition_runtime import transition_choice_tx
 
-                channel = transition_choice_tx(s, notification.worker_id)
+                channel = transition_choice_tx(s, notification.worker_id, int(category_parts[1]))
                 worker = s.get(Worker, notification.worker_id)
                 if not channel or list(map(str, (channel.id, channel.version))) != category_parts[1:]:
                     notification.status = "superseded"
@@ -10025,6 +10053,8 @@ def _queue_worker_payment_paid_tx(s, payment_id: int) -> int | None:
         return None
     amount_cents = int(payment.amount_uah or 0)
     if amount_cents <= 0:
+        return None
+    if payment.payout_network == "link":
         return None
     projects_line = _payment_projects_line_tx(s, int(payment_id))
     return _queue_worker_notification_id_tx(
@@ -13814,8 +13844,19 @@ async def cb_offers(c: CallbackQuery, state: FSMContext | None = None):
 
     from db import async_session
     async with async_session() as s:
-        result = await s.execute(select(Offer).where(Offer.is_open==True).order_by(Offer.start_at.desc()))
-        offers = result.scalars().all()
+        per_page = 6
+        count = await s.scalar(select(func.count(Offer.id)).where(Offer.is_open.is_(True)))
+        total_pages = max(1, (count + per_page - 1) // per_page)
+        page = max(0, min(page, total_pages - 1))
+        offers = (await s.scalars(select(Offer).where(Offer.is_open.is_(True))
+                  .order_by(Offer.start_at.desc(), Offer.id.desc()).offset(page * per_page).limit(per_page))).all()
+        from offer_tool_links import valid_link
+        by_id = {o.id: o for o in offers}
+        links = await s.scalars(select(WorkerOfferLink).where(
+            WorkerOfferLink.worker_id == w.id, WorkerOfferLink.is_active.is_(True),
+            WorkerOfferLink.revoked_at.is_(None), WorkerOfferLink.offer_id.in_(list(by_id)),
+        ))
+        linked = {row.offer_id for row in links if valid_link(row, w.id, by_id[row.offer_id])}
         subscriber_rate_cents = (
             await s.scalar(
                 select(WorkerUnitRate.rate_cents)
@@ -13840,16 +13881,16 @@ async def cb_offers(c: CallbackQuery, state: FSMContext | None = None):
         )
         return await c.answer("Данные обновлены" if refresh_requested else None)
     
-    per_page = 6
-    total_pages = max((len(offers) + per_page - 1) // per_page, 1)
-    page = max(0, min(int(page or 0), total_pages - 1))
     kb = InlineKeyboardBuilder()
-    for ofr in offers[page * per_page:(page + 1) * per_page]:
+    for ofr in offers:
+        rate = _worker_offer_display_price(
+            w, ofr, owner_view=getattr(c.message.chat, "type", "private") == "private",
+            subscriber_rate_cents=subscriber_rate_cents,
+        )
+        unit = "подписчик" if _billing_basis_of(ofr) == BILLING_SUBSCRIBER else "заявка"
+        label = _worker_offer_stats_title(ofr.title, limit=30)
         kb.row(InlineKeyboardButton(
-            text=_telegram_button_text(
-            f"▣ {ofr.title} • {_worker_offer_display_price(w, ofr, owner_view=getattr(c.message.chat, 'type', 'private') == 'private', subscriber_rate_cents=subscriber_rate_cents)} / "
-            f"{'подписчик' if _billing_basis_of(ofr) == BILLING_SUBSCRIBER else 'заявка'}"
-            ),
+            text=_telegram_button_text(f"{'✓' if ofr.id in linked else '▣'} {label} • {rate} / {unit}"),
             callback_data=f"offer_open:{ofr.id}:page:{page}",
         ))
     if total_pages > 1:
@@ -13877,8 +13918,9 @@ async def cb_offers(c: CallbackQuery, state: FSMContext | None = None):
         bot,
         w,
         "▣ *Открытые офферы*\n\n"
-        f"Доступно: *{fmt_count(len(offers))}*\n"
+        f"Доступно: *{fmt_count(count)}*\n"
         + (f"Страница *{page + 1} из {total_pages}*\n\n" if total_pages > 1 else "\n")
+        + ("✓ — у тебя уже есть ссылка.\n" if linked else "")
         + "Выбери оффер, чтобы посмотреть условия и получить ссылку.",
         kb.as_markup(),
         parse_mode="Markdown",
@@ -14489,16 +14531,23 @@ async def cb_offer_take(c: CallbackQuery, state: FSMContext | None = None):
     # Безопасность: экранируем название оффера
     title_escaped = _md_escape(ofr_title)
     link_kb = InlineKeyboardBuilder()
+    if 0 < len(invite) <= 256:
+        link_kb.row(InlineKeyboardButton(text="⧉ Скопировать ссылку", copy_text=CopyTextButton(text=invite)))
     if _transition_automation_enabled():
-        link_kb.button(text="≋ Настроить переходник", callback_data="transition:menu")
+        link_kb.button(text="≋ Настроить переходник", callback_data="transition:menu:traffic")
+    with session() as s:
+        if _funnel_ui.profile_status(s, w.id) is not None:
+            link_kb.button(text="◈ Ссылка для воронки", callback_data=f"fb:links:{offer_id}")
+        if _autoresponder.traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
+            link_kb.button(text="◎ Автоответчик", callback_data="ar:home")
     link_kb.button(text="‹ К офферу", callback_data=f"offer_open:{offer_id}")
     link_kb.adjust(1)
     await edit_panel(
         bot,
         w,
         f"→ Твоя ссылка для *{title_escaped}*:\n`{invite}`\n\n"
-        "Если используешь переходник в Telegram-канале, добавь эту ссылку "
-        "в публикацию и настрой автозамену.",
+        "Нажми на ссылку, чтобы скопировать. Добавь её в пост переходника, "
+        "выбери для бота-воронки или поставь в кнопку автоответчика.",
         link_kb.as_markup(),
         parse_mode="Markdown",
         message=c.message,
@@ -16315,6 +16364,221 @@ async def cb_history_ops_info(c: CallbackQuery):
     await c.answer()
 
 # PAYOUT FLOW
+class PaymentLinkForm(StatesGroup):
+    waiting = State()
+    preview = State()
+
+
+def _payout_url(value):
+    from urllib.parse import urlsplit
+
+    url = str(value or "").strip()
+    if not url.isascii() or len(url) > 1500 or re.search(r'[\x00-\x20\x7f\\<>"\x60]', url):
+        return None
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        if parsed.scheme != "https" or parsed.netloc.lower() != host or not parsed.path.strip("/"):
+            return None
+        if "." not in host or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                                  for label in host.split(".")) or host.split(".")[-1].isdigit():
+            return None
+    except ValueError:
+        return None
+    return url
+
+
+def _link_payment_tx(s, pay_id, actor, *, lock=False):
+    pay = s.get(Payment, pay_id)
+    if not pay or pay.status != "pending" or pay.amount_uah <= 0:
+        raise ValueError("Чек уже обработан или перевод не требуется.")
+    if lock:
+        _acquire_worker_financial_lock_tx(s, worker_id=pay.worker_id, offer_ids=())
+        _acquire_worker_financial_lock_tx(s, worker_id=pay.worker_id, offer_ids=_payment_offer_ids_tx(s, pay_id))
+        s.refresh(pay, with_for_update=True)
+        if pay.status != "pending" or pay.amount_uah <= 0:
+            raise ValueError("Чек уже обработан или изменился.")
+    worker = s.get(Worker, pay.worker_id)
+    if (not worker or worker.tg_id <= 0 or _teamlead_self_management_denied(actor, worker)
+            or not has_permission(actor, "payments.manage")):
+        raise ValueError("Нет доступа к выплате.")
+    _assert_payment_subscriber_finals_payable_tx(s, pay_id)
+    _assert_payment_accounting_total(s, pay_id)
+    return pay, worker
+
+
+def _link_payment_snapshot(s, pay, worker, url):
+    return _confirmation_hash([_payment_confirmation_fingerprint(s, pay.id), worker.tg_id, url])
+
+
+def _link_payment_target(pay, worker):
+    name = html.escape(_get_worker_telegram_name(worker))
+    return (f"≡ Чек <b>#{pay.id}</b> · <b>{_fmt_money_cents(pay.amount_uah)} ₽</b>\n"
+            f"◎ {name} · <code>{worker.tg_id}</code>")
+
+
+def _link_payment_controls(pay_id, back, *, token=None):
+    rows = []
+    if token:
+        rows.append([InlineKeyboardButton(text="✓ Отправить и отметить оплаченным",
+                                          callback_data=f"pls:{pay_id}:{token}", style="success")])
+        rows.append([InlineKeyboardButton(text="↻ Изменить ссылку",
+                                          callback_data=f"plk:{pay_id}{_admin_payment_context_suffix(back)}")])
+    rows.append([InlineKeyboardButton(text="× Отменить", callback_data=f"plc:{pay_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data.regexp(r"^pl[ck]:\d+(?::.*)?$"))
+async def payment_link_start(c: CallbackQuery, state: FSMContext):
+    from db import PaymentLinkDelivery
+
+    if not c.message or c.message.chat.type != "private" or not has_permission(c.from_user.id, "payments.manage"):
+        return await c.answer("Открой чек в личном чате администратора.", show_alert=True)
+    pay_id = parse_callback_int(c.data, 1)
+    back = _admin_payment_detail_callback(pay_id, c.data)
+    if c.data.startswith("plc:"):
+        data = await state.get_data()
+        if data.get("link_payment_id") == pay_id:
+            back = data["link_back"]
+            await state.clear()
+        return await adm_payment_detail(c.model_copy(update={"data": back}))
+    try:
+        with session() as s:
+            pay, worker = _link_payment_tx(s, pay_id, c.from_user.id)
+            if s.get(PaymentLinkDelivery, pay_id):
+                raise ValueError("Ссылка уже отправлялась. Сначала проверь доставку у траффера.")
+            target = _link_payment_target(pay, worker)
+    except ValueError as exc:
+        return await c.answer(str(exc)[:190], show_alert=True)
+    await state.clear()
+    await state.set_state(PaymentLinkForm.waiting)
+    await state.update_data(link_payment_id=pay_id, link_worker_id=worker.id, link_back=back)
+    admin = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
+    await edit_panel(c.bot, admin, f"<b>↗ Выплата по ссылке</b>\n\n{target}\n\n"
+                     "Пришли одну HTTPS-ссылку на чек. Перед отправкой проверь получателя и сумму.",
+                     _link_payment_controls(pay_id, back), parse_mode="HTML", message=c.message)
+    await c.answer()
+
+
+@dp.message(PaymentLinkForm.waiting, F.chat.type == "private")
+async def payment_link_preview(m: Message, state: FSMContext):
+    from aiogram.exceptions import TelegramAPIError
+    from aiogram.types import LinkPreviewOptions
+
+    data = await state.get_data()
+    pay_id = data.get("link_payment_id")
+    url = _payout_url(m.text)
+    if not url:
+        return await m.answer("Пришли одну ссылку, которая начинается с https://, без дополнительного текста.")
+    try:
+        await m.delete()
+    except TelegramAPIError:
+        pass
+    try:
+        with session() as s, s.begin():
+            pay, worker = _link_payment_tx(s, pay_id, m.from_user.id)
+            token = _issue_admin_action_confirmation_tx(
+                s, action_kind="payment_send_link", admin_tg_id=m.from_user.id,
+                subject_key=f"payment:{pay_id}", snapshot_hash=_link_payment_snapshot(s, pay, worker, url),
+            )
+            target = _link_payment_target(pay, worker)
+    except ValueError as exc:
+        await state.clear()
+        return await m.answer(str(exc), parse_mode=None)
+    await state.update_data(link_url=url, link_token=token)
+    await state.set_state(PaymentLinkForm.preview)
+    await m.answer(f"<b>↗ Предпросмотр выплаты</b>\n\n{target}\n\n<code>{html.escape(url)}</code>\n\n"
+                   "Проверь сумму внутри чека вручную. После отправки ссылки трафферу бот отметит выплату.",
+                   reply_markup=_link_payment_controls(pay_id, data["link_back"], token=token), parse_mode="HTML",
+                   link_preview_options=LinkPreviewOptions(is_disabled=True), protect_content=True)
+
+
+def _link_delivery_busy(s, pay_id):
+    from db import PaymentLinkDelivery
+    delivery = s.get(PaymentLinkDelivery, pay_id)
+    return (delivery is not None and delivery.status == "sending"
+            and _confirmation_dt_utc(delivery.created_at) > datetime.now(timezone.utc) - timedelta(minutes=2))
+
+
+@dp.callback_query(F.data.regexp(r"^pls:\d+:[\w-]+$"))
+async def payment_link_send(c: CallbackQuery, state: FSMContext):
+    from db import PaymentLinkDelivery
+
+    _, raw_id, token = c.data.split(":")
+    pay_id = int(raw_id)
+    data = await state.get_data()
+    url = _payout_url(data.get("link_url"))
+    if (not c.message or c.message.chat.type != "private" or not url
+            or data.get("link_payment_id") != pay_id or data.get("link_token") != token
+            or not has_permission(c.from_user.id, "payments.manage")):
+        return await c.answer("Предпросмотр устарел. Открой чек заново.", show_alert=True)
+    lock = await _get_payout_submit_lock(data["link_worker_id"])
+    if lock.locked():
+        return await c.answer("Выплата уже обрабатывается.", show_alert=True)
+    async with lock:
+        # Commit the one-use claim before contacting Telegram. No database lock
+        # spans network I/O, and a crash cannot silently resend a bearer URL.
+        try:
+            with session() as s, safe_begin(s):
+                pay, worker = _link_payment_tx(s, pay_id, c.from_user.id, lock=True)
+                if s.get(PaymentLinkDelivery, pay_id):
+                    raise ValueError("Ссылка уже отправлялась. Проверь доставку.")
+                snapshot = _link_payment_snapshot(s, pay, worker, url)
+                valid, error, _ = _validate_admin_action_confirmation_tx(
+                    s, token=token, action_kind="payment_send_link", admin_tg_id=c.from_user.id,
+                    subject_key=f"payment:{pay_id}", current_snapshot_hash=snapshot,
+                )
+                if not valid:
+                    raise ValueError(error)
+                s.add(PaymentLinkDelivery(payment_id=pay_id, admin_id=c.from_user.id, status="sending",
+                                          url_hash=_confirmation_hash(url)))
+                recipient, amount = worker.tg_id, pay.amount_uah
+        except ValueError as exc:
+            return await c.answer(str(exc)[:190], show_alert=True)
+        except IntegrityError:
+            return await c.answer("Эта ссылка или чек уже использованы.", show_alert=True)
+        try:
+            sent = await c.bot.send_message(
+                chat_id=recipient, text=f"✓ <b>Выплата по чеку #{pay_id}</b>\n\n"
+                f"₽ Сумма · <b>{_fmt_money_cents(amount)} ₽</b>\nОткрой чек по кнопке ниже.",
+                parse_mode="HTML", protect_content=True, request_timeout=10,
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="↗ Получить выплату", url=url, style="success")]]),
+            )
+        except (TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter):
+            with session() as s, s.begin():
+                s.delete(s.get(PaymentLinkDelivery, pay_id))
+            return await c.answer("Telegram отклонил отправку. Чек не оплачен. Проверь ссылку и доступ к чату.",
+                                  show_alert=True)
+        except Exception:
+            with session() as s, s.begin():
+                s.get(PaymentLinkDelivery, pay_id).status = "unknown"
+            await state.clear()
+            return await c.answer("Доставка не подтверждена. Чек не закрыт. Сверь получение с траффером до оплаты.",
+                                  show_alert=True)
+        try:
+            with session() as s, safe_begin(s):
+                pay, worker = _link_payment_tx(s, pay_id, c.from_user.id, lock=True)
+                if _link_payment_snapshot(s, pay, worker, url) != snapshot:
+                    raise ValueError("Чек изменился во время отправки.")
+                record = s.get(PaymentLinkDelivery, pay_id)
+                record.status, record.message_id = "sent", sent.message_id
+                pay.status, pay.processed_at = "paid", datetime.now(timezone.utc)
+                pay.admin_id, pay.payout_network, pay.usdt_trc20 = c.from_user.id, "link", ""
+                add_admin_audit_tx(s, c.from_user, category="payments", action_key="payment_marked_paid",
+                                   summary=f"Отправил выплату по ссылке · чек #{pay_id}",
+                                   target_type="Чек", target_id=pay_id, target_label=f"Чек #{pay_id}",
+                                   details={"status": "Оплачено по ссылке", "amount": f"{_fmt_money_cents(amount)} ₽"})
+        except Exception:
+            await state.clear()
+            return await c.answer("Ссылка отправлена, но запись оплаты не подтверждена. Сверь чек вручную. Повтор заблокирован.",
+                                  show_alert=True)
+    await state.clear()
+    _invalidate_admin_analytics_cache()
+    await c.answer("✓ Ссылка отправлена. Чек оплачен.")
+    await adm_payment_detail(c.model_copy(update={"data": data["link_back"]}), answer_callback=False)
+
+
 class PayForm(StatesGroup):
     selecting = State(); network = State(); confirm = State(); usdt = State(); preview = State()
 
@@ -16704,7 +16968,7 @@ def _normalize_wallet_snapshot(raw_wallets: object) -> list[dict[str, str]]:
 
 def _payment_wallet_options(payment: Payment) -> list[dict[str, str]]:
     """Read immutable wallets from a payment, with a safe legacy fallback."""
-    if str(payment.status or "") == "paid" and str(payment.payout_network or "") == PAYMENT_EXTERNAL_NETWORK:
+    if str(payment.status or "") == "paid" and str(payment.payout_network or "") in {PAYMENT_EXTERNAL_NETWORK, "link"}:
         return []
     try:
         parsed = json.loads(str(getattr(payment, "wallets_snapshot", "") or "[]"))
@@ -16719,6 +16983,8 @@ def _payment_wallet_options(payment: Payment) -> list[dict[str, str]]:
 
 
 def _payment_wallet_lines(payment: Payment) -> list[str]:
+    if payment.status == "paid" and payment.payout_network == "link":
+        return ["· Оплачено по ссылке. Чек отправлен трафферу в личный чат."]
     wallets = _payment_wallet_options(payment)
     if not wallets:
         if payment.status == "paid" and int(payment.amount_uah or 0) == 0:
@@ -16727,7 +16993,7 @@ def _payment_wallet_lines(payment: Payment) -> list[str]:
             return ["· Оплачено другим способом · в личке."
                     if payment.payout_network == PAYMENT_EXTERNAL_NETWORK else
                     "· Способ оплаты не сохранён; детали уточните в личке."]
-        return ["· Способ оплаты и реквизиты согласуются с траффером в личке."]
+        return ["· Можно отправить ссылку на выплату или согласовать другой способ в личке."]
     return [
         f"• {usdt_network_label(item['network'])}: `{item['address'].replace('`', '\\`')}`"
         for item in wallets
@@ -18790,9 +19056,9 @@ def _render_payout_preview(
         ]
     wallet_title = "*Реквизиты для выплаты*" if wallet_lines else "*Оплата в личке*"
     if not wallet_lines:
-        wallet_lines = ["Способ оплаты и реквизиты согласуй с администратором в личке."]
+        wallet_lines = ["Администратор может прислать ссылку на выплату в этот чат или согласовать другой способ в личке."]
     wallet_note = (
-        "Администратор выберет один из этих кошельков перед переводом."
+        "Администратор выберет кошелёк для перевода или пришлёт ссылку на выплату в этот чат."
         if wallets else ""
     )
     totals = [
@@ -19222,10 +19488,10 @@ async def payout_send(c: CallbackQuery, state: FSMContext):
                         _admin_payout_notice_from_preview(text, pay_id, worker_name, worker_username=username or ""),
                         category=f"direct:payout:{pay_id}",
                         parse_mode="Markdown",
-                        reply_markup=kb_payment_actions(pay_id, w.tg_id, worker_username=username),
+                        reply_markup=kb_payment_actions(pay_id, w.tg_id, worker_username=username, allow_link=total_cents > 0),
                         fallback_reply_markup=(
                             None if _normalize_tg_username(username)
-                            else kb_payment_actions(pay_id, w.tg_id, force_chat_fallback=True)
+                            else kb_payment_actions(pay_id, w.tg_id, force_chat_fallback=True, allow_link=total_cents > 0)
                         ),
                     )
         except ValueError as e:
@@ -19462,6 +19728,8 @@ async def cb_pay_ok(c: CallbackQuery):
                         worker_id=int(worker_id),
                         offer_ids=payment_offer_ids,
                     )
+                    if _link_delivery_busy(s, pay_id):
+                        return await c.answer("Выплата по ссылке уже отправляется.", show_alert=True)
                     pay_refreshed = s.get(Payment, pay_id)
                     if not pay_refreshed:
                         early_answer = ("× Чек не найден", True)
@@ -19491,7 +19759,7 @@ async def cb_pay_ok(c: CallbackQuery):
                             legacy_wallets = _payment_wallet_options(pay_refreshed)
                             selected_wallet = legacy_wallets[0] if len(legacy_wallets) == 1 else None
                         if selected_wallet is None:
-                            early_answer = ("! Сначала выбери реквизиты для переводу.", True)
+                            early_answer = ("! Сначала выбери реквизиты для перевода.", True)
                         valid_confirmation, confirmation_error, confirmation_context = (
                             _validate_admin_action_confirmation_tx(
                                 s,
@@ -19539,7 +19807,7 @@ async def cb_pay_ok(c: CallbackQuery):
                             if (res.rowcount or 0) == 0:
                                 status_now = s.scalar(select(Payment.status).where(Payment.id == pay_id))
                                 if status_now == "paid":
-                                    early_answer = ("ⓘ Чек уже оплаченный", True)
+                                    early_answer = ("ⓘ Чек уже оплачен", True)
                                 elif status_now == "declined":
                                     early_answer = ("× Чек отклонён. Создай новый чек.", True)
                                 else:
@@ -19552,7 +19820,7 @@ async def cb_pay_ok(c: CallbackQuery):
                                     c.from_user,
                                     category="payments",
                                     action_key="payment_marked_paid",
-                                    summary=f"Отметил чек #{pay_id} как оплачений",
+                                    summary=f"Отметил чек #{pay_id} как оплаченный",
                                     target_type="Чек",
                                     target_id=int(pay_id),
                                     target_label=f"Чек #{pay_id}",
@@ -19584,7 +19852,7 @@ async def cb_pay_ok(c: CallbackQuery):
         'bot': c.bot
     })()
     await adm_payment_detail(new_cb)
-    await c.answer("✓ Чек отмечено как оплаченный", show_alert=True)
+    await c.answer("✓ Чек отмечен как оплаченный", show_alert=True)
 
 def _release_declined_payment_resources_tx(s, payment_id: int) -> None:
     """Return only this declined check's claims, adjustments and deductions to the unpaid pool."""
@@ -19693,6 +19961,8 @@ async def cb_pay_decline(c: CallbackQuery, state: FSMContext | None = None):
                         worker_id=int(worker_id),
                         offer_ids=payment_offer_ids,
                     )
+                    if _link_delivery_busy(s, pay_id):
+                        return await c.answer("Выплата по ссылке уже отправляется.", show_alert=True)
                     pay_refreshed = s.get(Payment, pay_id)
                     if not pay_refreshed:
                         early_answer = ("× Чек не найден", True)
@@ -22819,7 +23089,7 @@ async def adm_payments(c: CallbackQuery):
 @dp.callback_query(F.data.startswith("pmuc:"))
 @dp.callback_query(F.data.startswith("adm_payment_detail_reject:"))
 @dp.callback_query(F.data.startswith("adm_payment_detail:"))
-async def adm_payment_detail(c: CallbackQuery):
+async def adm_payment_detail(c: CallbackQuery, *, answer_callback=True):
     """Показывает детальную информацию о чеке."""
     if not is_admin(c.from_user.id):
         return await c.answer("× Нет доступа", show_alert=True)
@@ -22836,8 +23106,8 @@ async def adm_payment_detail(c: CallbackQuery):
     list_callback = _admin_payment_list_callback_from_context(c.data)
     context_suffix = _admin_payment_context_suffix(c.data)
     can_manage_payment = has_permission(c.from_user.id, "payments.manage")
-    
-    await c.answer()
+    if answer_callback:
+        await c.answer()
     
     from sqlalchemy import select, func
     from utils import fmt_dt_short
@@ -22968,7 +23238,11 @@ async def adm_payment_detail(c: CallbackQuery):
         amount_text = _fmt_money_cents(int(pay.amount_uah or 0))
         created_date = fmt_dt_short(pay.created_at) if pay.created_at else "—"
         processed_date = fmt_dt_short(pay.processed_at) if pay.processed_at else "—"
+        from db import PaymentLinkDelivery
         wallet_lines = _payment_wallet_lines(pay)
+        link_attempt = s.get(PaymentLinkDelivery, payment_id)
+        if pay.status == "pending" and link_attempt:
+            wallet_lines.append("! Ссылка отправлялась. Сверь доставку с траффером до ручной отметки оплаты.")
         items_total_cents = sum(int(item.subtotal_uah or 0) for item in items)
         detached_adjustment_delta_cents = 0
         if pay.status == "declined" and not payment_adjustments:
@@ -23201,6 +23475,9 @@ async def adm_payment_detail(c: CallbackQuery):
                         InlineKeyboardButton(text="₽ Отметить оплаченным", callback_data=f"pay_approve:{payment_id}{context_suffix}"),
                         InlineKeyboardButton(text="× Отклонить", callback_data=f"adm_payment_detail_reject:{payment_id}{context_suffix}"),
                     )
+                    if can_manage_payment and pay.amount_uah > 0 and not link_attempt:
+                        kb.row(InlineKeyboardButton(text="↗ Отправить ссылку",
+                                                    callback_data=f"plk:{payment_id}{context_suffix}"))
             elif is_manual_admin_paid and can_manage_payment:
                 if confirm_manual_unpay:
                     kb.row(
@@ -25332,17 +25609,18 @@ def _prepare_offer_activation_tx(
         if deliverable_workers
         else []
     )
-    transitions_by_worker = {
-        int(transition.worker_id): transition
-        for transition in transition_rows
-    }
+    transitions_by_worker = {}
+    for item in transition_rows:
+        transitions_by_worker.setdefault(item.worker_id, []).append(item)
     for announcement_worker in deliverable_workers:
         worker_rate = price_from_cents(
             _worker_offer_rate_cents(announcement_worker, ofr)
         )
         billing_basis = _billing_basis_of(ofr)
         rate_unit = "подписчика" if billing_basis == BILLING_SUBSCRIBER else "заявку"
-        transition = transitions_by_worker.get(int(announcement_worker.id))
+        channels = transitions_by_worker.get(int(announcement_worker.id), [])
+        # A single-channel notice must never imply that every post was updated.
+        transition = channels[0] if len(channels) == 1 else None
         waiting_for_transition = bool(
             transition is not None
             and not transition.binding_pending
@@ -25364,6 +25642,8 @@ def _prepare_offer_activation_tx(
                 f"1) Открой *Офферы* → выбери *{title_md}*\n"
                 "2) Нажми *Ссылка* → *Получить ссылку*"
             )
+            if len(channels) > 1:
+                message_text += "\n\nВ «Переходниках» проверь, какой оффер выбран для каждого канала."
         else:
             parse_mode = None
             if waiting_for_transition:
@@ -25629,11 +25909,11 @@ async def _show_multiple_offer_transition_warning(c: CallbackQuery, state: FSMCo
     kb.adjust(1)
     await c.message.edit_text(
         "· *Активный оффер уже есть*\n\n"
-        f"Сейчас открыт: *{names}*.\n\n"
+        f"Уже в работе: *{names}*.\n\n"
         "Рекомендуемый вариант — поставить новый оффер в очередь. Через *15 секунд* "
         "после ручной или автоматической остановки текущего оффера бот откроет следующий, "
-        "запустит автозамену в переходниках и только затем доставить трафферам итог замены.\n\n"
-        "Если открыть оффер сейчас, действующие ссылки остальных офферов продолжат работать.",
+        "запустит автозамену в переходниках и сообщит трафферам результат.\n\n"
+        "При параллельном запуске действующие ссылки сохранятся. Каждый переходник и бот можно направить на свой оффер.",
         reply_markup=kb.as_markup(),
         parse_mode="Markdown",
     )
@@ -31121,6 +31401,8 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         else f"*{fmt_count(int(subscriber_limit))}* на каждый проект"
     )
     with session() as s:
+        transition_count = s.scalar(select(func.count(TransitionChannel.id)).where(
+            TransitionChannel.worker_id == wid))
         transition_row = s.scalar(
             select(TransitionChannel)
             .where(TransitionChannel.worker_id == int(wid))
@@ -31138,7 +31420,9 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
             if transition_row is not None
             else None
         )
-    if transition_summary and can_view("transitions.view"):
+    if transition_count > 1 and can_view("transitions.view"):
+        transition_profile_line = f"Переходники: *{transition_count}*\n"
+    elif transition_summary and can_view("transitions.view"):
         transition_name = (
             transition_summary.get("channel_username")
             or transition_summary.get("channel_title")
@@ -31340,13 +31624,12 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         callback_data=refresh_callback,
     )
     if transition_summary and can_view("transitions.view"):
-        kb.button(
-            text="→ Переходник",
-            callback_data=(
-                f"adm_transition:{int(transition_summary['id'])}:worker:{int(wid)}:"
-                f"page:{int(source_page or 0)}"
-            ),
-        )
+        with session() as s:
+            for row in s.scalars(select(TransitionChannel).where(TransitionChannel.worker_id == wid)
+                                 .order_by(TransitionChannel.id).limit(8)):
+                label = str(row.channel_username or row.channel_title or row.channel_id)[:32]
+                kb.button(text="→ Переходник" if transition_count == 1 else f"→ {label}",
+                          callback_data=f"adm_transition:{row.id}:worker:{wid}:page:{int(source_page or 0)}")
     kb.button(
         text="← К команде" if team_page is not None else "← К списку",
         callback_data=back_callback,
@@ -33804,7 +34087,11 @@ async def adm_worker_profile(c: CallbackQuery):
             )
             if can_view_transition else None
         )
-        if transition is not None:
+        total_channels = s.scalar(select(func.count(TransitionChannel.id)).where(
+            TransitionChannel.worker_id == w.id)) if transition else 0
+        if total_channels > 1:
+            transition_line = f"Переходники: *{total_channels}*\n"
+        elif transition is not None:
             transition_name = transition.channel_username or transition.channel_title or transition.channel_id
             transition_line = (
                 f"Переходник: *{_md_escape(str(transition_name))}*\n"
@@ -33873,7 +34160,11 @@ async def adm_worker_profile_by_tg(c: CallbackQuery):
             )
             if can_view_transition else None
         )
-        if transition is not None:
+        total_channels = s.scalar(select(func.count(TransitionChannel.id)).where(
+            TransitionChannel.worker_id == w.id)) if transition else 0
+        if total_channels > 1:
+            transition_line = f"Переходники: *{total_channels}*\n"
+        elif transition is not None:
             transition_name = transition.channel_username or transition.channel_title or transition.channel_id
             transition_line = (
                 f"Переходник: *{_md_escape(str(transition_name))}*\n"
@@ -37407,12 +37698,8 @@ async def adm_block_confirm(c: CallbackQuery):
                     reason="Worker access was blocked by an administrator.",
                 )
                 revocation_plans = _queue_worker_invite_link_revocations_tx(s, int(wid))
-                transition = s.scalar(
-                    select(TransitionChannel)
-                    .where(TransitionChannel.worker_id == int(wid))
-                    .limit(1)
-                )
-                if transition is not None:
+                for transition in s.scalars(select(TransitionChannel).where(
+                        TransitionChannel.worker_id == int(wid)).with_for_update()):
                     transition.auto_replace_enabled = False
                     transition.disabled_reason = "worker_inactive"
                     transition.version = int(transition.version or 0) + 1
@@ -41046,39 +41333,37 @@ async def _transition_job_dispatcher() -> None:
                 deliver_worker_notification=_deliver_worker_notification,
                 limit=int(CFG.TRANSITION_JOB_BATCH_SIZE),
             )
-            if processed <= 0:
-                now_mono = monotonic()
-                if now_mono - last_health_scan_at >= _TRANSITION_HEALTH_SCAN_POLL_SECONDS:
-                    expired = [
-                        transition_id
-                        for transition_id, retry_at in _TRANSITION_ACCESS_RETRY_NOT_BEFORE.items()
-                        if retry_at <= now_mono
-                    ]
-                    for transition_id in expired:
-                        _TRANSITION_ACCESS_RETRY_NOT_BEFORE.pop(transition_id, None)
-                    due_transition_id = await asyncio.to_thread(
-                        _due_transition_access_check_id,
-                        excluded_ids=tuple(_TRANSITION_ACCESS_RETRY_NOT_BEFORE),
+            # Busy replacement queues must not starve periodic access checks.
+            now_mono = monotonic()
+            if now_mono - last_health_scan_at >= _TRANSITION_HEALTH_SCAN_POLL_SECONDS:
+                expired = [
+                    transition_id
+                    for transition_id, retry_at in _TRANSITION_ACCESS_RETRY_NOT_BEFORE.items()
+                    if retry_at <= now_mono
+                ]
+                for transition_id in expired:
+                    _TRANSITION_ACCESS_RETRY_NOT_BEFORE.pop(transition_id, None)
+                due_transition_id = await asyncio.to_thread(
+                    _due_transition_access_check_id,
+                    excluded_ids=tuple(_TRANSITION_ACCESS_RETRY_NOT_BEFORE),
+                )
+                last_health_scan_at = now_mono
+                if due_transition_id is not None:
+                    _ok, confirmed, _message = await _refresh_transition_access(
+                        bot,
+                        int(due_transition_id),
+                        telegram_priority=BACKGROUND_TELEGRAM_PRIORITY,
                     )
-                    last_health_scan_at = now_mono
-                    if due_transition_id is not None:
-                        _ok, confirmed, _message = await _refresh_transition_access(
-                            bot,
-                            int(due_transition_id),
-                            telegram_priority=BACKGROUND_TELEGRAM_PRIORITY,
+                    if confirmed:
+                        _TRANSITION_ACCESS_RETRY_NOT_BEFORE.pop(
+                            int(due_transition_id), None
                         )
-                        if confirmed:
-                            _TRANSITION_ACCESS_RETRY_NOT_BEFORE.pop(
-                                int(due_transition_id), None
-                            )
-                        else:
-                            _TRANSITION_ACCESS_RETRY_NOT_BEFORE[int(due_transition_id)] = (
-                                monotonic()
-                                + int(CFG.TRANSITION_ACCESS_RETRY_MINUTES) * 60
-                            )
-                await asyncio.sleep(1.0)
-            else:
-                await asyncio.sleep(0)
+                    else:
+                        _TRANSITION_ACCESS_RETRY_NOT_BEFORE[int(due_transition_id)] = (
+                            monotonic()
+                            + int(CFG.TRANSITION_ACCESS_RETRY_MINUTES) * 60
+                        )
+            await asyncio.sleep(1.0 if processed <= 0 else 0)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -45746,12 +46031,12 @@ def _transition_action_hint(summary: dict) -> str:
             "которую бот должен обновлять. Одинаковые повторные попытки одной ссылки разрешены."
         ),
         "missing": (
-            "Привязанная публикация удалена или недоступна. Нажми «Заменить привязанную публикацию» "
+            "Привязанная публикация удалена или недоступна. Нажми «Заменить публикацию» "
             "и подключи актуальную публикацию."
         ),
         "content_error": (
             "Telegram не смог безопасно сохранить оформление этой публикации. Упрости её "
-            "оформление или нажми «Заменить привязанную публикацию» и выбери другую."
+            "оформление или нажми «Заменить публикацию» и выбери другую."
         ),
         "error": (
             "Нажми «Проверить права». Если ошибка повторится, установи ссылку вручную "
@@ -45853,7 +46138,7 @@ def _transition_setup_text() -> str:
         "когда увидит одну твою ссылку в исходной публикации.\n\n"
         "Если публикация не пересылается, временно отключи защиту от копирования канала. "
         "Если сменишь публикацию, привяжи новую через это меню. "
-        "При нескольких открытых офферах автозамену можно включить после закрытия лишних.\n\n"
+        "Один канал — одна публикация. Для каждого канала можно выбрать свой оффер.\n\n"
         f"{TRANSITION_WORKER_SUPPORT_TEXT}"
     )
 
@@ -45869,14 +46154,17 @@ def _transition_choice_markup(s, worker, channel, *, offer=None, page=0):
         buttons = [[InlineKeyboardButton(
             text=f"{row.title[:36]} · {fmt_price(price_from_cents(_worker_offer_rate_cents(worker, row)))} ₽ за "
                  + ("подписчика" if row.billing_basis == BILLING_SUBSCRIBER else "заявку"),
-            callback_data=f"ts:offer:{key}:{row.id}", style="success",
+            callback_data=f"ts:offer:{key}:{row.id}", style="primary",
         )] for row in rows[:size]]
         page_route = f"ts:list:{key}:"
         back = InlineKeyboardButton(text="Ⅱ Приостановить автозамену", callback_data=f"transition:toggle:{key}:0")
     else:
         rows = [row for row in active_links(s, worker.id, offer) if valid_link(row, worker.id, offer)]
         rows = rows[page * size:(page + 1) * size + 1]
-        buttons = [[InlineKeyboardButton(text=row.link_name[:56], callback_data=f"ts:pick:{key}:{row.id}")]
+        buttons = [[InlineKeyboardButton(
+            text=("✓ " if row.id == channel.current_link_id else "") +
+                 (row.link_name or f"Ссылка #{row.id}")[:40] + " · …" + row.invite_link[-5:],
+            callback_data=f"ts:pick:{key}:{row.id}")]
                    for row in rows[:size]]
         page_route = f"ts:page:{key}:{offer.id}:"
         back = InlineKeyboardButton(text="‹ К офферам", callback_data=f"ts:list:{key}:0")
@@ -45887,7 +46175,9 @@ def _transition_choice_markup(s, worker, channel, *, offer=None, page=0):
         paging.append(InlineKeyboardButton(text="Далее ›", callback_data=f"{page_route}{page + 1}"))
     if paging:
         buttons.append(paging)
-    return InlineKeyboardMarkup(inline_keyboard=[*buttons, [back]])
+    buttons.append([back])
+    buttons.append([InlineKeyboardButton(text="‹ К переходнику", callback_data=f"transition:menu:id:{channel.id}")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 @dp.callback_query(F.data.regexp(r"^ts:(?:list|offer|pick|page):[0-9:]+$"))
@@ -45907,15 +46197,19 @@ async def transition_select_offer(c: CallbackQuery):
         return await c.answer(ACCESS_DENIED, show_alert=True)
     if action != "pick":
         with session() as s:
-            channel = transition_choice_tx(s, worker.id)
+            channel = transition_choice_tx(s, worker.id, transition_id, allow_switch=True)
             if not channel or (channel.id, channel.version) != (transition_id, version):
                 return await c.answer("Настройка уже изменилась. Откройте переходник заново.", show_alert=True)
             offer = s.get(Offer, target) if action != "list" else None
             if action != "list" and (not offer or not offer.is_open or not offer.channel_id):
                 return await c.answer("Оффер уже недоступен.", show_alert=True)
             usable = [link for link in active_links(s, worker.id, offer) if valid_link(link, worker.id, offer)] if offer else []
+            if action == "page" and len(usable) < 2:
+                return await c.answer("Список ссылок изменился. Открой выбор оффера заново.", show_alert=True)
             if action == "list" or len(usable) > 1:
-                title = f"<b>Выберите ссылку · {html.escape(offer.title)}</b>" if offer else "<b>↻ Переходник ожидает выбора</b>"
+                name = html.escape(channel.channel_title or str(channel.channel_id))
+                title = (f"<b>Выбери ссылку · {html.escape(offer.title)}</b>\nКанал · {name}"
+                         if offer else f"<b>▣ Выбери оффер · {name}</b>")
                 markup = _transition_choice_markup(s, worker, channel, offer=offer,
                                                     page=min(target if offer is None else (rest[0] if rest else 0), 10000))
             else:
@@ -45928,7 +46222,7 @@ async def transition_select_offer(c: CallbackQuery):
                                       **({"link_id": target} if action == "pick" else {"offer_id": target}))
     if not applied:
         return await c.answer("Ссылка или оффер изменились. Откройте выбор заново.", show_alert=True)
-    await _render_transition_menu(c, notice="Обновление публикации в очереди. Бот сообщит, когда заменит ссылку.")
+    await _render_transition_menu(c, transition_id=transition_id, notice="Обновление публикации в очереди. Бот сообщит, когда заменит ссылку.")
     await c.answer()
 
 
@@ -45951,8 +46245,8 @@ def _transition_menu_markup(
         if automation_enabled:
             from transition_runtime import OFFER_SELECTION_REQUIRED
 
-            if summary.get("auto_enabled") and summary.get("status_reason") == OFFER_SELECTION_REQUIRED:
-                kb.button(text="Выбрать новый оффер", callback_data=f"ts:list:{transition_id}:{transition_version}:0",
+            if summary.get("can_choose") or summary.get("auto_enabled") and summary.get("status_reason") == OFFER_SELECTION_REQUIRED:
+                kb.button(text="→ Выбрать оффер / ссылку", callback_data=f"ts:list:{transition_id}:{transition_version}:0",
                           style="primary")
             kb.button(
                 text=(
@@ -45970,10 +46264,10 @@ def _transition_menu_markup(
                 callback_data=f"transition:check:{transition_id}:{transition_version}",
             )
             if str(summary.get("status") or "") in {"awaiting_sync", "awaiting_link"}:
-                kb.button(text="↻ Обновить состояние", callback_data="transition:menu")
+                kb.button(text="↻ Обновить состояние", callback_data=f"transition:menu:id:{transition_id}")
             if str(summary.get("status") or "") in {"awaiting_link", "needs_link"}:
                 kb.button(text="▣ Открыть офферы", callback_data="offers")
-            kb.button(text="↻ Заменить привязанную публикацию", callback_data="transition:instructions")
+            kb.button(text="↻ Заменить публикацию", callback_data=f"transition:instructions:{transition_id}:{transition_version}")
             if candidate:
                 kb.button(
                     text=(
@@ -45987,20 +46281,74 @@ def _transition_menu_markup(
             text="⌫ Отвязать переходник",
             callback_data=f"transition:unlink:{transition_id}:{transition_version}",
         )
-    kb.button(text="‹ К профилю" if return_route == "profile" else "‹ К моим ссылкам", callback_data=return_route)
+        if automation_enabled:
+            kb.button(text="+ Добавить переходник", callback_data="transition:instructions")
+    if summary and summary.get("total", 1) > 1:
+        kb.button(text="‹ Все переходники", callback_data="transition:menu:list:0")
+    else:
+        label = {"profile": "‹ К профилю", "hub:traffic": "‹ Офферы и доход"}.get(return_route, "‹ К моим ссылкам")
+        kb.button(text=label, callback_data=return_route)
     kb.adjust(1)
     return kb.as_markup()
 
 
-async def _render_transition_menu(c: CallbackQuery, *, notice: str | None = None) -> bool:
+def _transition_list(worker_id, page, enabled, back):
+    with session() as s:
+        query = select(TransitionChannel).where(TransitionChannel.worker_id == worker_id)
+        count = s.scalar(select(func.count()).select_from(query.subquery()))
+        if count < 2:
+            return None
+        page = min(page, (count - 1) // 8)
+        items = s.execute(query.add_columns(Offer.title, Offer.is_open)
+                          .outerjoin(Offer, TransitionChannel.current_offer_id == Offer.id)
+                          .order_by(TransitionChannel.id).offset(page * 8).limit(8))
+        rows, details = [], []
+        for index, (item, offer_title, is_open) in enumerate(items, page * 8 + 1):
+            name = item.channel_username or item.channel_title or str(item.channel_id)
+            if item.binding_pending:
+                label = "Ждёт публикацию"
+            elif item.status != "active":
+                label = _worker_transition_status_label(item.status)
+            elif not enabled or not item.auto_replace_enabled:
+                label = "Ⅱ Пауза"
+            elif item.status_reason:
+                label = "Проверь настройку"
+            else:
+                label = offer_title if is_open else "Ждёт оффер"
+            details.append((str(index), name[:26], label[:30]))
+            rows.append([InlineKeyboardButton(text=f"{index} · {name[:23]} · {label[:20]}",
+                                              callback_data=f"transition:menu:id:{item.id}")])
+    paging = [InlineKeyboardButton(text=label, callback_data=f"transition:menu:list:{index}")
+              for label, index in (("‹ Ранее", page - 1), ("Далее ›", page + 1)) if 0 <= index * 8 < count]
+    if paging:
+        rows.append(paging)
+    if enabled:
+        rows.append([InlineKeyboardButton(text="+ Добавить переходник", callback_data="transition:instructions",
+                                          style="primary")])
+    rows.append([InlineKeyboardButton(text="‹ Назад", callback_data=back)])
+    text = _funnel_ui._table_panel(f"≋ Переходники · {count}", "Выбери канал, чтобы проверить пост или сменить оффер.",
+                                   ("№", "Канал", "Оффер / статус"), details)
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _render_transition_menu(c: CallbackQuery, *, notice: str | None = None, transition_id=None, page=0) -> bool:
     automation_enabled = _transition_automation_enabled()
     worker = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
     if not _is_worker_active_for_actions(worker):
         await c.answer(ACCESS_DENIED, show_alert=True)
         return False
-    summary = await asyncio.to_thread(_worker_transition_summary, int(worker.id))
+    if transition_id is None:
+        listing = await asyncio.to_thread(_transition_list, worker.id, page, automation_enabled,
+                                          _transition_return_routes.get(c.from_user.id, "profile"))
+        if listing:
+            await edit_panel(c.bot, worker, *listing, parse_mode="HTML", message=c.message)
+            return True
+    summary = await asyncio.to_thread(_worker_transition_summary, int(worker.id), transition_id)
+    if transition_id and not summary:
+        await c.answer("Переходник больше не подключён.", show_alert=True)
+        return False
     candidate = (
-        await asyncio.to_thread(_latest_transition_candidate, int(worker.id))
+        await asyncio.to_thread(_latest_transition_candidate, int(worker.id), summary["id"])
         if summary and automation_enabled else None
     )
     if summary is None:
@@ -46077,17 +46425,22 @@ async def transition_menu(c: CallbackQuery, state: FSMContext | None = None):
         offer_id, page, offer_page = map(int, origin.groups())
         _transition_return_routes[c.from_user.id] = _offer_links_callback(offer_id, page=page, offer_page=offer_page)
         _transition_return_routes.move_to_end(c.from_user.id)
-        if len(_transition_return_routes) > 1024:
-            _transition_return_routes.popitem(last=False)
-    elif c.data == "transition:menu:profile":
+    elif c.data == "transition:menu:traffic":
+        _transition_return_routes[c.from_user.id] = "hub:traffic"
+        _transition_return_routes.move_to_end(c.from_user.id)
+    elif c.data in {"transition:menu:profile", "transition:menu"}:
         _transition_return_routes.pop(c.from_user.id, None)
+    if len(_transition_return_routes) > 1024:
+        _transition_return_routes.popitem(last=False)
     if state is not None:
         await _pause_hub_form(c.from_user.id, state)
-    if await _render_transition_menu(c):
+    target = re.fullmatch(r"transition:menu:(id|list):(\d{1,15})", c.data)
+    options = {("transition_id" if target[1] == "id" else "page"): int(target[2])} if target else {}
+    if await _render_transition_menu(c, **options):
         await c.answer()
 
 
-@dp.callback_query(F.data == "transition:instructions")
+@dp.callback_query(F.data.regexp(r"^transition:instructions(?::\d+:\d+)?$"))
 async def transition_instructions(c: CallbackQuery, state: FSMContext):
     if not await _transition_worker_feature_allowed(c, state):
         return
@@ -46096,7 +46449,8 @@ async def transition_instructions(c: CallbackQuery, state: FSMContext):
         return await c.answer(ACCESS_DENIED, show_alert=True)
     await state.clear()
     kb = InlineKeyboardBuilder()
-    kb.button(text="→ Начать привязку", callback_data="transition:bind")
+    suffix = c.data.removeprefix("transition:instructions")
+    kb.button(text="→ Начать привязку", callback_data=f"transition:bind{suffix}")
     kb.button(text="▣ Открыть офферы", callback_data="offers")
     kb.button(text="← Назад", callback_data="transition:menu")
     kb.adjust(1)
@@ -46107,7 +46461,7 @@ async def transition_instructions(c: CallbackQuery, state: FSMContext):
     await c.answer()
 
 
-@dp.callback_query(F.data == "transition:bind")
+@dp.callback_query(F.data.regexp(r"^transition:bind(?::\d+:\d+)?$"))
 async def transition_bind_start(c: CallbackQuery, state: FSMContext):
     if not await _transition_worker_feature_allowed(c, state):
         return
@@ -46116,6 +46470,9 @@ async def transition_bind_start(c: CallbackQuery, state: FSMContext):
         return await c.answer(ACCESS_DENIED, show_alert=True)
     await state.clear()
     await state.set_state(TransitionBindFlow.waiting_post)
+    if c.data.count(":") == 3:
+        _, _, target, version = c.data.split(":")
+        await state.update_data(replace_id=int(target), replace_version=int(version))
     kb = InlineKeyboardBuilder()
     kb.button(text="× Отменить", callback_data="transition:menu")
     await edit_panel(
@@ -46163,6 +46520,7 @@ async def transition_bind_receive(m: Message, state: FSMContext):
     except ValueError as exc:
         return await m.answer(_transition_worker_help(str(exc)))
 
+    binding = await state.get_data()
     reject_reason = ""
     has_own_link = False
     try:
@@ -46180,6 +46538,10 @@ async def transition_bind_receive(m: Message, state: FSMContext):
             occupied = _confirmed_transition_channel_tx(s, channel_id)
             if not reject_reason and occupied is not None and int(occupied.worker_id) != int(worker.id):
                 reject_reason = "Этот канал уже привязан к другому трафферу."
+            previous = s.scalar(select(TransitionChannel).where(
+                TransitionChannel.worker_id == worker.id, TransitionChannel.channel_id == channel_id))
+            if previous and previous.id != binding.get("replace_id"):
+                reject_reason = "Канал уже подключён. Чтобы сменить пост, открой его карточку и нажми «Заменить публикацию»."
             valid, reason, own, foreign = _validate_transition_binding_snapshot_tx(
                 s, int(worker.id), snapshot
             )
@@ -46198,6 +46560,7 @@ async def transition_bind_receive(m: Message, state: FSMContext):
                     message_id=int(message_id),
                     snapshot=snapshot,
                     awaiting_confirmation=True,
+                    replace_id=binding.get("replace_id"), replace_version=binding.get("replace_version"),
                 )
                 # A forwarded post may omit its original inline keyboard.
                 # Enable automation only after Telegram sends the exact edited
@@ -46218,8 +46581,10 @@ async def transition_bind_receive(m: Message, state: FSMContext):
                 s.add(transition)
                 _recruitment_funnel.record_tool_tx(s, int(current_worker.tg_id), "bridge_at")
                 s.commit()
+    except ValueError:
+        reject_reason = "Карточка изменилась. Открой переходник заново."
     except IntegrityError:
-        reject_reason = "Этот канал уже подключён до другого профиля."
+        reject_reason = "Этот канал уже подключён."
     except Exception:
         logging.exception("Could not save transition binding")
         reject_reason = "Не удалось сохранить переходник. Попробуй ещё раз."
@@ -46238,7 +46603,7 @@ async def transition_bind_receive(m: Message, state: FSMContext):
     kb.button(text="→ Открыть исходную публикацию", url=source_post_url)
     if not has_own_link:
         kb.button(text="▣ Открыть офферы", callback_data="offers")
-    kb.button(text="↻ Проверить готовность", callback_data="transition:menu")
+    kb.button(text="↻ Проверить готовность", callback_data=f"transition:menu:id:{transition.id}")
     kb.adjust(1)
     next_step = (
         "○ *Шаг 2 из 2 — подтверди публикацию*\n\n"
@@ -46291,7 +46656,7 @@ async def transition_toggle(c: CallbackQuery):
         expected_transition_id=transition_id,
         expected_version=transition_version,
     )
-    await _render_transition_menu(c)
+    await _render_transition_menu(c, transition_id=transition_id)
     await c.answer(message, show_alert=not changed)
 
 
@@ -46475,9 +46840,6 @@ async def transition_check(c: CallbackQuery):
     worker = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
     if not _is_worker_active_for_actions(worker):
         return await c.answer(ACCESS_DENIED, show_alert=True)
-    summary = await asyncio.to_thread(_worker_transition_summary, int(worker.id))
-    if summary is None:
-        return await c.answer("Переходник ещё не подключён.", show_alert=True)
     parts = str(c.data or "").split(":")
     if len(parts) != 4:
         await _render_transition_menu(c)
@@ -46496,7 +46858,7 @@ async def transition_check(c: CallbackQuery):
         expected_worker_id=int(worker.id),
         expected_version=transition_version,
     )
-    await _render_transition_menu(c)
+    await _render_transition_menu(c, transition_id=transition_id)
     await c.answer(
         answer_text,
         show_alert=not rights_ok,
@@ -46508,7 +46870,7 @@ async def transition_unlink_confirm(c: CallbackQuery):
     worker = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
     if not _is_worker_active_for_actions(worker):
         return await c.answer(ACCESS_DENIED, show_alert=True)
-    summary = await asyncio.to_thread(_worker_transition_summary, int(worker.id))
+    summary = await asyncio.to_thread(_worker_transition_summary, int(worker.id), parse_callback_int(c.data, 2))
     if summary is None:
         return await c.answer("Переходник уже отвязан.")
     parts = str(c.data or "").split(":")
@@ -46539,12 +46901,12 @@ async def transition_unlink_confirm(c: CallbackQuery):
             f"transition:unlink_confirm:{transition_id}:{transition_version}"
         ),
     )
-    kb.button(text=BTN_CANCEL, callback_data="transition:menu")
+    kb.button(text=BTN_CANCEL, callback_data=f"transition:menu:id:{transition_id}")
     kb.adjust(1)
     await edit_panel(
         c.bot,
         worker,
-        "! *Отвязать переходник?*\n\n"
+        f"! *Отвязать переходник · {_md_escape(str(summary['channel_title'] or summary['channel_id']))}?*\n\n"
         "Бот перестанет отслеживать и редактировать выбранную публикацию. "
         "Сам канал, публикация и ранее созданные ссылки не будут удалены.",
         kb.as_markup(),
@@ -46596,7 +46958,13 @@ async def transition_candidate_apply(c: CallbackQuery):
     candidate_id = parse_callback_int(c.data, 2)
     if candidate_id is None:
         return await c.answer("Неправильная публикация", show_alert=True)
-    summary = await asyncio.to_thread(_worker_transition_summary, int(worker.id))
+    from db import TransitionPostCandidate
+    with session() as s:
+        candidate = s.get(TransitionPostCandidate, candidate_id)
+        if not candidate:
+            return await c.answer("Публикация больше недоступна.", show_alert=True)
+        transition_id = candidate.transition_id
+    summary = await asyncio.to_thread(_worker_transition_summary, int(worker.id), transition_id)
     if summary is None:
         return await c.answer("Переходник уже отвязан", show_alert=True)
     rights_ok, _checked_chat, rights_reason, confirmed = await _transition_member_checks(
@@ -46617,7 +46985,7 @@ async def transition_candidate_apply(c: CallbackQuery):
     changed, message = await asyncio.to_thread(
         _promote_transition_candidate, int(worker.id), int(candidate_id)
     )
-    await _render_transition_menu(c)
+    await _render_transition_menu(c, transition_id=transition_id)
     await c.answer(message, show_alert=not changed)
 
 
@@ -46892,7 +47260,9 @@ async def _fallback_open_profile(message: types.Message, user_tg_id: int):
     transition = _worker_transition_summary(int(w.id))
     transition_section = ""
     if transition_available or transition:
-        if transition:
+        if transition and transition.get("total", 1) > 1:
+            transition_line = f"• Подключено каналов: *{transition['total']}*\nОткрой список, чтобы проверить каждый."
+        elif transition:
             transition_name = transition.get("channel_username") or transition.get("channel_title") or transition.get("channel_id")
             transition_state = (
                 "Отключена администратором"
@@ -50765,9 +51135,8 @@ def _block_inactive_worker_sync(worker_id: int, alert_id: int, actor) -> tuple[i
                 s, int(worker_id), reason="Worker access was blocked by the owner."
             )
             revocation_plans = _queue_worker_invite_link_revocations_tx(s, int(worker_id))
-            transition = s.scalar(select(TransitionChannel).where(
-                TransitionChannel.worker_id == int(worker_id)).limit(1))
-            if transition is not None:
+            for transition in s.scalars(select(TransitionChannel).where(
+                    TransitionChannel.worker_id == int(worker_id)).with_for_update()):
                 transition.auto_replace_enabled = False
                 transition.disabled_reason = "worker_inactive"
                 transition.version = int(transition.version or 0) + 1

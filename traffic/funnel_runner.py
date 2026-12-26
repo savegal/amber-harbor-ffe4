@@ -21,11 +21,12 @@ from funnel_dialog import (
     Screen, admin_action, admin_prompt, due_reminders, duplicate_notice, keyboard,
     record_exposure, reminder_result, send_screen, viewer_action,
 )
+from funnel_models import ExtraFunnel, bot_funnel
 from funnel_models import Funnel, FunnelBot, FunnelOutbox, FunnelViewer
 from funnel_delivery import (
     deliver_broadcast, deliver_outbox, download_attachment, download_phrases, send_payload, update_outbox_result,
 )
-from funnel_service import check_route_status, change_status, route, utcnow
+from funnel_service import check_worker_routes, change_status, route, utcnow
 from notifier_control import decrypt_token
 from offer_tool_links import FUNNEL, active_slots, globally_enabled, provision, reconcile_tools, recover_created_invites
 from telegram_client import create_telegram_bot
@@ -55,20 +56,24 @@ def desired_bots():
     with session() as s:
         if not globally_enabled(s):
             return {}
-        rows = s.execute(select(FunnelBot, Funnel.generation, Worker.tg_id).join(
-            Funnel, Funnel.bot_id == FunnelBot.bot_id,
-        ).join(Worker, Worker.id == Funnel.worker_id).where(
-            Funnel.enabled.is_(True), Worker.is_approved.is_(True), Worker.is_blocked.is_(False),
-            FunnelBot.status.not_in(("archived", "invalid")),
-        ))
-        return {row.bot_id: (generation, tg_id, row.ciphertext, row.offset) for row, generation, tg_id in rows}
+        result = {}
+        for model in (Funnel, ExtraFunnel):
+            rows = s.execute(select(FunnelBot, model.generation, Worker.tg_id).join(
+                model, model.bot_id == FunnelBot.bot_id,
+            ).join(Worker, Worker.id == model.worker_id).where(
+                model.enabled.is_(True), Worker.is_approved.is_(True), Worker.is_blocked.is_(False),
+                FunnelBot.status.not_in(("archived", "invalid")),
+            ))
+            result.update({row.bot_id: (generation, tg_id, row.ciphertext, row.offset)
+                           for row, generation, tg_id in rows})
+        return result
 
 
 def persist_offset(bot_id, generation, offset):
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
         identity = s.get(FunnelBot, bot_id)
-        funnel = s.get(Funnel, identity.worker_id) if identity else None
+        funnel = bot_funnel(s, identity)
         if not funnel or funnel.generation != generation or funnel.bot_id != bot_id:
             return False
         identity.offset = offset
@@ -87,7 +92,7 @@ def reminder_link_current(bot_id, generation, link_id, user_id=None, test=False)
 
     with session() as s:
         identity = s.get(FunnelBot, bot_id)
-        funnel = s.get(Funnel, identity.worker_id) if identity else None
+        funnel = bot_funnel(s, identity)
         if not available(s, funnel, identity) or funnel.generation != generation or funnel.paused:
             return False
         viewer = s.get(FunnelViewer, (bot_id, user_id, test)) if user_id is not None else None
@@ -389,8 +394,9 @@ def allocation_work():
     from offer_tool_links import slot_offers
 
     with session() as s:
-        funnels = list(s.scalars(select(Funnel.worker_id).where(Funnel.bot_id.is_not(None))))
-        workers = set(funnels)
+        funnels = [(wid, bid) for model in (Funnel, ExtraFunnel)
+                   for wid, bid in s.execute(select(model.worker_id, model.bot_id).where(model.bot_id.is_not(None)))]
+        workers = {wid for wid, _ in funnels}
         workers.update(s.scalars(select(ReplyLinkAutomation.worker_id).where(ReplyLinkAutomation.enabled.is_(True))))
         workers.update(s.scalars(select(TransitionChannel.worker_id).where(TransitionChannel.auto_replace_enabled.is_(True))))
         eligible = []
@@ -399,7 +405,7 @@ def allocation_work():
             by_offer = {}
             for slot, offer in slot_offers(s, slots).items():
                 by_offer.setdefault(offer.id, set()).add(slot)
-            eligible.extend((worker_id, offer_id, FUNNEL in current or len(current) > 1)
+            eligible.extend((worker_id, offer_id, any(k.startswith(FUNNEL) for k in current) or len(current) > 1)
                             for offer_id, current in by_offer.items())
         return eligible, funnels
 
@@ -429,8 +435,11 @@ async def allocation_cycle(primary, db, failures):
                 failures[key] = None
         else:
             failures.pop(key, None)
-    for worker_id in funnels:
-        await db(check_route_status, worker_id)
+    for worker_id in sorted({wid for wid, _ in funnels}):
+        try:
+            await db(check_worker_routes, worker_id)
+        except Exception as exc:
+            LOG.warning("Funnel status for worker %s failed (%s)", worker_id, type(exc).__name__)
 
 
 async def manage_links(primary, db, stop):
@@ -497,7 +506,7 @@ def missing_schema_items(target_engine=None) -> list[str]:
     inspector = sa_inspect(checked_engine)
     existing_tables = set(inspector.get_table_names())
     required = {
-        funnel_models.Funnel.__tablename__,
+        funnel_models.Funnel.__tablename__, funnel_models.ExtraFunnel.__tablename__,
         funnel_models.FunnelTemplate.__tablename__,
         funnel_models.FunnelBot.__tablename__,
         funnel_models.FunnelViewer.__tablename__,

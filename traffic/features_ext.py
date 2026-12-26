@@ -181,7 +181,9 @@ async def cb_profile_menu(
     )
     transition_section = ""
     if transition_available or transition:
-        if transition:
+        if transition and transition.get("total", 1) > 1:
+            transition_line = f"• Подключено каналов: *{transition['total']}*\nОткрой список, чтобы проверить каждый."
+        elif transition:
             transition_name = transition.get("channel_username") or transition.get("channel_title") or transition.get("channel_id")
             transition_state = (
                 "Отключена администратором"

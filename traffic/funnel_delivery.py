@@ -15,6 +15,7 @@ from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboar
 from sqlalchemy import exists, func, select, update
 
 from db import Worker, WorkerOfferLink, begin_sqlite_immediate, session
+from funnel_models import bot_funnel
 from funnel_models import (
     Funnel, FunnelBot, FunnelBroadcast, FunnelBroadcastDelivery, FunnelExposure, FunnelMedia, FunnelOutbox, FunnelViewer,
 )
@@ -439,7 +440,7 @@ def _claim_broadcast(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
         identity = s.get(FunnelBot, bot_id)
-        funnel = s.get(Funnel, identity.worker_id) if identity else None
+        funnel = bot_funnel(s, identity)
         if not available(s, funnel, identity) or funnel.generation != generation or funnel.paused:
             return None
         job = s.get(FunnelBroadcast, bot_id, with_for_update=True)
@@ -684,7 +685,7 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
         identity = s.get(FunnelBot, bot_id)
-        funnel = s.get(Funnel, identity.worker_id) if identity else None
+        funnel = bot_funnel(s, identity)
         if not available(s, funnel, identity) or funnel.generation != generation or funnel.paused:
             return None
         now = utcnow()
@@ -852,7 +853,7 @@ def update_outbox_result(
                 s.add(FunnelExposure(bot_id=bot_id, user_id=user_id, link_id=link_id,
                                      shown_at=(shown_at or now).replace(microsecond=0)))
             if identity and link:
-                funnel = s.get(Funnel, identity.worker_id, with_for_update=True)
+                funnel = bot_funnel(s, identity, lock=True)
                 if funnel and funnel.auto and funnel.bot_id == bot_id:
                     _, current = route(s, funnel)
                     if current and current.id == link_id:

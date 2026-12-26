@@ -12,6 +12,7 @@ _ROOTS = {"menu": "hub:main", "hub:main:notice": "hub:main", "admin": "hub:owner
 _VIEWS = re.compile(
     r"(?:hub:(?:main|workspace|traffic(?:_admin)?|soft(?:_admin|:(?:attention|billing|analytics|subscription|account_list|proxies))?"
     r"|owner(?::[a-z_]+)?|profile|funds|preferences|access|worker(?:-access)?:[0-9]+(?::(?:pg|team):[0-9]+)?)"
+    r"|hub:links(?::(?:work|available|archive):[0-9]+(?::refresh)?)?"
     r"|hub:n:(?:settings|(?:all|traffic|soft|mix|traffic-item|soft-item):[0-9:a-f]+)"
     r"|(?:adm_soft_controls|adm_soft_profile|offers|adm_offers|adm_workers|adm_w|adm_wr|adm_worker_profile|adm_worker_offers"
     r"|adm_worker_payments|adm_wll|adm_payments|adm_approvals|adm_link_requests|adm_link_permissions"
@@ -19,9 +20,14 @@ _VIEWS = re.compile(
     r"|adm_offer_quality|adm_offer_links_list|adm_offer_overlaps|adm_rated_workers|adm_team_payables"
     r"|adm_team_payables_worker|hist_offer"
     r"|adm_global|offer|offer_links|my_links|my_stats|history_ops|history_funds|payments|profile"
-    r"|transition|help)(?::[a-z0-9_]+)*"
-    r"|fb:(?:home|stats|days:(?:7|30)|breakdown:[0-9]+|offers(?::[0-9]+)?|links:[0-9]+(?::[0-9]+)?)"
-    r"|afb:(?:home(?::[0-9]+)?|worker:[0-9]+)"
+    r"|help)(?::[a-z0-9_]+)*"
+    r"|offer_open:[0-9]+(?::(?:from:menu|(?:op|page):-?[0-9]+))?"
+    r"|offer_links:[0-9]+:page:[0-9]+:op:-[0-9]+(?::a:[0-9]+)?"
+    r"|transition:menu(?::(?:profile|traffic|(?:id|list):[0-9]+|[0-9]+:[0-9]+:-?[0-9]+))?"
+    r"|fb:(?:home|stats|list:[0-9]+|compare:(?:1|7|30):[0-9]+|conversion:(?:1|7|30)"
+    r"|days:(?:7|30)(?::[0-2])?|breakdown:[0-9]+|breakoffer:[0-9]+:[0-9]+:[0-9]+"
+    r"|offers(?::[0-9]+)?|links:[0-9]+(?::[0-9]+)?)(?::b:[0-9]+)?"
+    r"|afb:(?:home(?::[0-9]+)?|worker:[0-9]+(?::[0-9]+)?|analytics:(?:1|7|30):[0-9]+)"
     r"|ar:home|ts:list:[0-9]+:[0-9]+:[0-9]+"
     r"|wc:r:[0-9a-f]{32})\Z"
 )
@@ -49,9 +55,14 @@ def family(route: str) -> str:
         return route.split(":")[0]
     if route.startswith("hub:n:") and not route.startswith(("hub:n:soft-item:", "hub:n:traffic-item:")):
         return "hub:n:list" if route != "hub:n:settings" else route
-    if route.startswith(("fb:days:", "fb:breakdown:", "fb:offers:", "afb:home:")):
-        return route.rsplit(":", 1)[0]
-    if route.startswith("fb:links:"):
+    if route.startswith(("fb:", "afb:")):
+        view, marker, bot = route.partition(":b:")
+        parts = view.split(":")
+        if parts[1] in {"days", "conversion", "compare", "analytics", "list", "breakdown", "offers", "home"}:
+            return ":".join(parts[:2]) + marker + bot
+        if parts[1] in {"links", "breakoffer"}:
+            return ":".join(parts[:3]) + marker + bot
+    if route.startswith(("hub:links:", "transition:menu:list:")):
         return ":".join(route.split(":")[:3])
     return _PAGING.sub("", route)
 
