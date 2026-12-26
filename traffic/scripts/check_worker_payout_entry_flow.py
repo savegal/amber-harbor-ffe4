@@ -264,13 +264,13 @@ def main() -> int:
             app.edit_panel = capture_edit
             app._deliver_admin_notification_ids = notify_one
 
-            # Main-menu entry starts with a clean selection and returns home.
+            # A single eligible project is preselected, and funds stays the return target.
             main_state = FakeState({"stale": True})
-            asyncio.run(app.cb_payout(FakeCallback(workers[71001], "payout"), main_state))
-            assert main_state.data["sel"] == []
-            assert main_state.data["payout_return_callback"] == "menu"
-            assert "✓ *Выбрано:*" not in rendered[-1]["text"]
-            assert "menu" in _callbacks(rendered[-1]["markup"])
+            asyncio.run(app.cb_payout(FakeCallback(workers[71001], "payout:funds"), main_state))
+            assert main_state.data["sel"] == [ids["entry_offer"]]
+            assert main_state.data["payout_return_callback"] == "hub:funds"
+            assert "✓ *Выбрано:* 1" in rendered[-1]["text"]
+            assert "hub:funds" in _callbacks(rendered[-1]["markup"])
 
             # The history card exposes a contextual button for its own offer.
             history_state = FakeState({"stale": True})

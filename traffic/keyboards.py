@@ -22,7 +22,6 @@ from texts import (
     BTN_MY_STATS,
     BTN_OFFERS,
     BTN_OFFERS_OVERVIEW,
-    BTN_PAYOUT,
     BTN_WORKERS,
 )
 
@@ -174,7 +173,7 @@ def kb_main(
     b.row(*summary)
     b.row(
         InlineKeyboardButton(text=BTN_HISTORY, callback_data="history"),
-        InlineKeyboardButton(text=BTN_PAYOUT, callback_data="payout:traffic"),
+        InlineKeyboardButton(text="₽ Мои средства", callback_data="hub:funds"),
     )
 
     secondary_row = [InlineKeyboardButton(text="◎ Профиль", callback_data="profile")]

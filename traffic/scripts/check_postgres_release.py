@@ -60,6 +60,8 @@ def main() -> int:
             connection.exec_driver_sql(
                 "ALTER TABLE workers DROP COLUMN last_started_at, DROP COLUMN broadcast_fail_count"
             )
+            connection.exec_driver_sql("ALTER TABLE funnels DROP COLUMN target_offer_id")
+            connection.exec_driver_sql("ALTER TABLE extra_funnels DROP COLUMN target_offer_id")
 
         def reject_sqlite_pragma(_conn, _cursor, statement, _parameters, _context, _executemany):
             assert not statement.lstrip().upper().startswith("PRAGMA"), statement
@@ -73,6 +75,9 @@ def main() -> int:
         columns = {column["name"]: column for column in inspect(db.engine).get_columns("workers")}
         assert columns["last_started_at"]["type"].timezone
         assert columns["broadcast_fail_count"]["default"] == "0"
+        for table in ("funnels", "extra_funnels"):
+            assert any(key["constrained_columns"] == ["target_offer_id"] and key["referred_table"] == "offers"
+                       for key in inspect(db.engine).get_foreign_keys(table))
 
         # A reader of an already migrated table must not block schema setup.
         def set_short_lock_timeout(connection):

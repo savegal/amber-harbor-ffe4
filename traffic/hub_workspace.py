@@ -8,15 +8,15 @@ from autoresponder_models import ReplyProfile
 from autoresponder_presentation import responder_state
 from autoresponder_service import Repository, ReplyError, _access_denied, traffer_autoresponder_feature_enabled_tx
 from sqlalchemy import select
-from db import Offer, TransitionChannel, session
+from db import TransitionChannel, session
 from funnel_hub_ui import profile_status
 from funnel_models import worker_funnels
 from funnel_service import route
-from offer_tool_links import known_offer_link, live_bot, valid_link
+from offer_tool_links import channel_routes, live_bot, valid_link
 from recruitment_presentation import compact_table
 from rich_ui import RichPanel
 from transition_runtime import (
-    OFFER_SELECTION_REQUIRED, automation_enabled_tx, transition_choice_tx, transition_offer,
+    OFFER_SELECTION_REQUIRED, automation_enabled_tx, transition_choice_tx,
 )
 from utils import fmt_count, fmt_price, price_from_cents
 
@@ -33,7 +33,7 @@ def tool_statuses(worker):
         if funnel_status and len(connected) > 1:
             allocations = {}
             ready = sum(1 for item in connected
-                        if not item.paused and (bot := live_bot(s, item)) and bot.status == "online"
+                        if item.enabled and not item.paused and (bot := live_bot(s, item)) and bot.status == "online"
                         and route(s, item, allocations=allocations)[1])
             funnel_status = f"работают · {ready} из {len(connected)}"
             group_state = "ready" if ready == len(connected) else "warning"
@@ -42,7 +42,9 @@ def tool_statuses(worker):
             funnel_status = "работает" if link else "ждёт ссылку" if offer else "ждёт оффер"
         channels = list(s.scalars(select(TransitionChannel).where(TransitionChannel.worker_id == worker.id)))
         channel = channels[0] if channels else None
-        if not automation_enabled_tx(s):
+        automation_enabled = automation_enabled_tx(s)
+        routes = channel_routes(s, channels) if automation_enabled else {}
+        if not automation_enabled:
             transition = ("neutral", "автозамена недоступна", "")
         elif not channel:
             transition = ("neutral", "не подключён", "transition:menu")
@@ -51,8 +53,7 @@ def tool_statuses(worker):
             for item in channels:
                 if item.binding_pending or item.status != "active" or not item.auto_replace_enabled or item.status_reason:
                     continue
-                target = transition_offer(s, item)
-                _, link, _ = known_offer_link(s, worker.id, item.current_source_url)
+                target, _, (_, link, _) = routes[item.id]
                 ready += int(valid_link(link, worker.id, target))
             transition = ("ready" if ready == len(channels) else "warning",
                           f"работают · {ready} из {len(channels)}", "transition:menu")
@@ -63,10 +64,9 @@ def tool_statuses(worker):
         elif transition_choice_tx(s, worker.id):
             transition = ("warning", "выберите новый оффер", f"ts:list:{channel.id}:{channel.version}:0")
         else:
-            target = transition_offer(s, channel)
-            _, current, offer_id = known_offer_link(s, worker.id, channel.current_source_url)
+            target, _, (_, current, _) = routes[channel.id]
             reason = channel.status_reason if channel.status_reason != OFFER_SELECTION_REQUIRED else ""
-            if not target or reason or not valid_link(current, worker.id, s.get(Offer, offer_id) if offer_id else None):
+            if not target or reason or not valid_link(current, worker.id, target):
                 transition = ("warning", reason or ("ждёт обновления ссылки" if target else "ждёт оффер"), "transition:menu")
             else:
                 transition = ("ready", "работает", "transition:menu")

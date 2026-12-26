@@ -211,6 +211,9 @@ def channel_routes(s, channels):
 
 
 def funnel_offer(s, funnel):
+    selected = s.get(Offer, funnel.target_offer_id) if funnel.target_offer_id else None
+    if selected and selected.is_open and selected.channel_id:
+        return selected
     for link_id in (funnel.manual_link_id, funnel.auto_link_id, funnel.restored_link_id):
         link = s.get(WorkerOfferLink, link_id) if link_id else None
         offer = s.get(Offer, link.offer_id) if link and link.worker_id == funnel.worker_id else None
