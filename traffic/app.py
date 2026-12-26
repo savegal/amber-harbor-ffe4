@@ -726,6 +726,8 @@ from hub_drafts import (
 from hub_notifications import (
     OPTIONS as _HUB_NOTICE_OPTIONS, PAGE_SIZE as _HUB_NOTICE_PAGE_SIZE, STATUS as _HUB_NOTICE_STATUS,
     policy_for as _hub_notice_policy, set_preference as _set_hub_notice_preference,
+    daily_candidates as _hub_daily_candidates, read_cutoff as _notice_read_cutoff,
+    seen_ids as _notice_seen_ids, DIGEST_MINUTES as _NOTICE_DIGEST_MINUTES,
     traffic_notice_category as _traffic_notice_category, traffic_notices as _traffic_notices,
 )
 from hub_bridge import (
@@ -9820,8 +9822,13 @@ async def _deliver_worker_notification_ids(
 ) -> int:
     delivered = 0
     for index, notification_id in enumerate(notification_ids):
-        if await _deliver_worker_notification(int(notification_id)):
-            delivered += 1
+        try:
+            if await _deliver_worker_notification(int(notification_id)):
+                delivered += 1
+        except Exception as exc:
+            # Each item owns its session. An invalid row must not block the rest
+            # of a batch or roll back an already completed financial operation.
+            logging.error("[worker-notice %s] %s", notification_id, _diagnostic_detail(exc))
         if delay_seconds > 0 and index + 1 < len(notification_ids):
             await asyncio.sleep(float(delay_seconds))
     return delivered
@@ -10146,8 +10153,7 @@ async def _retry_queued_worker_notifications(*, limit: int = 30) -> None:
                 .limit(max(1, int(limit)))
             ).all()
         ]
-    for notification_id in notification_ids:
-        await _deliver_worker_notification(notification_id)
+    await _deliver_worker_notification_ids(notification_ids)
 
 
 async def _funnel_notice_dispatcher() -> None:
@@ -11816,6 +11822,17 @@ _live_stats = LiveStats(
 )
 
 
+def _diagnostic_detail(exc):
+    # A database exception can include complete SQL, bound parameters and
+    # private URLs. Keep only the exception class and driver code in this log.
+    original = getattr(exc, "orig", exc)
+    state = getattr(original, "sqlstate", None)
+    if isinstance(exc, SQLAlchemyError) or state:
+        code = state if isinstance(state, str) and re.fullmatch("[0-9A-Z]{5}", state) else "unknown"
+        return f"{type(original).__name__} SQLSTATE={code}"
+    return _redact_invite_link_error(exc)
+
+
 @dp.errors()
 async def errors_handler(event):
     exc = getattr(event, "exception", None)
@@ -11831,7 +11848,7 @@ async def errors_handler(event):
 
     update = getattr(event, "update", None)
     ref = f"PH-{getattr(update, 'update_id', 0) or secrets.token_hex(4)}"
-    safe_detail = _redact_invite_link_error(exc)
+    safe_detail = _diagnostic_detail(exc)
     try:
         import traceback as _traceback
 
@@ -11849,15 +11866,14 @@ async def errors_handler(event):
         await notify_admins(
             "! *Внутренняя ошибка бота*\n\n"
             f"Код обращения · `{ref}`\n"
-            f"Тип: `{_md_escape(type(exc).__name__ if exc is not None else 'UnknownError')}`\n"
-            f"Детали: `{_md_escape(safe_detail or 'нет описания')}`\n\n"
-            "Подробности сохранены в журнале приложения.",
+            f"Тип · `{type(exc).__name__ if exc is not None else 'UnknownError'}`\n\n"
+            "Найти подробности можно по коду обращения в журнале приложения.",
             parse_mode="Markdown",
         )
     except Exception as notify_error:
         logging.error(
             "[unhandled-update] Could not notify administrators: %s",
-            _redact_invite_link_error(notify_error),
+            _diagnostic_detail(notify_error),
         )
     if update is not None:
         callback = update.callback_query
@@ -12781,13 +12797,12 @@ async def _hub_notice_view(worker: Worker, action: str, *, return_route: str = "
     has_soft = _worker_can_enter(worker, "soft")
     group, _, value = action.partition(":")
     if group == "settings" or group in {"toggle", "digest"}:
-        policy = await asyncio.to_thread(_hub_notice_policy, uid)
         if group == "toggle" and value in {*_HUB_NOTICE_OPTIONS, "quiet"}:
-            await asyncio.to_thread(_set_hub_notice_preference, uid, value, not policy[value])
-            policy[value] = not policy[value]
-        if HUB_FEATURES.lead_notifier_ui and group == "digest" and value in {"0", "5", "15", "60"}:
-            await asyncio.to_thread(_set_hub_notice_preference, uid, "digest", value)
-            policy["digest"] = value
+            policy = await asyncio.to_thread(_set_hub_notice_preference, uid, value, None)
+        elif HUB_FEATURES.lead_notifier_ui and group == "digest" and value in _NOTICE_DIGEST_MINUTES:
+            policy = await asyncio.to_thread(_set_hub_notice_preference, uid, "digest", value)
+        else:
+            policy = await asyncio.to_thread(_hub_notice_policy, uid)
         categories = dict(_HUB_NOTICE_OPTIONS)
         if not has_soft:
             categories = {key: item for key, item in categories.items() if key in {"offers", "payments", "daily"}}
@@ -12825,7 +12840,7 @@ async def _hub_notice_view(worker: Worker, action: str, *, return_route: str = "
             item = notices[0] if notices else None
             if item:
                 key = f"hub_notice_seen:{uid}"
-                seen = json.loads(await asyncio.to_thread(get_setting, key, "[]"))
+                seen = _notice_seen_ids(await asyncio.to_thread(get_setting, key, "[]"))
                 seen = [entry for entry in seen if entry != item["id"]]
                 await asyncio.to_thread(set_setting, key, json.dumps([item["id"], *seen[:127]]))
         else:
@@ -12876,8 +12891,8 @@ async def _hub_notice_view(worker: Worker, action: str, *, return_route: str = "
     traffic_tab = group == "traffic"
     soft_tab = group == "soft"
     window = _HUB_NOTICE_PAGE_SIZE
-    cutoff = int(await asyncio.to_thread(get_setting, f"hub_notice_read:{uid}", "0"))
-    marked = set(json.loads(await asyncio.to_thread(get_setting, f"hub_notice_seen:{uid}", "[]")))
+    cutoff = _notice_read_cutoff(await asyncio.to_thread(get_setting, f"hub_notice_read:{uid}", "0"))
+    marked = set(_notice_seen_ids(await asyncio.to_thread(get_setting, f"hub_notice_seen:{uid}", "[]")))
     traffic_start = max(0, traffic_offset - window) if going_back else traffic_offset
     soft_start = max(0, soft_offset - window) if going_back else soft_offset
     traffic = await asyncio.to_thread(
@@ -28119,7 +28134,9 @@ async def subscriber_source_comment(m: Message, state: FSMContext):
             return await m.answer("! Данные о вступлении изменились. Открой форму подтверждения заново.")
         return await m.answer(f"× {exc}")
     except IntegrityError as exc:
-        return await m.answer(f"× {exc}")
+        logging.warning("Subscriber source conflict for offer %s: %s", offer_id, _diagnostic_detail(exc))
+        await state.clear()
+        return await m.answer("× Не удалось подтвердить источник. Обнови данные проекта и проверь результат.")
     except Exception:
         logging.exception("Could not confirm subscriber source")
         return await m.answer("× Не удалось сохранить источник. Попробуй ещё раз.")
@@ -41360,46 +41377,39 @@ async def _transition_job_dispatcher() -> None:
             await asyncio.sleep(5.0)
 
 
-def _hub_daily_candidates(category: str) -> list:
-    from db import Setting
-    with session() as db_session:
-        rows = db_session.scalars(select(Setting).where(Setting.key.like("hub_notice_preferences:%")))
-        ids = [int(row.key.rsplit(":", 1)[1]) for row in rows
-               if row.key.rsplit(":", 1)[1].isdigit() and json.loads(row.value or "{}").get("daily")]
-        if not ids:
-            return []
-        return list(db_session.scalars(select(Worker).where(
-            Worker.tg_id.in_(ids), Worker.is_approved.is_(True), Worker.is_blocked.is_(False),
-            ~exists().where(WorkerNotification.worker_id == Worker.id, WorkerNotification.category == category),
-        ).order_by(Worker.id).limit(20)))
-
-
 async def _queue_hub_daily_summaries():
     local_time = datetime.now(get_ukraine_tz())
     if local_time.hour != 19:
         return
     category = f"daily:{local_time.date().isoformat()}"
     for worker in await asyncio.to_thread(_hub_daily_candidates, category):
-        balance, pending, today = await asyncio.to_thread(_hub_home_snapshot, worker.id)
-        approx = "≈ " if today.get("period_exact") is False else ""
-        lines = [
-            "<b>Сводка Proxima Hub</b>",
-            local_time.strftime("%d.%m.%Y · время Киева"),
-            "",
-            f"Остаток по закрытым офферам · <b>{_hub_money(balance)}</b>",
-            f"Заявок на выплату на проверке · {pending}",
-        ]
-        if "lead_count" in today:
-            lines.append(f"Учтено заявок сегодня · {approx}{fmt_count(today['lead_count'])}")
-        if "total_earned_cents" in today:
-            lines.append(f"Начислено сегодня · {approx}{_hub_money(today['total_earned_cents'])}"
-                         + (" · по цене заказчика" if is_owner(worker.tg_id) else ""))
-        if _worker_can_enter(worker, "soft"):
-            soft = await _fetch_soft_member_summary(worker.tg_id)
-            if soft:
-                lines.append(f"Заказов TikTok в работе · {soft.get('active_orders', 0)}")
-        await asyncio.to_thread(_queue_worker_notification, worker.id, "\n".join(lines),
-                                category=category, parse_mode="HTML")
+        try:
+            await _queue_hub_daily_summary(worker, category, local_time)
+        except Exception as exc:
+            logging.error("[daily summary worker %s] %s", worker.id, _diagnostic_detail(exc))
+
+
+async def _queue_hub_daily_summary(worker, category, local_time):
+    balance, pending, today = await asyncio.to_thread(_hub_home_snapshot, worker.id)
+    approx = "≈ " if today.get("period_exact") is False else ""
+    lines = [
+        "<b>Сводка Proxima Hub</b>",
+        local_time.strftime("%d.%m.%Y · время Киева"),
+        "",
+        f"Остаток по закрытым офферам · <b>{_hub_money(balance)}</b>",
+        f"Заявок на выплату на проверке · {pending}",
+    ]
+    if "lead_count" in today:
+        lines.append(f"Учтено заявок сегодня · {approx}{fmt_count(today['lead_count'])}")
+    if "total_earned_cents" in today:
+        lines.append(f"Начислено сегодня · {approx}{_hub_money(today['total_earned_cents'])}"
+                     + (" · по цене заказчика" if is_owner(worker.tg_id) else ""))
+    if _worker_can_enter(worker, "soft"):
+        soft = await _fetch_soft_member_summary(worker.tg_id)
+        if soft:
+            lines.append(f"Заказов TikTok в работе · {soft.get('active_orders', 0)}")
+    await asyncio.to_thread(_queue_worker_notification, worker.id, "\n".join(lines),
+                            category=category, parse_mode="HTML")
 
 
 async def minute_tick():
@@ -41413,6 +41423,9 @@ async def minute_tick():
         logging.exception("[minute_tick] Не удалось обновить активные панели")
     try:
         await _queue_hub_daily_summaries()
+    except Exception:
+        logging.exception("[minute_tick] Не удалось подготовить ежедневную сводку")
+    try:
         await _retry_queued_worker_notifications()
     except Exception:
         logging.exception("[minute_tick] Не удалось повторить уведомление трафферам")

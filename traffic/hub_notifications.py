@@ -2,9 +2,9 @@
 from datetime import datetime, timedelta, timezone
 import json
 
-from sqlalchemy import select
+from sqlalchemy import String, cast, exists, select
 
-from db import Setting, WorkerNotification, get_setting, session, set_setting
+from db import Setting, Worker, WorkerNotification, begin_sqlite_immediate, ensure_schema, get_setting, session
 from hub_features import HUB_FEATURES
 from utils import get_ukraine_tz
 
@@ -24,25 +24,103 @@ STATUS = {
 PAGE_SIZE = 8
 
 
+PREFERENCE_PREFIX = "hub_notice_preferences:"
+DIGEST_MINUTES = ("0", "5", "15", "60")
+
+
 def preference_key(tg_id: int) -> str:
-    return f"hub_notice_preferences:{tg_id}"
+    return f"{PREFERENCE_PREFIX}{tg_id}"
+
+
+def _json_value(raw):
+    try:
+        return json.loads(raw) if raw else None
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def parse_preferences(raw: str | None) -> dict:
+    """Validate each option independently so one bad field cannot undo a mute."""
+    saved = _json_value(raw)
+    defaults = {name: enabled for name, (_, enabled) in OPTIONS.items()}
+    defaults["quiet"] = False
+    if not isinstance(saved, dict):
+        saved = {}
+    for name in defaults:
+        value = saved.get(name)
+        if type(value) is bool:
+            defaults[name] = value
+        elif type(value) is int and value in (0, 1):
+            defaults[name] = bool(value)
+    digest = saved.get("digest")
+    defaults["digest"] = str(digest) if type(digest) in (int, str) and str(digest) in DIGEST_MINUTES else "0"
+    return defaults
 
 
 def preferences(tg_id: int, *, database=None) -> dict:
     key = preference_key(tg_id)
-    if database is None:
-        raw = get_setting(key)
-    else:
-        row = database.get(Setting, key)
-        raw = row.value if row is not None else None
-    saved = json.loads(raw or "{}")
-    return {**{key: enabled for key, (_, enabled) in OPTIONS.items()}, "quiet": False, "digest": "0", **saved}
+    # Session.get uses the integer primary key. Keep this lookup in the
+    # caller's transaction, including its uncommitted preference changes.
+    raw = (get_setting(key) if database is None else
+           database.scalar(select(Setting.value).where(Setting.key == key)))
+    return parse_preferences(raw)
 
 
-def set_preference(tg_id: int, key: str, value) -> None:
-    policy = preferences(tg_id)
-    policy[key] = value
-    set_setting(preference_key(tg_id), json.dumps(policy))
+def set_preference(tg_id: int, key: str, value) -> dict:
+    """Serialize changes to the same JSON row, including concurrent first writes."""
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+    if key == "digest":
+        if value not in DIGEST_MINUTES:
+            raise ValueError("Invalid digest interval")
+    elif key not in (*OPTIONS, "quiet") or (value is not None and type(value) is not bool):
+        raise ValueError("Invalid notification option")
+    name = preference_key(tg_id)
+    ensure_schema()
+    with session() as s, s.begin():
+        begin_sqlite_immediate(s)
+        insert = sqlite_insert if s.get_bind().dialect.name == "sqlite" else pg_insert
+        s.execute(insert(Setting).values(key=name, value="{}").on_conflict_do_nothing(index_elements=[Setting.key]))
+        row = s.scalar(select(Setting).where(Setting.key == name).with_for_update())
+        policy = parse_preferences(row.value)
+        policy[key] = not policy[key] if value is None else value
+        row.value = json.dumps(policy)
+        return policy
+
+
+def daily_candidates(category: str) -> list:
+    # Join on the exact textual key. A malformed suffix must never be cast
+    # to bigint or prevent other recipients from receiving their summaries.
+    query = (select(Worker, Setting.value)
+             .join(Setting, Setting.key == PREFERENCE_PREFIX + cast(Worker.tg_id, String))
+             .where(Worker.tg_id > 0, Worker.is_approved.is_(True), Worker.is_blocked.is_(False),
+                    ~exists().where(WorkerNotification.worker_id == Worker.id,
+                                    WorkerNotification.category == category))
+             .order_by(Worker.id).execution_options(yield_per=200))
+    with session() as s:
+        result = []
+        for worker, raw in s.execute(query):
+            if parse_preferences(raw)["daily"]:
+                result.append(worker)
+                if len(result) == 20:
+                    break
+        return result
+
+
+def seen_ids(raw: str | None) -> list[int]:
+    saved = _json_value(raw)
+    if not isinstance(saved, list):
+        return []
+    return [v for v in saved if type(v) is int and 0 < v < 2**31][:128]
+
+
+def read_cutoff(raw: str | None) -> int:
+    if isinstance(raw, str) and len(raw) <= 10 and raw.isascii() and raw.isdecimal():
+        value = int(raw)
+        if value < 2**31:
+            return value
+    return 0
 
 
 def policy_for(tg_id: int, *, database=None) -> dict:
