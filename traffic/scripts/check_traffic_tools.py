@@ -101,8 +101,9 @@ def check_funnel_analytics(wid, other, links):
         totals, calls = query_count(lambda: report(s, wid, bot_id=8002))
         assert totals["Запустили"] == [2, 3, 3] and calls == 4, (calls, totals)
         print(f"Funnel report: {calls} SELECTs")
-    copies = [b.copy_text.text for row in worker_card(7001, "home:b:8002")[2].inline_keyboard for b in row if b.copy_text]
-    assert copies == ["https://t.me/second_bot"], copies
+    _, card, markup = worker_card(7001, "home:b:8002")
+    assert "<code>https://t.me/second_bot</code>" in card
+    assert not any(b.copy_text for row in markup.inline_keyboard for b in row)
     assert "50,0%" in worker_card(7001, "conversion:1:b:8002")[1]
     assert "50,0%" in worker_card(7001, "compare:1:0")[1]
     assert "50,0%" in owner_view("analytics:1:0")[0]
@@ -221,7 +222,7 @@ def check_tools():
         assert report(s, wid, bot_id=8002)["Запустили"][-1] == 1
     check_funnel_analytics(wid, other.id, links)
     assert mutate_worker(7001, "pause:1:b:8002")
-    assert not any(b.copy_text for row in worker_card(7001, "home:b:8002")[2].inline_keyboard for b in row)
+    assert "Для трафика" not in worker_card(7001, "home:b:8002")[1]
     with db.session() as s:
         assert not bot_funnel(s, s.get(FunnelBot, 8001)).paused
     assert mutate_worker(7001, "pause:0:b:8002")

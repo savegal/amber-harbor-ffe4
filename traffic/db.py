@@ -989,6 +989,30 @@ class TransitionChannel(Base):
     )
 
 
+class TransitionCleanup(Base):
+    """One explicit opt-in per confirmed channel. No row means off."""
+    __tablename__ = "transition_cleanup"
+    transition_id: Mapped[int] = mapped_column(ForeignKey("transition_channels.id", ondelete="CASCADE"), primary_key=True)
+    channel_id: Mapped[int] = mapped_column(BigInteger)
+    mode: Mapped[str] = mapped_column(String(8), default="off")
+    generation: Mapped[str] = mapped_column(String(12))
+    next_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), index=True)
+    cooldown: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    cursor: Mapped[int] = mapped_column(BigInteger, default=0)
+    ordinary: Mapped[int] = mapped_column(BigInteger, default=0)
+    note: Mapped[str] = mapped_column(String(240), default="")
+
+
+class TransitionSubscriber(Base):
+    """A decision survives retries, stopping and restarting the same binding."""
+    __tablename__ = "transition_subscribers"
+    transition_id: Mapped[int] = mapped_column(ForeignKey("transition_cleanup.transition_id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer)
+    premium: Mapped[Optional[bool]] = mapped_column(Boolean)
+    outcome: Mapped[str] = mapped_column(String(12), default="seen")
+
+
 class TransitionPostCandidate(Base):
     """A later channel post containing a known link of the connected traffer."""
 

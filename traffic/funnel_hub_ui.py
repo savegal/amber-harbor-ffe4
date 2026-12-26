@@ -8,7 +8,7 @@ from aiogram import F
 from aiogram.exceptions import TelegramAPIError, TelegramNotFound, TelegramUnauthorizedError
 from aiogram.filters import StateFilter
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
@@ -40,7 +40,6 @@ class FunnelToken(StatesGroup):
 
 def buttons(*rows):
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=label, copy_text=CopyTextButton(text=route)) if style == ["copy"] else
         InlineKeyboardButton(text=label, url=route) if route.startswith("https://") else
         InlineKeyboardButton(text=label, callback_data=route, style=style[0] if style else None)
         for label, route, *style in row
@@ -365,7 +364,6 @@ def worker_card(tg_id, action):
         if link and identity.status == "online" and not funnel.paused and funnel.enabled:
             public_url = f"https://t.me/{identity.username}"
             text += f"\n\nДля трафика · <code>{escape(public_url)}</code>"
-            buttons_rows.append((("⧉ Скопировать ссылку на бота", public_url, "copy"),))
         if identity.status != "invalid":
             buttons_rows.append((("⚙ Открыть настройки в своём боте", f"https://t.me/{identity.username}?start=admin"),))
         buttons_rows.extend([

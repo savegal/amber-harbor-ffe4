@@ -834,6 +834,7 @@ from aiogram.exceptions import (
     TelegramUnauthorizedError,
 )
 from telegram_mutations import telegram_mutation_gate
+import transition_cleanup as _transition_cleanup
 from transition_posts import (
     link_fingerprint,
     snapshot_from_message,
@@ -6613,15 +6614,8 @@ def _render_offer_links(
         detail_start = len(lines)
         if total_pages > 1:
             lines.extend([f"*Ссылки {start_idx + 1}–{min(end_idx, len(links))} из {len(links)}*", ""])
-        copy_buttons = []
         for idx, link in enumerate(page_links, start=start_idx + 1):
             link_url = (getattr(link, "invite_link", "") or "").strip()
-            if (offer_is_open and not archive_view and 0 < len(link_url) <= 256
-                    and _funnel_ui.valid_link(link, worker.id, ofr)):
-                copy_buttons.append(InlineKeyboardButton(
-                    text="⧉ Скопировать ссылку" if len(page_links) == 1 else f"⧉ №{idx}",
-                    copy_text=CopyTextButton(text=link_url),
-                ))
             link_count = int(counts_by_link.get(link_url, 0))
             link_delta = int(link_deltas.get(link_url, 0))
             amount = (int(earnings_by_link.get(link_url, 0))
@@ -6639,9 +6633,8 @@ def _render_offer_links(
                 show_today=quick_links,
                 today=link_today["links"].get(link_url, 0) if link_today is not None else None))
             lines.append("")
-        if copy_buttons:
-            lines.append("Кнопка ⧉ копирует ссылку с тем же номером." if len(page_links) > 1
-                         else "Нажми ⧉, чтобы скопировать ссылку.")
+        if offer_is_open and not archive_view:
+            lines.append("Нажми на ссылку, чтобы скопировать.")
         if subscriber_basis:
             lines.append("ⓘ По ссылкам — заявки. Оплата за подписчиков считается отдельно.")
         elif not breakdown_is_exact:
@@ -6651,8 +6644,6 @@ def _render_offer_links(
         text = "\n".join(lines)
 
         kb = InlineKeyboardBuilder()
-        if copy_buttons:
-            kb.row(*copy_buttons)
         if total_pages > 1:
             kb.row(*build_pagination_row(
                 page=page,
@@ -14531,8 +14522,6 @@ async def cb_offer_take(c: CallbackQuery, state: FSMContext | None = None):
     # Безопасность: экранируем название оффера
     title_escaped = _md_escape(ofr_title)
     link_kb = InlineKeyboardBuilder()
-    if 0 < len(invite) <= 256:
-        link_kb.row(InlineKeyboardButton(text="⧉ Скопировать ссылку", copy_text=CopyTextButton(text=invite)))
     if _transition_automation_enabled():
         link_kb.button(text="≋ Настроить переходник", callback_data="transition:menu:traffic")
     with session() as s:
@@ -46086,7 +46075,7 @@ async def _transition_member_checks(
         if bot_status not in {"administrator", "creator", "owner"}:
             return False, None, "Добавь бота администратором этого канала.", True
         if bot_status == "administrator" and not bool(getattr(bot_member, "can_edit_messages", False)):
-            return False, None, "Предоставь боту право «Изменение сообщений». Другие права не нужны.", True
+            return False, None, "Для автозамены дай боту право «Изменение сообщений».", True
         return True, chat, "", True
     except TelegramRetryAfter as exc:
         return False, None, f"Telegram временно ограничил частоту проверок. Повтори через {int(exc.retry_after or 1)} сек.", False
@@ -46133,6 +46122,8 @@ def _transition_setup_text() -> str:
         "*исходную* публикацию: добавь один символ и сохрани, не удаляя ссылку.\n\n"
         "*Для обоих вариантов*\n"
         "Бот должен быть администратором канала с правом «Изменение сообщений». "
+        "После подтверждения канала в его карточке появится «Аудитория и чистка». "
+        "Чистка выключена по умолчанию. Право блокировать участников нужно только для чистки.\n\n"
         "Нажми «Начать привязку» "
         "и перешли боту именно публикацию из канала. Бот подтвердит готовность, "
         "когда увидит одну твою ссылку в исходной публикации.\n\n"
@@ -46277,6 +46268,8 @@ def _transition_menu_markup(
                     ),
                     callback_data=f"transition:candidate:{int(candidate['id'])}",
                 )
+        if not summary.get("binding_pending"):
+            kb.button(text="▤ Аудитория и чистка", callback_data=f"ta:view:{transition_id}")
         kb.button(
             text="⌫ Отвязать переходник",
             callback_data=f"transition:unlink:{transition_id}:{transition_version}",
@@ -46415,6 +46408,7 @@ async def _render_transition_menu(c: CallbackQuery, *, notice: str | None = None
     return True
 
 
+_transition_cleanup.register(dp)
 _transition_return_routes: OrderedDict[int, str] = OrderedDict()
 
 
@@ -51486,6 +51480,7 @@ if __name__ == "__main__":
         heartbeat_task: asyncio.Task | None = None
         offer_auto_start_task: asyncio.Task | None = None
         transition_dispatcher_task: asyncio.Task | None = None
+        transition_cleanup_task: asyncio.Task | None = None
         funnel_notice_task: asyncio.Task | None = None
         traffic_link_policy_task: asyncio.Task | None = None
         autoresponder_task: asyncio.Task | None = None
@@ -51604,6 +51599,7 @@ if __name__ == "__main__":
             offer_auto_start_task = asyncio.create_task(
                 _offer_auto_start_dispatcher(), name="offer_auto_start_dispatcher"
             )
+            transition_cleanup_task = asyncio.create_task(_transition_cleanup.run(bot), name="transition_cleanup")
             transition_dispatcher_task = asyncio.create_task(
                 _transition_job_dispatcher(), name="transition_job_dispatcher"
             )
@@ -51758,6 +51754,7 @@ if __name__ == "__main__":
                 heartbeat_task,
                 offer_auto_start_task,
                 transition_dispatcher_task,
+                transition_cleanup_task,
                 autoresponder_task,
                 recruitment_task,
                 channel_admin_task,

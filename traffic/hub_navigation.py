@@ -28,7 +28,7 @@ _VIEWS = re.compile(
     r"|days:(?:7|30)(?::[0-2])?|breakdown:[0-9]+|breakoffer:[0-9]+:[0-9]+:[0-9]+"
     r"|offers(?::[0-9]+)?|links:[0-9]+(?::[0-9]+)?)(?::b:[0-9]+)?"
     r"|afb:(?:home(?::[0-9]+)?|worker:[0-9]+(?::[0-9]+)?|analytics:(?:1|7|30):[0-9]+)"
-    r"|ar:home|ts:list:[0-9]+:[0-9]+:[0-9]+"
+    r"|ta:view:[0-9]+|ar:home|ts:list:[0-9]+:[0-9]+:[0-9]+"
     r"|wc:r:[0-9a-f]{32})\Z"
 )
 _INELIGIBLE = re.compile(r":(?:confirm|apply|save|toggle|delete|cancel|reset|set|grant|revoke|approve|reject|pay|block|unblock)(?::|$)")

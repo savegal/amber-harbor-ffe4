@@ -630,6 +630,7 @@ def worker_transition_summary(worker_id: int, transition_id=None) -> dict[str, A
                 transition.channel_username,
                 int(transition.message_id),
             ),
+            "binding_pending": bool(transition.binding_pending),
             "auto_enabled": bool(transition.auto_replace_enabled),
             "status": status,
             "status_reason": status_reason,
@@ -1236,6 +1237,9 @@ def save_binding_tx(
                 TransitionPostCandidate.transition_id == int(transition.id)
             )
         )
+    if transition.id and not keeps_channel_claim:
+        from db import TransitionCleanup
+        s.execute(delete(TransitionCleanup).where(TransitionCleanup.transition_id == transition.id))
     transition.channel_id = int(channel_id)
     transition.binding_pending = awaiting_confirmation and not keeps_channel_claim
     if awaiting_confirmation:
