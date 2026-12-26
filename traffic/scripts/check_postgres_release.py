@@ -26,7 +26,7 @@ def main() -> int:
         return 0
     import psycopg
     from psycopg import sql
-    from sqlalchemy import event, select, text
+    from sqlalchemy import event, inspect, select, text
     from sqlalchemy.engine import make_url
 
     parsed = make_url(admin_url)
@@ -51,13 +51,28 @@ def main() -> int:
         from stats_service import build_worker_total_snapshot, build_admin_global_snapshot
 
         db.ensure_schema()
-        # Existing PostgreSQL installs may still need the callback idempotency key.
+        # Exercise startup with an older schema that lacks worker fields and
+        # the callback idempotency key.
         with db.engine.begin() as connection:
             connection.exec_driver_sql(
                 "ALTER TABLE worker_offer_links DROP COLUMN creation_request_key"
             )
+            connection.exec_driver_sql(
+                "ALTER TABLE workers DROP COLUMN last_started_at, DROP COLUMN broadcast_fail_count"
+            )
+
+        def reject_sqlite_pragma(_conn, _cursor, statement, _parameters, _context, _executemany):
+            assert not statement.lstrip().upper().startswith("PRAGMA"), statement
+
+        event.listen(db.engine, "before_cursor_execute", reject_sqlite_pragma)
         db._SCHEMA_READY = False
-        db.ensure_schema()
+        try:
+            db.ensure_schema()
+        finally:
+            event.remove(db.engine, "before_cursor_execute", reject_sqlite_pragma)
+        columns = {column["name"]: column for column in inspect(db.engine).get_columns("workers")}
+        assert columns["last_started_at"]["type"].timezone
+        assert columns["broadcast_fail_count"]["default"] == "0"
 
         # A reader of an already migrated table must not block schema setup.
         def set_short_lock_timeout(connection):

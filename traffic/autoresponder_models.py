@@ -34,6 +34,7 @@ class ReplyWorkerAccess(Base):
     denied: Mapped[bool] = mapped_column(Boolean, default=False)
     revision: Mapped[int] = mapped_column(Integer, default=0)
     pairing_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    link_resume_required: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
 
 
 class ReplyAccount(Base):

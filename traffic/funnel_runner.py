@@ -21,9 +21,12 @@ from funnel_dialog import (
     Screen, admin_action, admin_prompt, due_reminders, duplicate_notice, keyboard,
     record_exposure, reminder_result, send_screen, viewer_action,
 )
+from funnel_models import ExtraFunnel, bot_funnel
 from funnel_models import Funnel, FunnelBot, FunnelOutbox, FunnelViewer
-from funnel_delivery import deliver_broadcast, deliver_outbox, download_attachment, send_payload, update_outbox_result
-from funnel_service import check_route_status, change_status, route, utcnow
+from funnel_delivery import (
+    deliver_broadcast, deliver_outbox, download_attachment, download_phrases, send_payload, update_outbox_result,
+)
+from funnel_service import check_worker_routes, change_status, route, utcnow
 from notifier_control import decrypt_token
 from offer_tool_links import FUNNEL, active_slots, globally_enabled, provision, reconcile_tools, recover_created_invites
 from telegram_client import create_telegram_bot
@@ -53,20 +56,24 @@ def desired_bots():
     with session() as s:
         if not globally_enabled(s):
             return {}
-        rows = s.execute(select(FunnelBot, Funnel.generation, Worker.tg_id).join(
-            Funnel, Funnel.bot_id == FunnelBot.bot_id,
-        ).join(Worker, Worker.id == Funnel.worker_id).where(
-            Funnel.enabled.is_(True), Worker.is_approved.is_(True), Worker.is_blocked.is_(False),
-            FunnelBot.status.not_in(("archived", "invalid")),
-        ))
-        return {row.bot_id: (generation, tg_id, row.ciphertext, row.offset) for row, generation, tg_id in rows}
+        result = {}
+        for model in (Funnel, ExtraFunnel):
+            rows = s.execute(select(FunnelBot, model.generation, Worker.tg_id).join(
+                model, model.bot_id == FunnelBot.bot_id,
+            ).join(Worker, Worker.id == model.worker_id).where(
+                model.enabled.is_(True), Worker.is_approved.is_(True), Worker.is_blocked.is_(False),
+                FunnelBot.status.not_in(("archived", "invalid")),
+            ))
+            result.update({row.bot_id: (generation, tg_id, row.ciphertext, row.offset)
+                           for row, generation, tg_id in rows})
+        return result
 
 
 def persist_offset(bot_id, generation, offset):
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
         identity = s.get(FunnelBot, bot_id)
-        funnel = s.get(Funnel, identity.worker_id) if identity else None
+        funnel = bot_funnel(s, identity)
         if not funnel or funnel.generation != generation or funnel.bot_id != bot_id:
             return False
         identity.offset = offset
@@ -80,15 +87,16 @@ def clear_test(bot_id, user_id):
             s.delete(viewer)
 
 
-def reminder_link_current(bot_id, generation, link_id):
-    from funnel_service import available
+def reminder_link_current(bot_id, generation, link_id, user_id=None, test=False):
+    from funnel_service import available, viewer_route
 
     with session() as s:
         identity = s.get(FunnelBot, bot_id)
-        funnel = s.get(Funnel, identity.worker_id) if identity else None
+        funnel = bot_funnel(s, identity)
         if not available(s, funnel, identity) or funnel.generation != generation or funnel.paused:
             return False
-        _, link = route(s, funnel)
+        viewer = s.get(FunnelViewer, (bot_id, user_id, test)) if user_id is not None else None
+        _, link = viewer_route(s, funnel, viewer) if viewer else route(s, funnel)
         return bool(link and link.id == link_id)
 
 
@@ -171,7 +179,7 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
                 await db(clear_test, bot_id, uid)
                 screen = await db(viewer_action, bot_id, generation, uid, update.update_id, "start", test=True)
                 if screen:
-                    if screen.invitation and not await db(reminder_link_current, bot_id, generation, screen.invitation[0]):
+                    if screen.invitation and not await db(reminder_link_current, bot_id, generation, screen.invitation[0], uid, True):
                         screen = Screen("Ссылка обновилась. Запустите тест ещё раз.")
                     append_button(screen, "‹ К предпросмотру", "fa:preview")
                     if await send_screen(bot, update, screen, fresh=True):
@@ -191,7 +199,14 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
                     prompts.pop(uid, None)
         elif not query and uid in prompts and not command.startswith("/"):
             args, version = prompts[uid]
-            if args[0] == "media":
+            phrases = args[0] == "field" and args[2:3] == ["phrases"]
+            if phrases and message.document:
+                try:
+                    content = await download_phrases(bot, message.document)
+                except ValueError as exc:
+                    await send_screen(bot, update, Screen(str(exc)))
+                    return
+            elif args[0] == "media":
                 try:
                     content = "-" if content == "-" else await download_attachment(bot, message)
                 except ValueError as exc:
@@ -203,10 +218,15 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
             targets = list(dict.fromkeys(message_link_targets(message)))
             if len(targets) == 1 and args[0] == "custom_url":
                 content = targets[0]
+            elif targets and phrases:
+                await send_screen(bot, update, Screen("Пришлите фразы обычным текстом без скрытых ссылок или файлом TXT."))
+                return
             elif targets and args[0] != "media":
                 content = "\n".join([content, *targets])
             screen = await db(admin_action, bot_id, generation, uid, args, expected=version, value=content)
-            if not screen.retry_input:
+            if screen.next_prompt:
+                prompts[uid] = screen.next_prompt
+            elif not screen.retry_input:
                 prompts.pop(uid, None)
             await send_screen(bot, update, screen)
         elif data.startswith("fv:") or not query:
@@ -226,7 +246,7 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
             if result and result.duplicate and getattr(message, "media_group_id", None):
                 return message.media_group_id
             invitation = result.invitation if result else None
-            if invitation and not await db(reminder_link_current, bot_id, generation, invitation[0]):
+            if invitation and not await db(reminder_link_current, bot_id, generation, invitation[0], uid, uid == owner_id):
                 if result and result.outbox_id:
                     await db(update_outbox_result, result.outbox_id, status="superseded", error="link_changed")
                 result = Screen("Ссылка обновилась. Откройте /start.", alert=bool(query))
@@ -284,7 +304,7 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
             if not items:
                 return
             uid, link_id, screen = items[0]
-            if link_id and not await db(reminder_link_current, bot_id, generation, link_id):
+            if link_id and not await db(reminder_link_current, bot_id, generation, link_id, uid):
                 await db(reminder_result, bot_id, uid, False, 1)
                 continue
             try:
@@ -371,39 +391,62 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
 def allocation_work():
     from autoresponder_models import ReplyLinkAutomation
     from db import TransitionChannel
-    from transition_runtime import sole_open_offer_tx
+    from offer_tool_links import slot_offers
 
     with session() as s:
-        offer = sole_open_offer_tx(s)
-        funnels = list(s.scalars(select(Funnel.worker_id).where(Funnel.bot_id.is_not(None))))
-        if not offer:
-            return None, {}, funnels
-        workers = set(funnels)
+        funnels = [(wid, bid) for model in (Funnel, ExtraFunnel)
+                   for wid, bid in s.execute(select(model.worker_id, model.bot_id).where(model.bot_id.is_not(None)))]
+        workers = {wid for wid, _ in funnels}
         workers.update(s.scalars(select(ReplyLinkAutomation.worker_id).where(ReplyLinkAutomation.enabled.is_(True))))
         workers.update(s.scalars(select(TransitionChannel.worker_id).where(TransitionChannel.auto_replace_enabled.is_(True))))
-        eligible = {}
+        eligible = []
         for worker_id in sorted(workers):
             slots, _ = active_slots(s, worker_id)
-            if slots:
-                eligible[worker_id] = FUNNEL in slots or len(slots) > 1
-        return offer.id, eligible, funnels
+            by_offer = {}
+            for slot, offer in slot_offers(s, slots).items():
+                by_offer.setdefault(offer.id, set()).add(slot)
+            eligible.extend((worker_id, offer_id, any(k.startswith(FUNNEL) for k in current) or len(current) > 1)
+                            for offer_id, current in by_offer.items())
+        return eligible, funnels
+
+
+async def allocation_cycle(primary, db, failures):
+    from offer_tool_links import notify_allocation_delay
+    from time import monotonic
+
+    await db(recover_created_invites)
+    work, funnels = await db(allocation_work)
+    active = {(worker_id, offer) for worker_id, offer, _ in work}
+    for key in failures.keys() - active:
+        failures.pop(key)
+    for worker_id, offer, create_missing in work:
+        key = worker_id, offer
+        try:
+            if create_missing:
+                await provision(primary, worker_id, offer, db)
+            pending = await db(reconcile_tools, worker_id, offer)
+        except Exception as exc:
+            LOG.warning("Allocation for worker %s failed (%s)", worker_id, type(exc).__name__)
+            pending = True
+        if pending:
+            started = failures.setdefault(key, monotonic())
+            if started is not None and monotonic() - started >= 300:
+                await db(notify_allocation_delay, worker_id)
+                failures[key] = None
+        else:
+            failures.pop(key, None)
+    for worker_id in sorted({wid for wid, _ in funnels}):
+        try:
+            await db(check_worker_routes, worker_id)
+        except Exception as exc:
+            LOG.warning("Funnel status for worker %s failed (%s)", worker_id, type(exc).__name__)
 
 
 async def manage_links(primary, db, stop):
+    failures = {}
     while not stop.is_set():
         try:
-            await db(recover_created_invites)
-            offer, auto_workers, funnels = await db(allocation_work)
-            for worker_id, create_missing in auto_workers.items():
-                try:
-                    if create_missing:
-                        await provision(primary, worker_id, offer, db)
-                    await db(reconcile_tools, worker_id, offer)
-                except Exception as exc:
-                    # A transport error can contain the complete Bot API URL.
-                    LOG.warning("Allocation for worker %s failed (%s)", worker_id, type(exc).__name__)
-            for worker_id in funnels:
-                await db(check_route_status, worker_id)
+            await allocation_cycle(primary, db, failures)
         except Exception as exc:
             LOG.warning("Funnel allocation scan failed (%s)", type(exc).__name__)
         await asyncio.sleep(3)
@@ -463,7 +506,7 @@ def missing_schema_items(target_engine=None) -> list[str]:
     inspector = sa_inspect(checked_engine)
     existing_tables = set(inspector.get_table_names())
     required = {
-        funnel_models.Funnel.__tablename__,
+        funnel_models.Funnel.__tablename__, funnel_models.ExtraFunnel.__tablename__,
         funnel_models.FunnelTemplate.__tablename__,
         funnel_models.FunnelBot.__tablename__,
         funnel_models.FunnelViewer.__tablename__,
@@ -475,6 +518,7 @@ def missing_schema_items(target_engine=None) -> list[str]:
         funnel_models.ToolInviteAttempt.__tablename__,
         autoresponder_models.ReplyAccount.__tablename__,
         autoresponder_models.ReplyProfile.__tablename__,
+        autoresponder_models.ReplyWorkerAccess.__tablename__,
         autoresponder_models.ReplyLinkAutomation.__tablename__,
         autoresponder_models.ReplyLinkJob.__tablename__,
         _db.Worker.__tablename__,

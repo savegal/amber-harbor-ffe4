@@ -149,6 +149,9 @@ def kb_main(
     show_request_waves: bool = False,
     show_soft: bool = False,
     show_funnel: bool = True,
+    show_transition: bool = False,
+    show_reply: bool = False,
+    show_links: bool = False,
 ):
     """Build the worker main navigation with the primary actions first."""
     b = InlineKeyboardBuilder()
@@ -165,7 +168,10 @@ def kb_main(
         offer_callback = "offers"
 
     b.row(InlineKeyboardButton(text=offer_text, callback_data=offer_callback, style="primary"))
-    b.row(InlineKeyboardButton(text=BTN_MY_STATS, callback_data="my_stats"))
+    summary = [InlineKeyboardButton(text=BTN_MY_STATS, callback_data="my_stats")]
+    if show_links:
+        summary.append(InlineKeyboardButton(text="⧉ Мои ссылки", callback_data="hub:links"))
+    b.row(*summary)
     b.row(
         InlineKeyboardButton(text=BTN_HISTORY, callback_data="history"),
         InlineKeyboardButton(text=BTN_PAYOUT, callback_data="payout:traffic"),
@@ -175,8 +181,15 @@ def kb_main(
     if show_project_top:
         secondary_row.append(InlineKeyboardButton(text="✦ Топ", callback_data="project_top"))
     b.row(*secondary_row)
+    tools = []
     if show_funnel:
-        b.row(InlineKeyboardButton(text="◈ Бот-воронка", callback_data="fb:home"))
+        tools.append(InlineKeyboardButton(text="◈ Бот-воронка", callback_data="fb:home"))
+    if show_transition:
+        tools.append(InlineKeyboardButton(text="≋ Переходник", callback_data="transition:menu:traffic"))
+    if tools:
+        b.row(*tools)
+    if show_reply:
+        b.row(InlineKeyboardButton(text="◎ Автоответчик", callback_data="ar:home"))
 
     if show_soft:
         b.row(InlineKeyboardButton(text=BTN_HUB_TIKTOK, callback_data="hub:soft"))
@@ -365,9 +378,10 @@ def kb_offer_card(
     if show_stop is None:
         show_stop = bool(is_admin)
     b = InlineKeyboardBuilder()
+    links_route = links_callback or f"offer_links:{offer_id}"
     b.button(
         text="→ Ссылки" if is_admin or show_admin_stats or show_stop else "→ Мои ссылки",
-        callback_data=links_callback or f"offer_links:{offer_id}",
+        callback_data=links_route,
     )
     if top_callback:
         b.button(text="✦ Топ", callback_data=top_callback)
@@ -381,7 +395,8 @@ def kb_offer_card(
             text="⊘ Остановить",
             callback_data=stop_callback or f"offer_stop:{offer_id}",
         )
-    b.button(text="← Назад" if is_admin or show_admin_stats or show_stop else "‹ Назад", callback_data=back_callback)
+    if back_callback != links_route:
+        b.button(text="← Назад" if is_admin or show_admin_stats or show_stop else "‹ Назад", callback_data=back_callback)
     if top_callback:
         b.adjust(2, 2, 1)
     elif show_admin_stats or show_stop:
@@ -587,6 +602,7 @@ def kb_payment_actions(
     worker_username: str | None = None,
     *,
     force_chat_fallback: bool = False,
+    allow_link: bool = True,
 ) -> InlineKeyboardMarkup:
     """Safe first-step actions for a newly received payment request."""
     b = InlineKeyboardBuilder()
@@ -594,6 +610,8 @@ def kb_payment_actions(
         InlineKeyboardButton(text="₽ Отметить оплаченным", callback_data=f"pay_approve:{payment_id}"),
         InlineKeyboardButton(text="× Отклонить", callback_data=f"pay_reject:{payment_id}"),
     )
+    if allow_link:
+        b.row(InlineKeyboardButton(text="↗ Отправить ссылку", callback_data=f"plk:{payment_id}"))
     b.row(
         build_payment_chat_button(
             payment_id,

@@ -21,7 +21,7 @@ from db import (
     InviteLinkRevocation,
     LinkPermission,
     Offer,
-    TransitionLinkHistory,
+    Setting,
     Worker,
     WorkerOfferLink,
     session,
@@ -31,31 +31,26 @@ from autoresponder_models import (
     ReplyLinkAutomation as Auto,
     ReplyLinkJob as Job,
     ReplyProfile,
+    ReplyWorkerAccess,
 )
 from autoresponder_service import (
     ReplyError,
     _notice,
     _primary,
     _worker,
-    allowed,
     now,
+    reply_link_automation_allowed,
     run_db,
-    traffer_autoresponder_feature_enabled_tx,
 )
 from invite_link_rules import OFFER_TOTAL_LINKS_LIMIT, build_invite_link_name
-from offer_tool_links import REPLY, assigned_link
+from offer_tool_links import REPLY, active_links, assigned_link, known_offer_link, link_permissions, reply_manual_key, reply_offer, valid_link
 from telegram_mutations import telegram_mutation_gate
 from transition_posts import (
-    link_fingerprint,
     normalize_url,
     replace_snapshot_link,
     utf16_length,
 )
-from transition_runtime import (
-    sole_open_offer_tx,
-    open_offer_count_tx,
-    _record_link_history_tx,
-)
+from transition_runtime import _record_link_history_tx
 
 LOG = logging.getLogger(__name__)
 
@@ -70,27 +65,7 @@ def config(s, worker_id):
 
 
 def own_source(s, worker_id, url):
-    fingerprint = link_fingerprint(url)
-    if not fingerprint:
-        return False
-    if s.scalar(
-        select(TransitionLinkHistory.id)
-        .where(
-            TransitionLinkHistory.worker_id == worker_id,
-            TransitionLinkHistory.link_fingerprint == fingerprint,
-        )
-        .limit(1)
-    ):
-        return True
-    # Main link rows may predate the historical ownership registry.
-    return any(
-        link_fingerprint(value) == fingerprint
-        for value in s.scalars(
-            select(WorkerOfferLink.invite_link).where(
-                WorkerOfferLink.worker_id == worker_id
-            )
-        )
-    )
+    return known_offer_link(s, worker_id, url)[2] is not None
 
 
 def queue(s, a, offer):
@@ -127,58 +102,7 @@ def queue(s, a, offer):
     return row
 
 
-def disable_multiple(s):
-    # The blacklist listener and UI acquire Worker before config/job rows.
-    # Keep that order here too, including when a second offer is activated.
-    worker_ids = s.scalars(select(Auto.worker_id).where(Auto.enabled.is_(True))).all()
-    if not worker_ids:
-        return 0
-    s.scalars(
-        select(Worker)
-        .where(Worker.id.in_(worker_ids))
-        .order_by(Worker.id)
-        .with_for_update()
-    ).all()
-    rows = s.scalars(
-        select(Auto)
-        .where(Auto.worker_id.in_(worker_ids), Auto.enabled.is_(True))
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    ).all()
-    for a in rows:
-        a.enabled, a.status, a.reason = (
-            False,
-            "multiple",
-            "Открыто несколько офферов. Включите автозамену вручную, когда останется один.",
-        )
-        a.version += 1
-        a.updated_at = now()
-        s.execute(
-            update(Job)
-            .where(
-                Job.worker_id == a.worker_id,
-                Job.status.in_(["queued", "processing", "retry"]),
-            )
-            .values(status="cancelled", error=a.reason)
-        )
-        worker = s.get(Worker, a.worker_id)
-        if worker and traffer_autoresponder_feature_enabled_tx(s, worker.tg_id):
-            _notice(
-                s,
-                worker.tg_id,
-                "○ <b>Автозамена ссылки автоответчика отключена</b>\n\n"
-                "Открыто несколько офферов. Текст и ссылка сохранены. Когда останется один оффер, включите автозамену в профиле вручную.",
-                "ar:home",
-            )
-    return len(rows)
-
-
-def queue_activation_tx(s, offer):
-    count = open_offer_count_tx(s)
-    if count > 1:
-        return disable_multiple(s)
-    if count != 1 or not offer.is_open:
-        return 0
+def queue_replacement_jobs(s, offer_id=None):
     # Do not hold config locks before inserting Worker-FK jobs: foreground
     # changes lock Worker first. Stale generations are checked by the runner.
     rows = s.scalars(
@@ -194,23 +118,42 @@ def queue_activation_tx(s, offer):
     total = 0
     for a in rows:
         worker = s.get(Worker, a.worker_id)
-        if allowed(worker) and traffer_autoresponder_feature_enabled_tx(s, worker.tg_id):
-            queue(s, a, offer)
-            total += 1
+        if not reply_link_automation_allowed(s, worker):
+            continue
+        profile = s.get(ReplyProfile, a.worker_id)
+        target = reply_offer(s, profile)
+        if target and (offer_id is None or target.id == offer_id):
+            _, link, _ = known_offer_link(s, a.worker_id, profile.button_url)
+            if not valid_link(link, a.worker_id, target):
+                job = queue(s, a, target)
+                if job.status == "done" or (job.status == "cancelled" and job.remote_state not in {"planned", "uncertain"}):
+                    a.version += 1
+                    queue(s, a, target)
+                total += 1
     return total
+
+
+def queue_activation_tx(s, offer):
+    return queue_replacement_jobs(s, offer.id) if offer.is_open and offer.channel_id else 0
 
 
 def snapshot_tx(s, worker_id):
     a = s.get(Auto, worker_id)
     status, reason = (a.status, a.reason) if a else ("off", "")
-    if a and a.enabled:
-        offer = sole_open_offer_tx(s)
+    access = s.get(ReplyWorkerAccess, worker_id)
+    if a and a.enabled and access and access.link_resume_required:
+        status, reason = "access_paused", "Включите автоответчик, чтобы возобновить автозамену."
+    elif a and a.enabled:
+        p = s.get(ReplyProfile, worker_id)
+        offer = reply_offer(s, p) if p else None
+        known, link, _ = known_offer_link(s, worker_id, p.button_url) if p else (False, None, None)
         if not offer:
             status, reason = (
                 "waiting",
-                "Нет единственного открытого оффера. Текущая ссылка сохранена.",
+                a.reason or ("Сторонняя ссылка сохранена." if p and p.button_url and not known else
+                             "Автозамена сохранена. Выберите ссылку открытого оффера."),
             )
-        elif a.applied_offer_id != offer.id:
+        else:
             job = s.scalar(
                 select(Job).where(
                     Job.worker_id == worker_id,
@@ -218,11 +161,14 @@ def snapshot_tx(s, worker_id):
                     Job.version == a.version,
                 )
             )
-            status, reason = (
-                ("error", job.error)
-                if job and job.status in {"failed", "unknown"}
-                else ("pending", "Обновление ссылки в очереди.")
-            )
+            if job and job.status in {"queued", "processing", "retry"}:
+                status, reason = "pending", "Обновление ссылки в очереди."
+            elif valid_link(link, worker_id, offer):
+                status, reason = "ready", ""
+            elif job and job.status in {"failed", "unknown"}:
+                status, reason = "error", job.error
+            else:
+                status, reason = "pending", "Ожидаем обновления ссылки."
     return dict(
         auto_link_enabled=bool(a and a.enabled),
         auto_link_status=status,
@@ -240,10 +186,6 @@ def set_enabled(tg_id, enabled, expected_version):
         a = a or config(s, w.id)
         p = s.get(ReplyProfile, w.id)
         if enabled:
-            if open_offer_count_tx(s) > 1:
-                raise ReplyError(
-                    "Автозамена доступна только при одном открытом оффере. Закройте лишние офферы."
-                )
             if not p or not p.active_account_id:
                 raise ReplyError("Сначала подключите рабочий аккаунт.")
             account = s.get(ReplyAccount, p.active_account_id)
@@ -264,43 +206,58 @@ def set_enabled(tg_id, enabled, expected_version):
             )
             .values(status="cancelled", error="Настройка автозамены изменена.")
         )
-        offer = sole_open_offer_tx(s) if enabled else None
+        offer = reply_offer(s, p) if enabled and reply_link_automation_allowed(s, w) else None
         if offer:
             a.status, a.reason = "pending", "Обновление ссылки в очереди."
             queue(s, a, offer)
 
 
 def manual_link_tx(s, worker_id, url):
+    _, link, _ = known_offer_link(s, worker_id, url)
+    offer = s.get(Offer, link.offer_id) if link else None
+    key = reply_manual_key(worker_id)
+    manual = s.scalar(select(Setting).where(Setting.key == key))
+    if valid_link(link, worker_id, offer):
+        if manual:
+            manual.value = str(link.id)
+        else:
+            s.add(Setting(key=key, value=str(link.id)))
+    elif manual:
+        s.delete(manual)
     a = s.get(Auto, worker_id)
     if not a or not a.enabled:
         return
     a.version += 1
     a.updated_at = now()
-    a.applied_offer_id = None
-    a.status, a.reason = "pending", "Ссылка изменена вручную; проверяю текущий оффер."
-    if not own_source(s, worker_id, url):
-        a.enabled, a.status, a.reason = (
-            False,
-            "off",
-            "Автозамена выключена: указана ссылка, не закреплённая за вами.",
-        )
+    a.applied_offer_id = offer.id if valid_link(link, worker_id, offer) else None
+    a.status = "ready" if a.applied_offer_id else "waiting"
+    a.reason = ""
+    s.execute(update(Job).where(Job.worker_id == worker_id, Job.status.in_(["queued", "retry"]))
+              .values(status="cancelled", error="Ссылка изменена вручную."))
 
 
 def response_link_tx(s, j, p):
     """Refresh only links in delayed replies, keeping their captured wording."""
     w = s.get(Worker, j.worker_id)
-    if not w or not traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
+    if not reply_link_automation_allowed(s, w):
         j.status = "cancelled"
         return False
     a = s.get(Auto, j.worker_id)
     if not a or not a.enabled:
         return True
-    offer = sole_open_offer_tx(s)
+    offer = reply_offer(s, p)
     if not offer:
         # Replacement never guesses a target with zero/multiple open offers.
         return True
-    if a.applied_offer_id != offer.id or a.status != "ready":
-        queue(s, a, offer)
+    _, link, _ = known_offer_link(s, j.worker_id, p.button_url)
+    if not valid_link(link, j.worker_id, offer):
+        job = queue(s, a, offer)
+        if job.status == "done":
+            a.version += 1
+            job = queue(s, a, offer)
+        if job.status in {"failed", "unknown", "cancelled"}:
+            j.status, j.error = "cancelled", "Нет действующей ссылки оффера для автоответа."
+            return False
         j.status, j.available_at = "queued", now() + timedelta(seconds=2)
         return False
     settings = json.loads(j.settings)
@@ -319,7 +276,7 @@ def response_link_tx(s, j, p):
                 "Ожидающий текст после замены ссылки длиннее 4096 знаков.",
             )
             w = s.get(Worker, j.worker_id)
-            if w and traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
+            if reply_link_automation_allowed(s, w):
                 _notice(
                     s,
                     w.tg_id,
@@ -356,6 +313,16 @@ def _cleanup(s, j):
     j.remote_state = "cleanup"
 
 
+def cancel_worker_link_jobs_tx(s, worker_id):
+    auto = s.get(Auto, worker_id)
+    if auto:
+        auto.version += 1
+    for job in s.scalars(select(Job).where(Job.worker_id == worker_id,
+                         Job.status.in_(["queued", "processing", "retry"]))):
+        _cleanup(s, job)
+        job.status, job.error = "cancelled", "Доступ к автоответчику отозван."
+
+
 class LinkStore:
     def reconcile(self, restart=False):
         if restart:
@@ -373,19 +340,33 @@ class LinkStore:
                             "Создание ссылки было прервано; повтор не выполняется."
                         )
         with session() as s, s.begin():
-            if open_offer_count_tx(s) > 1:
-                disable_multiple(s)
-            offer = sole_open_offer_tx(s)
-            if offer:
-                queue_activation_tx(s, offer)
+            # Older builds used this status only for temporary automatic stops.
+            active_workers = select(Worker.id).where(Worker.is_approved.is_(True), Worker.is_blocked.is_(False))
+            s.execute(update(Auto).where(Auto.enabled.is_(False), Auto.status == "multiple",
+                                         Auto.worker_id.in_(active_workers))
+                      .values(enabled=True, status="waiting", reason=""))
+        with session() as s, s.begin():
+            queue_replacement_jobs(s)
+            active = list(s.scalars(select(Auto).where(Auto.enabled.is_(True))))
+            for a in active:
+                p = s.get(ReplyProfile, a.worker_id)
+                w = s.get(Worker, a.worker_id)
+                if not p or not reply_link_automation_allowed(s, w):
+                    continue
+                known, _, source_offer = known_offer_link(s, a.worker_id, p.button_url)
+                if known and source_offer is not None and not reply_offer(s, p) and a.status != "choose_offer":
+                    a.status = "choose_offer"
+                    a.reason = "Ссылка недоступна. Выберите ссылку открытого оффера в профиле автоответчика."
+                    _notice(s, w.tg_id, a.reason, "ar:home")
             for j in s.scalars(select(Job).where(Job.remote_state == "created")):
                 a = s.get(Auto, j.worker_id)
                 w = s.get(Worker, j.worker_id)
+                p = s.get(ReplyProfile, j.worker_id)
+                offer = reply_offer(s, p) if p else None
                 if (
                     not a
                     or not a.enabled
-                    or not allowed(w)
-                    or not traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
+                    or not reply_link_automation_allowed(s, w)
                     or not offer
                     or offer.id != j.offer_id
                     or a.version != j.version
@@ -417,10 +398,9 @@ class LinkStore:
             )
             a = s.get(Auto, j.worker_id)
             p = s.get(ReplyProfile, j.worker_id)
-            offer = sole_open_offer_tx(s)
+            offer = reply_offer(s, p) if p else None
             if not (
-                allowed(w)
-                and traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
+                reply_link_automation_allowed(s, w)
                 and a
                 and a.enabled
                 and a.version == j.version
@@ -431,15 +411,6 @@ class LinkStore:
             ):
                 _cleanup(s, j)
                 j.status = "cancelled"
-                return None
-            if not own_source(s, w.id, p.button_url):
-                a.enabled, a.status, a.reason = (
-                    False,
-                    "error",
-                    "В поле «Ссылка» нет вашей личной ссылки.",
-                )
-                _cleanup(s, j)
-                j.status = "failed"
                 return None
             mode = (
                 "direct" if offer.billing_basis == "subscriber" else "approval_required"
@@ -457,7 +428,7 @@ class LinkStore:
             valid = [
                 item
                 for item in links
-                if item.expected_join_mode == mode and not item.mode_mismatch
+                if valid_link(item, w.id, offer)
             ]
             link = next(
                 (
@@ -469,9 +440,8 @@ class LinkStore:
             )
             link = assigned_link(s, w.id, offer, REPLY) or link
             if not link and links:
-                raise ReplyError(
-                    "Личная ссылка имеет неподходящий режим входа. Проверьте её в оффере."
-                )
+                if len({item.invite_link for item in links}) >= link_permissions(s, w.id, offer.id)[0]:
+                    raise ReplyError("Достигнут лимит ссылок. Проверьте режим входа или освободите место в оффере.")
             if (
                 not link
                 and s.scalar(
@@ -545,20 +515,18 @@ class LinkStore:
                 select(Auto).where(Auto.worker_id == j.worker_id).with_for_update()
             )
             p = s.get(ReplyProfile, j.worker_id)
-            sole = sole_open_offer_tx(s)
+            target = reply_offer(s, p) if p else None
             if not (
                 j.status == "processing"
                 and offer
-                and sole
-                and sole.id == j.offer_id
-                and allowed(w)
-                and traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
+                and target
+                and target.id == j.offer_id
+                and reply_link_automation_allowed(s, w)
                 and a
                 and a.enabled
                 and a.version == j.version
                 and p
                 and p.active_account_id
-                and own_source(s, w.id, p.button_url)
             ):
                 _cleanup(s, j)
                 j.status = "cancelled"
@@ -578,6 +546,7 @@ class LinkStore:
                 )
                 .order_by(WorkerOfferLink.id)
             ).all()
+            links = [item for item in links if valid_link(item, w.id, offer)]
             link = next(
                 (
                     item
@@ -590,6 +559,8 @@ class LinkStore:
             if not link:
                 if j.remote_state != "created" or not j.remote_url:
                     raise ReplyError("Telegram не вернул личную ссылку.")
+                if len({item.invite_link for item in active_links(s, w.id, offer)}) >= link_permissions(s, w.id, offer.id)[0]:
+                    raise ReplyError("Достигнут личный лимит ссылок оффера.")
                 total = s.scalar(
                     select(func.count())
                     .select_from(WorkerOfferLink)
@@ -652,6 +623,9 @@ class LinkStore:
                     "После замены текст длиннее 4096 знаков. Сократите текст и повторно включите автозамену."
                 )
             p.reply_text, p.button_url = text, link.invite_link
+            manual = s.scalar(select(Setting).where(Setting.key == reply_manual_key(w.id)))
+            if manual and manual.value != str(link.id):
+                s.delete(manual)
             _record_link_history_tx(s, link)
             if j.remote_url == link.invite_link:
                 j.remote_state = "persisted"
@@ -666,7 +640,7 @@ class LinkStore:
             )
             if (
                 normalize_url(old) != normalize_url(link.invite_link)
-                and traffer_autoresponder_feature_enabled_tx(s, w.tg_id)
+                and reply_link_automation_allowed(s, w)
             ):
                 _notice(
                     s,
@@ -699,7 +673,7 @@ class LinkStore:
             if a and a.version == j.version and a.enabled:
                 a.status, a.reason = "error", j.error
                 w = s.get(Worker, j.worker_id)
-                if w and traffer_autoresponder_feature_enabled_tx(s, w.tg_id):
+                if reply_link_automation_allowed(s, w):
                     _notice(
                         s,
                         w.tg_id,

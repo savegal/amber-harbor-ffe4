@@ -160,7 +160,7 @@ def main() -> int:
         overview_callback = FakeCallback()
         asyncio.run(app.cb_my_stats(overview_callback))
         rich, plain, markup = rendered[-1]
-        assert "<h2>▤ Моя статистика</h2>" in rich
+        assert "<h2>▤ Общая статистика</h2>" in rich
         assert '<table bordered striped compact>' in rich
         assert "Текущие периоды" in rich and "За всё время" in rich
         assert "Средства" in rich and "Начислено" not in rich
@@ -360,7 +360,7 @@ def main() -> int:
 
         # Demo-data preview helpers stay compatible with the richer screen.
         preview = app._worker_my_stats_summary_text(_snapshot(), datetime.now(timezone.utc))
-        assert "Моя статистика" in preview and "За всё время" in preview
+        assert "Общая статистика" in preview and "За всё время" in preview
         daily_preview_snapshot = _snapshot()
         daily_preview_snapshot["daily"] = [{
             "day_local": date(2026, 8, 30),

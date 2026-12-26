@@ -917,7 +917,7 @@ class TransitionLinkHistory(Base):
 
 
 class TransitionChannel(Base):
-    """One optional transition channel/post connected by one traffer."""
+    """One channel and its tracked post. A worker may own several channels."""
 
     __tablename__ = "transition_channels"
 
@@ -968,7 +968,7 @@ class TransitionChannel(Base):
     last_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_success_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     __table_args__ = (
-        UniqueConstraint("worker_id", name="uq_transition_channel_worker"),
+        Index("idx_transition_worker_channel", "worker_id", "channel_id", unique=True),
         Index(
             "idx_transition_channel_confirmed_unique",
             "channel_id",
@@ -985,6 +985,7 @@ class TransitionChannel(Base):
             "last_checked_at",
             "id",
         ),
+        {"sqlite_autoincrement": True},
     )
 
 
@@ -2705,9 +2706,12 @@ class OfferWorkerFinalLead(Base):
     source_lead_id: Mapped[int] = mapped_column(BigInteger)
     user_tg_id: Mapped[int] = mapped_column(BigInteger)
     invited_by_link: Mapped[str] = mapped_column(Text, default="")
+    invited_by_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     language_code: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     worker_price_uah: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    attribution_observed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    funnel_conversion_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     __table_args__ = (
         UniqueConstraint("offer_id", "source_lead_id", name="uq_offer_worker_final_leads_offer_source"),
         Index("idx_offer_worker_final_leads_pair", "offer_id", "worker_id"),
@@ -3027,6 +3031,18 @@ class Payment(Base):
         Index("idx_payments_status_processed", "status", "processed_at"),
         Index("idx_payments_worker_status", "worker_id", "status"),
     )
+
+class PaymentLinkDelivery(Base):
+    """Durable send reservation. Never persist the redeemable link itself."""
+    __tablename__ = "payment_link_deliveries"
+
+    payment_id: Mapped[int] = mapped_column(ForeignKey("payments.id", ondelete="CASCADE"), primary_key=True)
+    url_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    admin_id: Mapped[int] = mapped_column(BigInteger)
+    status: Mapped[str] = mapped_column(String(16))
+    message_id: Mapped[Optional[int]] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
 
 class PaymentItem(Base):
     __tablename__ = "payment_items"
@@ -3922,7 +3938,7 @@ def _verify_schema_complete() -> None:
         "offer_access_warning_deliveries": {"warning_id", "admin_tg_id"},
         "invite_link_alert_deliveries": {"worker_offer_link_id", "admin_tg_id"},
         "transition_link_history": {"worker_id", "link_fingerprint"},
-        "transition_channels": {"worker_id"},
+        "transition_channels": {"worker_id", "channel_id"},
         "transition_post_candidates": {"transition_id", "message_id"},
         "transition_jobs": {"job_key"},
         "transition_alerts": {"dedupe_key"},
@@ -4524,6 +4540,49 @@ def _migrate_transition_binding_claims() -> None:
         con.exec_driver_sql("DROP INDEX IF EXISTS idx_transition_channel_chat_unique")
 
 
+def _migrate_multiple_transitions() -> None:
+    """Keep IDs and child rows intact while removing the old per-worker constraint."""
+    from sqlalchemy.schema import CreateTable
+
+    table = TransitionChannel.__table__
+    with engine.connect() as con:
+        legacy = [u for u in inspect(con).get_unique_constraints(table.name)
+                  if u["column_names"] == ["worker_id"]]
+        if not legacy:
+            return
+        con.commit()
+        if con.dialect.name == "postgresql":
+            with con.begin():
+                for constraint in legacy:
+                    name = con.dialect.identifier_preparer.quote(constraint["name"])
+                    con.exec_driver_sql(f"ALTER TABLE transition_channels DROP CONSTRAINT IF EXISTS {name}")
+                con.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS idx_transition_worker_channel "
+                                    "ON transition_channels(worker_id, channel_id)")
+            return
+        if con.dialect.name != "sqlite":
+            raise RuntimeError("Unsupported transition_channels migration")
+        con.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        try:
+            con.exec_driver_sql("BEGIN IMMEDIATE")
+            ddl = str(CreateTable(table).compile(con)).replace(
+                "CREATE TABLE transition_channels", "CREATE TABLE transition_channels_new", 1
+            )
+            con.exec_driver_sql(ddl)
+            columns = ", ".join(column.name for column in table.columns)
+            con.exec_driver_sql(f"INSERT INTO transition_channels_new ({columns}) "
+                                f"SELECT {columns} FROM transition_channels")
+            con.exec_driver_sql("DROP TABLE transition_channels")
+            con.exec_driver_sql("ALTER TABLE transition_channels_new RENAME TO transition_channels")
+            for index in table.indexes:
+                index.create(bind=con)
+            if con.exec_driver_sql("PRAGMA foreign_key_check").first():
+                raise RuntimeError("Foreign key violation during transition migration")
+            con.commit()
+        finally:
+            con.rollback()
+            con.exec_driver_sql("PRAGMA foreign_keys=ON")
+
+
 def _backfill_transition_link_history() -> None:
     """Incrementally copy invite ownership into deletion-resistant history."""
     from transition_posts import link_fingerprint
@@ -4667,7 +4726,7 @@ def ensure_schema():
                 )
 
             init_db()  # also enables WAL for the sync engine
-            _migrate_pairing_owner_approval()
+            _migrate_autoresponder_access_columns()
             _migrate_recruitment_funnel_columns()
             _migrate_funnel_columns()
             _migrate_team_group_leave_reason_text()
@@ -4687,6 +4746,7 @@ def ensure_schema():
             _migrate_observed_invite_link_columns()
             _migrate_transition_safety_columns()
             _migrate_transition_binding_claims()
+            _migrate_multiple_transitions()
             _migrate_notifier_control_columns()
             _migrate_notifier_owner_feed()
             _migrate_audience_account_origin_column()
@@ -4773,11 +4833,14 @@ def ensure_schema():
             raise
         _SCHEMA_READY = True
 
-def _migrate_pairing_owner_approval() -> None:
+def _migrate_autoresponder_access_columns() -> None:
     with engine.begin() as connection:
-        for table, field in (("ar_pairings", "owner_approved"), ("ar_worker_access", "pairing_allowed")):
-            if field not in {column["name"] for column in inspect(connection).get_columns(table)}:
-                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {field} BOOLEAN NOT NULL DEFAULT FALSE")
+        for table, fields in (("ar_pairings", ("owner_approved",)),
+                              ("ar_worker_access", ("pairing_allowed", "link_resume_required"))):
+            columns = {column["name"] for column in inspect(connection).get_columns(table)}
+            for field in fields:
+                if field not in columns:
+                    connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {field} BOOLEAN NOT NULL DEFAULT FALSE")
 
 
 def _migrate_admin_notification_buttons() -> None:
@@ -4846,6 +4909,9 @@ def _migrate_funnel_columns() -> None:
     timestamp_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name == "postgresql" else "DATETIME"
     specifications = {
         "funnel_viewers": {
+            "offer_id": "BIGINT",
+            "assigned_link_id": "BIGINT",
+            "switch_gate_pending": "BOOLEAN NOT NULL DEFAULT FALSE",
             "reminder_kind": "VARCHAR(24) NOT NULL DEFAULT ''",
             "reminder_stage": "INTEGER NOT NULL DEFAULT -1",
             "reminder_media_sent": "BOOLEAN NOT NULL DEFAULT FALSE",
@@ -4858,6 +4924,11 @@ def _migrate_funnel_columns() -> None:
         },
         "funnel_outbox": {
             "updated_at": timestamp_type,
+        },
+        "offer_worker_final_leads": {
+            "invited_by_code": "TEXT",
+            "attribution_observed_at": timestamp_type,
+            "funnel_conversion_at": timestamp_type,
         },
     }
     with engine.begin() as connection:
@@ -5761,32 +5832,34 @@ def _migrate_offers_add_indexes():
 
 
 def _migrate_workers_add_broadcast_fields():
-    """Idempotent migration: add broadcast tracking fields to workers."""
-    try:
-        with engine.begin() as con:
-            cols = {r[1] for r in con.exec_driver_sql('PRAGMA table_info(workers)').fetchall()}
-            if 'broadcast_fail_count' not in cols:
-                con.exec_driver_sql("ALTER TABLE workers ADD COLUMN broadcast_fail_count INTEGER DEFAULT 0")
-            if 'last_broadcast_error_at' not in cols:
-                con.exec_driver_sql("ALTER TABLE workers ADD COLUMN last_broadcast_error_at DATETIME")
-            if 'approval_notified_at' not in cols:
-                con.exec_driver_sql("ALTER TABLE workers ADD COLUMN approval_notified_at DATETIME")
-            if 'rejected_at' not in cols:
-                con.exec_driver_sql("ALTER TABLE workers ADD COLUMN rejected_at DATETIME")
-            if 'last_started_bot_username' not in cols:
-                con.exec_driver_sql("ALTER TABLE workers ADD COLUMN last_started_bot_username VARCHAR(64)")
-            if 'last_started_at' not in cols:
-                con.exec_driver_sql("ALTER TABLE workers ADD COLUMN last_started_at DATETIME")
+    """Add broadcast fields to existing SQLite and PostgreSQL databases."""
+    with engine.begin() as con:
+        existing = {column["name"] for column in inspect(con).get_columns("workers")}
+        for name in (
+            "broadcast_fail_count",
+            "last_broadcast_error_at",
+            "approval_notified_at",
+            "rejected_at",
+            "last_started_bot_username",
+            "last_started_at",
+        ):
+            if name in existing:
+                continue
+            column_type = Worker.__table__.c[name].type.compile(dialect=con.dialect)
+            default = " DEFAULT 0" if name == "broadcast_fail_count" else ""
+            if_missing = " IF NOT EXISTS" if con.dialect.name == "postgresql" else ""
             con.exec_driver_sql(
-                """
-                UPDATE workers
-                SET last_started_bot_username = LOWER(REPLACE(TRIM(last_started_bot_username), '@', ''))
-                WHERE last_started_bot_username IS NOT NULL
-                  AND TRIM(last_started_bot_username) <> ''
-                """
+                f"ALTER TABLE workers ADD COLUMN{if_missing} {name} {column_type}{default}"
             )
-    except Exception:
-        pass
+        con.exec_driver_sql(
+            """
+            UPDATE workers
+            SET last_started_bot_username = LOWER(REPLACE(TRIM(last_started_bot_username), '@', ''))
+            WHERE last_started_bot_username IS NOT NULL
+              AND TRIM(last_started_bot_username) <> ''
+              AND last_started_bot_username <> LOWER(REPLACE(TRIM(last_started_bot_username), '@', ''))
+            """
+        )
 
 
 def _migrate_workers_add_fixed_price():

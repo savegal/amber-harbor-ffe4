@@ -340,6 +340,9 @@ _CALLBACK_PERMISSION_BY_HEAD: dict[str, str] = {
     "approve_rate_cancel": "workers.moderate",
     "deny": "workers.moderate",
     "reject": "workers.moderate",
+    "plk": "payments.manage",
+    "plc": "payments.manage",
+    "pls": "payments.manage",
     "pay_approve": "payments.manage",
     "pay_ok": "payments.manage",
     "pay_wallet": "payments.manage",
@@ -534,6 +537,7 @@ _OWNER_ONLY_CALLBACK_HEADS = frozenset({
 })
 
 _STATE_PERMISSION_BY_GROUP = {
+    "PaymentLinkForm": "payments.manage",
     "AdminApprovalRateFlow": "workers.moderate",
     "EditOffer": "offers.edit",
     "CreateOffer": "offers.create",

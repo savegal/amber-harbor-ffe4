@@ -1,19 +1,64 @@
 """Funnel lifecycle, offer verification and reporting through the Hub ledger."""
 
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from html import escape
+import unicodedata
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import case, exists, func, literal, or_, select, union_all, update
 
 from db import (
-    Lead, LeadIngestEvent, Offer, OfferWorkerFinal, OfferWorkerFinalLead,
+    JoinRequestFact, Lead, LeadIngestEvent, Offer, OfferWorkerFinal, OfferWorkerFinalLead,
     OfferWorkerLinkLeadSource, OfferWorkerRateOverride, SubscriberParticipation, SubscriberProjectFinalLine,
     Worker, WorkerNotification, WorkerOfferLink, begin_sqlite_immediate, session,
 )
-from funnel_models import Funnel, FunnelBot, FunnelExposure, FunnelOutbox, FunnelTemplate, FunnelViewer
-from offer_tool_links import FUNNEL, assignment, globally_enabled, live_bot, valid_link, worker_enabled
+from funnel_models import ExtraFunnel, bot_funnel, worker_funnels, Funnel, FunnelBot, FunnelExposure, FunnelOutbox, FunnelTemplate, FunnelViewer
+from offer_tool_links import assignment, globally_enabled, live_bot, valid_link, worker_enabled
+
+
+MAX_STAGE_PHRASES = 200
+MAX_PHRASE_LENGTH = 200
+STAGE_VARIANTS = 10
+
+
+def unique_phrases(lines):
+    """Keep the first spelling, ignoring blank lines, case and extra spaces."""
+    seen = set()
+    for raw in lines:
+        phrase = raw.strip()
+        key = unicodedata.normalize("NFC", " ".join(phrase.split())).casefold()
+        if key and key not in seen:
+            seen.add(key)
+            yield phrase
+
+
+def parse_phrases(value, previous=()):
+    """Validate a whole batch before changing a stage, including appended batches."""
+    lines = []
+    for number, raw in enumerate(value.lstrip("\ufeff").splitlines(), 1):
+        phrase = raw.strip()
+        if not phrase:
+            continue
+        if len(phrase) > MAX_PHRASE_LENGTH:
+            raise ValueError(f"Строка {number} · {len(phrase)} символов. Допустимо до {MAX_PHRASE_LENGTH}.")
+        if any(ord(c) < 32 and c != "\t" for c in phrase):
+            raise ValueError(f"В строке {number} есть служебные символы. Проверьте текст.")
+        lines.append(phrase)
+    if not lines:
+        raise ValueError("Список пуст. Пришлите хотя бы одну фразу.")
+    phrases = list(unique_phrases([*previous, *lines]))
+    if len(phrases) > MAX_STAGE_PHRASES:
+        raise ValueError(f"Получилось {len(phrases)} разных фраз. На этапе может быть до {MAX_STAGE_PHRASES}.")
+    return phrases, len(previous) + len(lines) - len(phrases)
+
+
+def stage_variants(bot_id, user_id, index, lines):
+    # Stable across restarts and idempotent for an already shortened viewer snapshot.
+    seed = f"{bot_id}:{user_id}:{index}:".encode()
+    return sorted(unique_phrases(lines), key=lambda p: sha256(seed + p.encode()).digest())[:STAGE_VARIANTS]
 
 
 def default_config():
@@ -27,18 +72,18 @@ def default_config():
         "stages": [
             {"text": (
                 "Поставь лайк на комментарий, из которого узнал о канале, и напиши ответ:\n"
-                "«{comment}»\n\n📸 Пришли один скриншот комментария. На нём должны быть видны твой ответ и лайк."
+                "{comment}\n\n📸 Пришли один скриншот комментария. На нём должны быть видны твой ответ и лайк."
             ), "photos": 1, "phrases": ["скинули в шапке"]},
             {"text": (
                 "Напиши 10 комментариев под видео в TikTok и поставь лайк на каждый свой комментарий.\n\n"
                 "🔎 Что искать в TikTok:\n• «актау 2012 видео»\n• «пантераа»\n• «2брата и 2 сест»\n• «три подруги»\n\n"
-                "📝 Текст комментария:\n«{comment}»\n\n"
+                "📝 Варианты комментариев\n{comment}\n\n"
                 "📸 Пришли 10 скриншотов. Можно одним альбомом. На каждом должен быть виден лайк."
             ), "photos": 10, "phrases": ["есть на что посмотреть в профиле"]},
             {"text": (
                 "Найди 5 комментариев со словами «где найти?», «где посмотреть» или «скиньте». "
                 "Ответь на них и лайкни свои ответы.\n\n"
-                "📝 Твой ответ:\n«{comment}»\n\n"
+                "📝 Варианты ответа\n{comment}\n\n"
                 "📸 Пришли 5 скриншотов. На каждом должны быть видны ответ и лайк."
             ), "photos": 5, "phrases": ["не хуже, ищи в профиле"]},
         ],
@@ -75,18 +120,22 @@ def settings(funnel):
     return cfg
 
 
-def route(s, funnel):
-    from transition_runtime import sole_open_offer_tx
+def route(s, funnel, *, allocations=None):
+    from offer_tool_links import funnel_offer, funnel_slot
 
     if funnel.auto:
-        offer = sole_open_offer_tx(s)
+        offer = funnel_offer(s, funnel)
         if not offer:
-            link = s.get(WorkerOfferLink, funnel.restored_link_id) if funnel.restored_link_id else None
-            previous = s.get(Offer, link.offer_id) if link else None
-            if valid_link(link, funnel.worker_id, previous):
-                return previous, link
             return None, None
-        link = assignment(s, funnel.worker_id, offer)[0].get(FUNNEL)
+        if allocations is None:
+            allocations = {}
+        key = (funnel.worker_id, offer.id)
+        if key not in allocations:
+            allocations[key] = assignment(s, funnel.worker_id, offer)[0]
+        link = allocations[key].get(funnel_slot(funnel))
+        if not link:
+            link = next((row for key in (funnel.manual_link_id, funnel.auto_link_id, funnel.restored_link_id)
+                         if key and valid_link(row := s.get(WorkerOfferLink, key), funnel.worker_id, offer)), None)
         return offer, link
     link = s.get(WorkerOfferLink, funnel.manual_link_id) if funnel.manual_link_id else None
     offer = s.get(Offer, link.offer_id) if link else None
@@ -101,7 +150,46 @@ def available(s, funnel, identity):
     )
 
 
-def save_identity(tg_id, bot_id, username, ciphertext, expected_generation):
+def viewer_offer_id(s, viewer):
+    if viewer.offer_id is not None:
+        return viewer.offer_id
+    link = s.get(WorkerOfferLink, viewer.reminder_link_id) if viewer.reminder_link_id else None
+    if link:
+        return link.offer_id
+    return s.scalar(select(WorkerOfferLink.offer_id).join(FunnelExposure, FunnelExposure.link_id == WorkerOfferLink.id)
+                    .where(FunnelExposure.bot_id == viewer.bot_id, FunnelExposure.user_id == viewer.user_id)
+                    .order_by(FunnelExposure.shown_at, FunnelExposure.link_id).limit(1))
+
+
+def viewer_route(s, funnel, viewer):
+    from offer_tool_links import active_links
+
+    source = viewer_offer_id(s, viewer)
+    if source is None:
+        return route(s, funnel)
+    offer = s.get(Offer, source)
+    previous_id = viewer.assigned_link_id or viewer.reminder_link_id
+    previous = s.get(WorkerOfferLink, previous_id) if previous_id else None
+    if valid_link(previous, funnel.worker_id, offer):
+        return offer, previous
+    if offer and offer.is_open:
+        if viewer.assigned_link_id is None:
+            exposed = s.scalars(select(WorkerOfferLink).join(FunnelExposure).where(
+                FunnelExposure.bot_id == viewer.bot_id, FunnelExposure.user_id == viewer.user_id,
+                WorkerOfferLink.offer_id == source, WorkerOfferLink.worker_id == funnel.worker_id,
+            ).order_by(FunnelExposure.shown_at.desc(), WorkerOfferLink.id.desc()))
+            recovered = next((row for row in exposed if valid_link(row, funnel.worker_id, offer)), None)
+            if recovered:
+                return offer, recovered
+        current, link = route(s, funnel)
+        if current and current.id == source and link:
+            return current, link
+        return offer, next((row for row in active_links(s, funnel.worker_id, offer)
+                            if valid_link(row, funnel.worker_id, offer)), None)
+    return offer, None
+
+
+def save_identity(tg_id, bot_id, username, ciphertext, expected_generation, *, target_bot_id=None, add=False):
     from notifier_control import read_control_tx
 
     with session() as s, s.begin():
@@ -109,16 +197,28 @@ def save_identity(tg_id, bot_id, username, ciphertext, expected_generation):
         worker = s.scalar(select(Worker).where(Worker.tg_id == tg_id).with_for_update())
         if not worker_enabled(worker) or not globally_enabled(s):
             return "Подключение сейчас недоступно."
-        funnel = s.get(Funnel, worker.id)
+        roots = worker_funnels(s, worker.id, lock=True)
+        funnel = roots[0] if roots else None
         if funnel and not funnel.enabled:
             return "Доступ к воронке закрыт."
+        if target_bot_id is not None:
+            funnel = next((item for item in roots if item.bot_id == target_bot_id), None)
+            if not funnel:
+                return "Бот уже отвязан. Откройте список заново."
+        if add and roots:
+            if any(item.bot_id == bot_id for item in roots):
+                return "Бот уже подключён. Для обновления токена откройте его карточку."
+            funnel = ExtraFunnel(worker_id=worker.id, config=default_config(), generation=0)
         if (funnel.generation if funnel else 0) != expected_generation:
             return "Карточка изменилась. Откройте её заново."
         if int(read_control_tx(s).get("bot_id") or 0) == bot_id:
             return "Этот бот уже используется в Proxima Hub."
         existing = s.get(FunnelBot, bot_id)
-        if existing and existing.worker_id != worker.id:
+        if existing and (existing.worker_id != worker.id or any(
+                item.bot_id == bot_id and item is not funnel for item in roots)):
             return "Этот бот уже используется в Proxima Hub."
+        if add and roots:
+            s.add(funnel)
         if not funnel:
             funnel = Funnel(worker_id=worker.id, config=default_config())
             s.add(funnel)
@@ -131,7 +231,7 @@ def save_identity(tg_id, bot_id, username, ciphertext, expected_generation):
             funnel.restored_link_id = link.id if valid_link(link, worker.id, offer) else None
             old.status, old.ciphertext = "archived", ""
             cancel_reminders(s, old.bot_id)
-        if not old or old.bot_id != bot_id:
+        if isinstance(funnel, Funnel) and (not old or old.bot_id != bot_id):
             saved = s.get(FunnelTemplate, worker.id)
             if saved:
                 funnel.config = deepcopy(saved.config)
@@ -141,7 +241,7 @@ def save_identity(tg_id, bot_id, username, ciphertext, expected_generation):
             s.add(existing)
         existing.username, existing.ciphertext, existing.status = username, ciphertext, "starting"
         funnel.bot_id = bot_id
-        funnel.generation += 1
+        funnel.generation = max([funnel.generation, *(item.generation for item in roots)]) + 1
         funnel.route_status = ""
     return None
 
@@ -168,7 +268,7 @@ def change_status(bot_id, generation, status):
         identity = s.get(FunnelBot, bot_id)
         if not identity:
             return
-        funnel = s.scalar(select(Funnel).where(Funnel.worker_id == identity.worker_id).with_for_update())
+        funnel = bot_funnel(s, identity, lock=True)
         if not funnel or funnel.bot_id != bot_id or funnel.generation != generation or identity.status == status:
             return
         identity.status = status
@@ -187,43 +287,71 @@ def change_status(bot_id, generation, status):
             ))
 
 
-def check_route_status(worker_id):
+def check_route_status(worker_id, bot_id=None):
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
-        funnel = s.scalar(select(Funnel).where(Funnel.worker_id == worker_id).with_for_update())
-        identity = live_bot(s, funnel)
-        if not available(s, funnel, identity) or funnel.paused:
+        worker = s.get(Worker, worker_id, with_for_update=True)
+        if not worker_enabled(worker):
             return
-        offer, link = route(s, funnel)
-        current = "active" if link else ("link" if offer else "offer")
-        if funnel.auto and link and funnel.auto_link_id != link.id:
-            funnel.auto_link_id = link.id
-        if funnel.restored_link_id:
-            restored = s.get(WorkerOfferLink, funnel.restored_link_id)
-            previous = s.get(Offer, restored.offer_id) if restored else None
-            if not valid_link(restored, worker_id, previous) or (offer and offer.id != previous.id):
-                funnel.restored_link_id = None
-        previous = funnel.route_status
-        if previous == current:
+        funnel = (bot_funnel(s, s.get(FunnelBot, bot_id), lock=True) if bot_id
+                  else s.get(Funnel, worker_id, with_for_update=True))
+        if not funnel or funnel.worker_id != worker_id:
             return
-        funnel.route_status = current
-        if previous != "active" or link:
+        _check_funnel_route(s, worker, funnel, {})
+
+
+def check_worker_routes(worker_id):
+    with session() as s, s.begin():
+        begin_sqlite_immediate(s)
+        worker = s.get(Worker, worker_id, with_for_update=True)
+        if not worker_enabled(worker):
             return
-        worker = s.get(Worker, worker_id)
-        s.add(WorkerNotification(
-            worker_id=worker.id, tg_id=worker.tg_id, category="funnel_link_required",
-            text="Выдача в боте-воронке приостановлена. Откройте карточку и выберите действующую ссылку открытого оффера.",
-        ))
+        allocations = {}
+        for funnel in worker_funnels(s, worker_id, lock=True):
+            if funnel.bot_id:
+                _check_funnel_route(s, worker, funnel, allocations)
+
+
+def _check_funnel_route(s, worker, funnel, allocations):
+    worker_id = worker.id
+    identity = live_bot(s, funnel)
+    if not available(s, funnel, identity) or funnel.paused:
+        return
+    offer, link = route(s, funnel, allocations=allocations)
+    current = "active" if link else ("link" if offer else "offer")
+    if funnel.auto and link and funnel.auto_link_id != link.id:
+        previous_link = s.get(WorkerOfferLink, funnel.auto_link_id) if funnel.auto_link_id else None
+        funnel.auto_link_id = link.id
+        selected = s.get(WorkerOfferLink, funnel.manual_link_id) if funnel.manual_link_id else None
+        if selected and selected.offer_id != offer.id:
+            funnel.manual_link_id = None
+        if previous_link and previous_link.offer_id != offer.id:
+            s.add(WorkerNotification(
+                worker_id=worker.id, tg_id=worker.tg_id, category="funnel_offer_changed",
+                text=f"Ссылка воронки @{identity.username} обновлена. Текущий оффер: {offer.title}",
+            ))
+    if funnel.restored_link_id:
+        restored = s.get(WorkerOfferLink, funnel.restored_link_id)
+        previous = s.get(Offer, restored.offer_id) if restored else None
+        if not valid_link(restored, worker_id, previous) or (offer and offer.id != previous.id):
+            funnel.restored_link_id = None
+    previous = funnel.route_status
+    if previous == current:
+        return
+    funnel.route_status = current
+    if previous != "active" or link:
+        return
+    s.add(WorkerNotification(
+        worker_id=worker.id, tg_id=worker.tg_id, category=f"funnel_link_required:{identity.bot_id}",
+        text=f"Выдача в боте-воронке @{identity.username} приостановлена. Откройте карточку и выберите действующую ссылку открытого оффера.",
+    ))
 
 
 def trusted_bot_urls(s, worker_id, urls):
     from urllib.parse import urlsplit
 
-    funnel = s.get(Funnel, worker_id)
-    identity = live_bot(s, funnel)
-    if not available(s, funnel, identity):
-        return set()
-    names = {"/" + identity.username.casefold()}
+    names = {"/" + identity.username.casefold() for funnel in worker_funnels(s, worker_id)
+             if available(s, funnel, identity := live_bot(s, funnel))}
     result = set()
     for url in urls:
         try:
@@ -265,12 +393,12 @@ def present(s, viewer, offer, link, shown_at):
         _after_exposure(s, func.coalesce(Lead.attribution_observed_at, Lead.created_at), shown_at),
         key_for_link(Lead.invited_by_link, Lead.invited_by_code, link),
     )
-    ingested = select(LeadIngestEvent.id).where(
-        LeadIngestEvent.source_channel_id == offer.channel_id, LeadIngestEvent.user_tg_id == viewer,
-        _after_exposure(s, LeadIngestEvent.event_at, shown_at),
-        key_for_link(LeadIngestEvent.invite_link, LeadIngestEvent.invite_code, link),
-    )
-    return bool(s.scalar(select(or_(exists(counted), exists(ingested)))))
+    evidence = [exists(select(model.user_tg_id).where(
+        model.source_channel_id == offer.channel_id, model.user_tg_id == viewer,
+        _after_exposure(s, model.event_at, shown_at),
+        key_for_link(model.invite_link, model.invite_code, link),
+    )) for model in (LeadIngestEvent, JoinRequestFact)]
+    return bool(s.scalar(select(or_(exists(counted), *evidence))))
 
 
 def offer_action_done(s, bot_id, user_id, offer):
@@ -286,44 +414,82 @@ def offer_action_done(s, bot_id, user_id, offer):
     return any(present(s, user_id, offer, exposed_link, exposure.shown_at) for exposure, exposed_link in rows)
 
 
-def _requests_fact(s, worker_id):
-    def shown(model, event_at, matches):
-        exposure = select(FunnelExposure.link_id).join(FunnelBot, FunnelExposure.bot_id == FunnelBot.bot_id).where(
-            FunnelBot.worker_id == worker_id, FunnelExposure.link_id == WorkerOfferLink.id,
-            FunnelExposure.user_id == model.user_tg_id, _after_exposure(s, event_at, FunnelExposure.shown_at),
-        ).correlate(WorkerOfferLink, model)
-        return exists(select(WorkerOfferLink.id).where(
-            WorkerOfferLink.offer_id == model.offer_id, WorkerOfferLink.worker_id == worker_id,
-            matches, exists(exposure),
-        ).correlate(model))
+def funnel_conversion_time(s, model, observed_at, cutoff=None, *, bot_id=None):
+    def shown(event_at, evidence=None):
+        criteria = [
+            WorkerOfferLink.offer_id == model.offer_id, WorkerOfferLink.worker_id == model.worker_id,
+            or_(model.invited_by_link == WorkerOfferLink.invite_link,
+                (WorkerOfferLink.invite_code != "") & (model.invited_by_code == WorkerOfferLink.invite_code)),
+            FunnelBot.worker_id == model.worker_id, FunnelExposure.user_id == model.user_tg_id,
+            _after_exposure(s, event_at, FunnelExposure.shown_at),
+        ]
+        if bot_id is not None:
+            criteria.append(FunnelExposure.bot_id == bot_id)
+        correlate = [model]
+        if evidence is not None:
+            criteria.append(or_(evidence.invite_link == WorkerOfferLink.invite_link,
+                               (WorkerOfferLink.invite_code != "") & (evidence.invite_code == WorkerOfferLink.invite_code)))
+            correlate.append(evidence)
+        return exists(select(1).select_from(WorkerOfferLink)
+                      .join(FunnelExposure, FunnelExposure.link_id == WorkerOfferLink.id)
+                      .join(FunnelBot, FunnelBot.bot_id == FunnelExposure.bot_id)
+                      .where(*criteria).correlate(*correlate))
 
+    def eligible_time(event_at):
+        return event_at <= cutoff if cutoff is not None else literal(True)
+
+    candidates = [select(case((shown(observed_at) & eligible_time(observed_at), observed_at)).label("event_at"))
+                  .correlate(model)]
+    for evidence in (JoinRequestFact, LeadIngestEvent):
+        stamp = evidence.event_at
+        candidates.append(select(func.min(stamp).label("event_at")).select_from(evidence)
+                          .join(Offer, Offer.channel_id == evidence.source_channel_id)
+                          .where(Offer.id == model.offer_id, evidence.user_tg_id == model.user_tg_id,
+                                 stamp >= Offer.start_at, eligible_time(stamp), shown(stamp, evidence))
+                          .correlate(model))
+    events = union_all(*candidates).subquery()
+    return select(func.min(events.c.event_at)).scalar_subquery()
+
+
+def _requests_fact(s, worker_id, offer_id=None, *, bot_id=None):
     def finalized(model):
         return exists(select(OfferWorkerFinal.id).where(
             OfferWorkerFinal.offer_id == model.offer_id, OfferWorkerFinal.worker_id == worker_id,
             OfferWorkerFinal.snapshot_complete.is_(True),
         ).correlate(model))
 
-    counted = select(Lead.offer_id, Lead.created_at.label("event_at"), literal(0).label("final_cents")).where(
-        Lead.worker_id == worker_id, ~finalized(Lead),
-        shown(Lead, func.coalesce(Lead.attribution_observed_at, Lead.created_at),
-              or_(Lead.invited_by_link == WorkerOfferLink.invite_link,
-                  (WorkerOfferLink.invite_code != "") & (Lead.invited_by_code == WorkerOfferLink.invite_code))),
-    )
+    counted = select(Lead.offer_id, Lead.invited_by_link.label("link_url"), Lead.invited_by_code.label("link_code"),
+                     funnel_conversion_time(s, Lead, func.coalesce(Lead.attribution_observed_at, Lead.created_at), bot_id=bot_id).label("event_at"),
+                     literal(0).label("final_cents")).where(Lead.worker_id == worker_id, ~finalized(Lead))
     frozen = OfferWorkerFinalLead
     revised_source = exists(select(OfferWorkerLinkLeadSource.id).where(
         OfferWorkerLinkLeadSource.offer_id == frozen.offer_id, OfferWorkerLinkLeadSource.worker_id == worker_id,
         OfferWorkerLinkLeadSource.source_url == frozen.invited_by_link,
     ))
     price = func.coalesce(OfferWorkerRateOverride.rate_uah, frozen.worker_price_uah)
+    finalized_at = select(OfferWorkerFinal.created_at).where(
+        OfferWorkerFinal.offer_id == frozen.offer_id, OfferWorkerFinal.worker_id == frozen.worker_id,
+    ).correlate(frozen).scalar_subquery()
+    captured = frozen.funnel_conversion_at
+    if bot_id is not None:
+        captured = case((captured.is_not(None),
+                         funnel_conversion_time(s, frozen, captured, cutoff=captured, bot_id=bot_id)))
+    converted_at = case(
+        (frozen.attribution_observed_at.is_not(None), captured),
+        else_=funnel_conversion_time(s, frozen, frozen.created_at, cutoff=finalized_at, bot_id=bot_id),
+    )
     historical = select(
-        frozen.offer_id, frozen.created_at,
+        frozen.offer_id, frozen.invited_by_link, frozen.invited_by_code, converted_at,
         case((revised_source | (price < 0), 0), else_=price),
     ).outerjoin(OfferWorkerRateOverride, (OfferWorkerRateOverride.offer_id == frozen.offer_id)
                 & (OfferWorkerRateOverride.worker_id == worker_id)).where(
         frozen.worker_id == worker_id, finalized(frozen),
-        shown(frozen, frozen.created_at, frozen.invited_by_link == WorkerOfferLink.invite_link),
     )
-    return union_all(counted, historical).subquery()
+    if offer_id is not None:
+        counted = counted.where(Lead.offer_id == offer_id)
+        historical = historical.where(frozen.offer_id == offer_id)
+    combined = union_all(counted, historical).subquery()
+    return select(combined).where(combined.c.event_at.is_not(None)).subquery()
 
 
 def _today_kyiv():
@@ -331,68 +497,167 @@ def _today_kyiv():
     return utcnow().astimezone(timezone_kyiv).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def report(s, worker_id):
+PERIODS = {1: "Сегодня", 7: "7 дней", 30: "30 дней"}
+
+
+def period_buttons(prefix, current, suffix=""):
+    return tuple((("✓ " if n == current else "") + label, f"{prefix}:{n}{suffix}")
+                 for n, label in PERIODS.items())
+
+
+@dataclass(frozen=True)
+class FunnelCohort:
+    starts: int = 0
+    entered: int = 0
+    finished: int = 0
+    shown: int = 0
+    confirmed: int = 0
+
+    def share(self, count):
+        return f"{count * 100 / self.starts:.1f}%".replace(".", ",") if self.starts else "—"
+
+    def rows(self):
+        return [(label, count, self.share(count)) for label, count in (
+            ("Запустили", self.starts), ("Продолжили", self.entered),
+            ("Завершили этапы", self.finished), ("Получили ссылку", self.shown),
+            ("Прошли проверку", self.confirmed),
+        )]
+
+
+def cohort_metrics(s, worker_id, bot_ids, days):
+    """Count each non-test viewer once per bot, even after several link changes."""
+    if days not in (1, 7, 30):
+        raise ValueError("Unsupported period")
+    if not bot_ids:
+        return {}
+    since = (_today_kyiv() - timedelta(days=days - 1)).astimezone(timezone.utc)
+    exposure = select(1).select_from(FunnelExposure).where(
+        FunnelExposure.bot_id == FunnelViewer.bot_id,
+        FunnelExposure.user_id == FunnelViewer.user_id,
+    ).correlate(FunnelViewer)
+    query = select(
+        FunnelViewer.bot_id, func.count(), func.count(FunnelViewer.entered_at),
+        func.count(FunnelViewer.finished_at), func.count(case((exists(exposure), 1))),
+        func.count(case((exists(exposure.where(FunnelExposure.confirmed_at.is_not(None))), 1))),
+    ).join_from(FunnelViewer, FunnelBot, FunnelViewer.bot_id == FunnelBot.bot_id).where(
+        FunnelViewer.bot_id.in_(bot_ids), FunnelViewer.test.is_(False),
+        FunnelViewer.started_at >= since,
+    ).group_by(FunnelViewer.bot_id)
+    if worker_id is not None:
+        query = query.where(FunnelBot.worker_id == worker_id)
+    return {bot_id: FunnelCohort(*counts) for bot_id, *counts in s.execute(query)}
+
+
+def report(s, worker_id, *, bot_id=None):
     today = _today_kyiv()
-    since = (today.astimezone(timezone.utc), (today - timedelta(days=6)).astimezone(timezone.utc), None)
-    viewers = select(FunnelViewer).join(FunnelBot, FunnelViewer.bot_id == FunnelBot.bot_id).where(
-        FunnelBot.worker_id == worker_id, FunnelViewer.test.is_(False),
-    )
+    since = (today.astimezone(timezone.utc), (today - timedelta(days=6)).astimezone(timezone.utc))
+
+    def periods(field):
+        return [func.count(case((_after_exposure(s, field, start), 1))) for start in since] + [func.count(field)]
+
+    fields = {
+        "Запустили": FunnelViewer.started_at, "Продолжили": FunnelViewer.entered_at,
+        "Завершили этапы": FunnelViewer.finished_at, "Получили напоминание": FunnelViewer.reminder_sent_at,
+    }
+    totals = s.execute(select(*(col for field in fields.values() for col in periods(field)))
+                       .select_from(FunnelViewer).join(FunnelBot, FunnelViewer.bot_id == FunnelBot.bot_id)
+                       .where(FunnelBot.worker_id == worker_id, FunnelViewer.test.is_(False),
+                              FunnelBot.bot_id == bot_id if bot_id is not None else True)).one()
+    counts = {label: list(totals[i:i + 3]) for i, label in zip(range(0, len(totals), 3), fields)}
     exposure = select(FunnelExposure).join(FunnelBot, FunnelExposure.bot_id == FunnelBot.bot_id).where(
-        FunnelBot.worker_id == worker_id,
+        FunnelBot.worker_id == worker_id, FunnelBot.bot_id == bot_id if bot_id is not None else True,
         FunnelExposure.link_id == WorkerOfferLink.id,
     )
-    counts = {}
-    for label, field in (
-        ("Запустили", FunnelViewer.started_at), ("Продолжили", FunnelViewer.entered_at),
-        ("Завершили этапы", FunnelViewer.finished_at), ("Получили напоминание", FunnelViewer.reminder_sent_at),
-    ):
-        counts[label] = [
-            s.scalar(select(func.count()).select_from(
-                viewers.where(field >= start if start else field.is_not(None)).subquery()
-            )) for start in since
-        ]
-    requests = _requests_fact(s, worker_id)
-    request_count = select(func.count()).select_from(requests)
-    counts["Заявки по показанной ссылке"] = [
-        s.scalar(request_count.where(requests.c.event_at >= start) if start else request_count) for start in since
-    ]
+    requests = _requests_fact(s, worker_id, bot_id=bot_id)
+    counts["Заявки по показанной ссылке"] = list(s.execute(select(*periods(requests.c.event_at))).one())
     for model, linked, event_at, label in (
         (SubscriberParticipation, SubscriberParticipation.current_worker_offer_link_id,
          SubscriberParticipation.current_joined_at, "Подписчики сейчас"),
         (SubscriberProjectFinalLine, SubscriberProjectFinalLine.worker_offer_link_id,
          SubscriberProjectFinalLine.joined_at, "Подписчики после сверки"),
     ):
-        query = select(func.count()).select_from(model).where(exists(
+        query = select(*periods(event_at)).select_from(model).where(exists(
             exposure.where(FunnelExposure.user_id == model.user_tg_id,
                            _after_exposure(s, event_at, FunnelExposure.shown_at))
             .correlate(model, WorkerOfferLink)
         )).where(WorkerOfferLink.id == linked, WorkerOfferLink.worker_id == worker_id)
         if model is SubscriberParticipation:
             query = query.join(Offer, model.offer_id == Offer.id).where(Offer.is_open.is_(True), model.is_present.is_(True))
-        counts[label] = [s.scalar(query.where(event_at >= start) if start else query) for start in since]
+        counts[label] = list(s.execute(query).one())
     return counts
 
 
-def report_days(s, worker_id, length):
+def report_days(s, worker_id, length, *, bot_id=None, offset=0):
     today = _today_kyiv()
-    requests = _requests_fact(s, worker_id)
-    dates = [today - timedelta(days=day) for day in range(length)]
+    requests = _requests_fact(s, worker_id, bot_id=bot_id)
+    dates = [today - timedelta(days=day) for day in range(offset, offset + length)]
     start_windows = [day.astimezone(timezone.utc) for day in dates]
     end_windows = [(day + timedelta(days=1)).astimezone(timezone.utc) for day in dates]
 
     def windows(field):
-        return [func.count(case(((field >= start) & (field < end), 1)))
+        return [func.count(case((_after_exposure(s, field, start) & ~_after_exposure(s, field, end), 1)))
                 for start, end in zip(start_windows, end_windows)]
 
     requests_per_day = s.execute(select(*windows(requests.c.event_at)).select_from(requests)).one()
     starts = s.execute(select(*windows(FunnelViewer.started_at)).select_from(FunnelViewer).join(
         FunnelBot, FunnelViewer.bot_id == FunnelBot.bot_id,
-    ).where(FunnelBot.worker_id == worker_id, FunnelViewer.test.is_(False))).one()
+    ).where(FunnelBot.worker_id == worker_id, FunnelBot.bot_id == bot_id if bot_id is not None else True, FunnelViewer.test.is_(False))).one()
     return zip(dates, starts, requests_per_day)
 
 
-def report_offers(s, worker_id, page):
-    requests = _requests_fact(s, worker_id)
-    return s.execute(select(Offer.title, func.count(), func.sum(requests.c.final_cents)).select_from(requests)
-                     .join(Offer, Offer.id == requests.c.offer_id)
-                     .group_by(Offer.id, Offer.title).order_by(Offer.id.desc()).offset(page * 8).limit(9)).all()
+def report_offers(s, worker_id, page=0, *, offer_id=None, bot_id=None):
+    exposure = select(1).select_from(FunnelExposure).join(FunnelBot).join(
+        WorkerOfferLink, WorkerOfferLink.id == FunnelExposure.link_id,
+    ).where(FunnelBot.worker_id == worker_id, FunnelBot.bot_id == bot_id if bot_id is not None else True, WorkerOfferLink.worker_id == worker_id,
+            WorkerOfferLink.offer_id == Offer.id).correlate(Offer)
+    query = select(Offer).where(exists(exposure))
+    if offer_id is not None:
+        return list(s.scalars(query.where(Offer.id == offer_id)))
+    return list(s.scalars(query.order_by(Offer.id.desc()).offset(page * 8).limit(9)))
+
+
+def report_subscriber_links(s, worker_id, offer_id, *, bot_id=None):
+    current = SubscriberParticipation
+    final = SubscriberProjectFinalLine
+    for model, link, when, amount, closed in (
+        (current, current.current_worker_offer_link_id, current.current_joined_at, literal(0), False),
+        (final, final.worker_offer_link_id, final.joined_at, final.amount_cents, True),
+    ):
+        shown = exists(select(1).select_from(FunnelExposure).join(FunnelBot).where(
+            FunnelBot.worker_id == worker_id, FunnelBot.bot_id == bot_id if bot_id is not None else True, FunnelExposure.link_id == link,
+            FunnelExposure.user_id == model.user_tg_id,
+            _after_exposure(s, when, FunnelExposure.shown_at),
+        ).correlate(model))
+        rows = select(link.label("link_id"), func.count(), func.sum(amount)).select_from(model).where(
+            model.offer_id == offer_id, shown,
+        ).group_by(link)
+        if not closed:
+            rows = rows.join(Offer, Offer.id == model.offer_id).where(
+                Offer.is_open.is_(True), current.current_worker_id == worker_id, current.is_present.is_(True),
+            )
+        else:
+            rows = rows.where(final.worker_id == worker_id)
+        yield from s.execute(rows)
+
+
+def offer_breakdown(s, worker_id, offer, *, bot_id=None):
+    links = list(s.scalars(select(WorkerOfferLink).where(
+        WorkerOfferLink.worker_id == worker_id, WorkerOfferLink.offer_id == offer.id,
+    ).order_by(WorkerOfferLink.id)))
+    names = {link.id: link.link_name for link in links}
+    by_url = {link.invite_link: link.id for link in links}
+    by_code = {link.invite_code: link.id for link in links if link.invite_code}
+    if offer.billing_basis == "subscriber":
+        rows = report_subscriber_links(s, worker_id, offer.id, bot_id=bot_id)
+    else:
+        requests = _requests_fact(s, worker_id, offer.id, bot_id=bot_id)
+        grouped = s.execute(select(requests.c.link_url, requests.c.link_code, func.count(),
+                                   func.sum(requests.c.final_cents)).where(requests.c.offer_id == offer.id)
+                            .group_by(requests.c.link_url, requests.c.link_code))
+        rows = ((by_url.get(url) or by_code.get(code), count, amount) for url, code, count, amount in grouped)
+    totals = {}
+    for link_id, count, amount in rows:
+        previous_count, previous_amount = totals.get(link_id, (0, 0))
+        totals[link_id] = (previous_count + count, previous_amount + int(amount or 0))
+    return [(names.get(link_id, "Историческая ссылка"), count, amount)
+            for link_id, (count, amount) in sorted(totals.items(), key=lambda row: row[0] or 0)]

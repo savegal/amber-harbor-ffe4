@@ -26,6 +26,7 @@ from autoresponder_models import (
     ReplyLinkAutomation as Auto,
     ReplyLinkJob as Job,
     ReplyOutgoing,
+    ReplyProfile,
 )
 from autoresponder_service import Automation, ReplyError, now
 from telegram_mutations import TelegramMutationGate
@@ -126,11 +127,12 @@ def setup(api):
     old_offer = offer(opened=False)
     old = f"https://t.me/+Old{tg}"
     personal(wid, old_offer, old)
-    repo.change(tg, "button_url", old)
+    with db.session() as s, s.begin():
+        s.get(ReplyProfile, wid).button_url = old  # Settings saved before this offer closed.
     repo.change(
         tg,
         "reply_text",
-        f"Начало {old}\nПовтор: ({old}). Другой: https://example.org/\n{old}Extra\n{old}?different=1",
+        f"Начало {old}\nПовтор: ({old}). Другой: https://example.org/\n{old}Extra",
     )
     repo.change(tg, "use_button", True)
     assert not snap["auto_link_enabled"]
@@ -176,6 +178,7 @@ async def checks():
     links.telegram_mutation_gate = TelegramMutationGate(0)
 
     c = setup(api)
+    repo.change(c["tg"], "reply_text", repo.snapshot(c["tg"])["reply_text"] + f"\n{c['old']}?different=1")
     rejected(lambda: links.set_enabled(c["tg"], True, 99))
     enable(c)
     assert engine.store.claim() is None  # No open offer; preserve the source.
@@ -268,6 +271,48 @@ async def checks():
         flush=True,
     )
 
+    # Known internal links are checked even under paid or grace access.
+    for offset, case in enumerate(("closed", "revoked", "grace", "wrong_mode", "foreign")):
+        c = setup(api)
+        oid = offer()
+        target = f"https://t.me/+Stale-{offset}"
+        link_id = personal(c["wid"], oid, target)
+        repo.change(c["tg"], "button_url", target + "?source=old")
+        repo.change(c["tg"], "reply_text", "Ваша ссылка ниже.")
+        if case == "grace":
+            fixture.store_subscriptions({str(c["tg"]): int(now().timestamp()) - 5})
+        with db.session() as s, s.begin():
+            link = s.get(db.WorkerOfferLink, link_id)
+            if case == "closed":
+                s.get(db.Offer, oid).is_open = False
+            elif case in {"revoked", "grace"}:
+                link.revoked_at, link.is_active = now(), False
+            elif case == "wrong_mode":
+                link.observed_join_mode = "direct"
+            else:
+                other = db.Worker(tg_id=800303, is_approved=True)
+                s.add(other)
+                s.flush()
+                link.worker_id = other.id
+        peer = 700020 + offset
+        fixture.capture(c["cid"], peer)
+        await fixture.apply_all(bot, replies)
+        job = repo.claim(ReplyJob)
+        await replies.process_job(bot, job)
+        with db.session() as s:
+            assert s.get(ReplyJob, job["id"]).status == "cancelled"
+            assert not s.scalar(select(ReplyOutgoing.id).where(ReplyOutgoing.worker_id == c["wid"]))
+        fresh_oid = offer()
+        fresh = f"https://t.me/+New-{offset}"
+        personal(c["wid"], fresh_oid, fresh)
+        repo.change(c["tg"], "button_url", fresh)
+        fixture.capture(c["cid"], peer, 2)
+        await fixture.apply_all(bot, replies)
+        await replies.process_job(bot, repo.claim(ReplyJob))
+        with db.session() as s:
+            assert s.scalar(select(ReplyOutgoing.status).where(ReplyOutgoing.worker_id == c["wid"])) == "sent"
+    print("PASS invalid internal URLs do not consume the 72-hour window", flush=True)
+
     # Swap in the pacing gap after job_state, just before begin_send.
     c = setup(api)
     enable(c)
@@ -315,7 +360,7 @@ async def checks():
     oid = offer()
     personal(c["wid"], oid, c["old"])
     activation(oid)
-    await run_link(bot, engine)
+    assert engine.store.claim() is None
     original_text = "a" * (4096 - len(c["old"]) - 1) + " " + c["old"]
     repo.change(c["tg"], "reply_text", original_text)
     repo.change(c["tg"], "use_button", False)
@@ -382,16 +427,19 @@ async def checks():
     version = repo.snapshot(c["tg"])["auto_link_version"]
     extra = offer(close_others=False)
     activation(extra)
-    assert not repo.snapshot(c["tg"])["auto_link_enabled"]
+    original = repo.snapshot(c["tg"])["button_url"]
+    assert repo.snapshot(c["tg"])["auto_link_enabled"]
+    assert engine.store.claim() is None
+    assert repo.snapshot(c["tg"])["button_url"] == original
     with db.session() as s, s.begin():
         s.get(db.Offer, extra).is_open = False
     engine.store.reconcile()
+    assert repo.snapshot(c["tg"])["auto_link_enabled"]
+    links.set_enabled(c["tg"], False, version)
+    engine.store.reconcile()
     assert not repo.snapshot(c["tg"])["auto_link_enabled"]
-    rejected(lambda: links.set_enabled(c["tg"], True, version))
-    enable(c)
-    await run_link(bot, engine)
     print(
-        "PASS subscriber mode; second offer disables persistently; stale button denied",
+        "PASS subscriber mode; parallel offers preserve current and manual-off settings",
         flush=True,
     )
 
@@ -465,7 +513,11 @@ async def checks():
                         db.InviteLinkRevocation.invite_link == result["remote_url"]
                     )
                 )
-                assert s.get(links.ReplyProfile, c["wid"]).reply_text == original
+                saved_text = s.get(ReplyProfile, c["wid"]).reply_text
+                if race == "manual":
+                    assert saved_text.count("https://example.net/manual") == 2 and c["old"] + "Extra" in saved_text
+                else:
+                    assert saved_text == original
                 assert not s.scalar(
                     select(db.WorkerOfferLink.id).where(
                         db.WorkerOfferLink.worker_id == c["wid"],
@@ -569,10 +621,6 @@ async def checks():
         oid = offer()
         activation(oid)
 
-        def disable_in_parallel():
-            with db.session() as other, other.begin():
-                return links.disable_multiple(other)
-
         with ThreadPoolExecutor(max_workers=1) as pool:
             with db.session() as s, s.begin():
                 worker = s.scalar(
@@ -581,7 +629,7 @@ async def checks():
                 s.scalars(
                     select(Job).where(Job.worker_id == c["wid"]).with_for_update()
                 ).all()
-                future = pool.submit(disable_in_parallel)
+                future = pool.submit(engine.store.reconcile)
                 await asyncio.sleep(0.2)
                 worker.is_blocked = True
                 s.flush()
@@ -589,13 +637,15 @@ async def checks():
         with db.session() as s:
             assert not s.get(Auto, c["wid"]).enabled
         print(
-            "PASS concurrent blacklist and multiple-offer disabling have consistent SQL lock order",
+            "PASS concurrent blacklist and link recovery have consistent SQL lock order",
             flush=True,
         )
 
     c = setup(api)
     repo.change(c["tg"], "button_url", "https://t.me/+OtherWorkersLink")
     rejected(lambda: enable(c))
+    with db.session() as s, s.begin():
+        s.get(db.Offer, c["old_offer"]).is_open = True
     repo.change(c["tg"], "button_url", c["old"])
     await fixture.feed(bot, c["tg"], "ar:autolink")
     assert any(
@@ -612,6 +662,47 @@ async def checks():
     with db.session() as s:
         assert not s.get(Auto, c["wid"]).enabled
     rejected(lambda: enable(c))
+
+    c = setup(api)
+    assert repo.snapshot(c["tg"])["reply_links_invalid"]
+    target = "https://t.me/+ManualRepair"
+    target_id = personal(c["wid"], offer(), target)
+    enable(c)
+    engine.store.reconcile()
+    assert repo.set_worker_access(999, c["wid"], True, 0)
+    engine.store.reconcile()
+    assert engine.store.claim() is None
+    from offer_tool_links import active_slots, REPLY
+    with db.session() as s:
+        assert REPLY not in active_slots(s, c["wid"])[0]
+        assert s.get(ReplyProfile, c["wid"]).button_url == c["old"]
+    assert repo.set_worker_access(999, c["wid"], False, 1)
+    restored = repo.snapshot(c["tg"])
+    assert not restored["enabled"] and restored["auto_link_status"] == "access_paused"
+    enable(c, False)
+    enable(c, True)
+    engine.store.reconcile()
+    assert engine.store.claim() is None
+    with db.session() as s:
+        assert REPLY not in active_slots(s, c["wid"])[0]
+        assert s.get(ReplyProfile, c["wid"]).button_url == c["old"]
+    await fixture.feed(bot, c["tg"], f"ar:link:{target_id}")
+    repaired = repo.snapshot(c["tg"])
+    assert repaired["button_url"] == target
+    assert repaired["auto_link_status"] == "access_paused"
+    assert repaired["reply_text"].count(target) == 2 and c["old"] + "Extra" in repaired["reply_text"]
+    assert "https://example.org/" in repaired["reply_text"] and not repaired["reply_links_invalid"]
+    repo.change(c["tg"], "enabled", True, expected_revision=repaired["revision"])
+    started = repo.snapshot(c["tg"])
+    assert started["enabled"] and started["auto_link_status"] == "ready"
+    repo.change(c["tg"], "enabled", False, expected_revision=started["revision"])
+    next_offer = offer()
+    next_url = "https://t.me/+AfterVoluntaryPause"
+    personal(c["wid"], next_offer, next_url)
+    engine.store.reconcile()
+    assert await run_link(bot, engine)
+    after_pause = repo.snapshot(c["tg"])
+    assert after_pause["button_url"] == next_url and not after_pause["enabled"]
     db.ensure_schema()  # No destructive migration and preserves existing data.
     print(
         "PASS own-link validation; real UI; blacklist invalidation; schema replay",

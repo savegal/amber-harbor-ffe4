@@ -2031,12 +2031,14 @@ def process_pending_membership_events(
     auto_stopped_offer_ids: set[int] = set()
     refinalized_offer_ids: set[int] = set()
     milestone_offer_ids: set[int] = set()
+    affected_offer_ids: set[int] = set()
     for event_id in event_ids:
         try:
             with session_factory() as s:
                 with s.begin():
                     result = _apply_membership_event_tx(s, int(event_id))
             processed += 1
+            affected_offer_ids.update(result.get("offer_summaries") or {})
             auto_stopped_offer_ids.update(result.get("auto_stopped_offer_ids") or [])
             refinalized_offer_ids.update(result.get("refinalized_offer_ids") or [])
             milestone_offer_ids.update(result.get("milestone_offer_ids") or [])
@@ -2050,6 +2052,7 @@ def process_pending_membership_events(
         "selected": len(event_ids),
         "processed": int(processed),
         "failed": failed,
+        "affected_offer_ids": sorted(affected_offer_ids),
         "auto_stopped_offer_ids": sorted(auto_stopped_offer_ids),
         "refinalized_offer_ids": sorted(refinalized_offer_ids),
         "milestone_offer_ids": sorted(milestone_offer_ids),

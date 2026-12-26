@@ -269,11 +269,17 @@ def main() -> int:
                            and "hub:traffic" in json.dumps(e["data"], ensure_ascii=False) for e in events)
                 assert not any(e["method"] == "sendRichMessage" and e["data"].get("chat_id") in (5001, 9001)
                                for e in events)
-                owner_home = next(e["data"]["rich_message"]["html"] for e in events
-                                  if e["method"] == "editMessageText" and e["data"].get("message_id") == 11)
-                assert "🎬 Кабинет TikTok" in owner_home
+                owner_home = next(e["data"] for e in events if e["method"] == "editMessageText"
+                                  and e["data"].get("chat_id") == 9001 and e["data"].get("message_id") == 11)
+                owner_html = owner_home["rich_message"]["html"]
+                assert "🎬 Кабинет TikTok" in owner_html
                 description = "Заказы и аккаунты TikTok."
-                assert owner_home.index(description) < owner_home.index("Новый заказ") < owner_home.index("<table")
+                assert owner_html.index(description) < owner_html.index("<table")
+                first_row = owner_home["reply_markup"]["inline_keyboard"][0]
+                assert len(first_row) == 1
+                new_order = first_row[0]
+                assert new_order["text"] == "＋ Новый заказ"
+                assert new_order["style"] == "success" and new_order["callback_data"]
                 offers_home, _ = app._main_menu_view(await asyncio.to_thread(app._load_hub_worker, 5001))
                 assert offers_home.index("💼 Офферы и доход") < offers_home.index("Выбери оффер и получи ссылку.")
 
@@ -853,7 +859,7 @@ def main() -> int:
                     calls.clear()
                     reject_rich = True
                     await app.dp.feed_update(app.bot, callback(8865, "my_stats:overview:pg:0:h", fresh))
-                    assert any("Моя статистика" in (getattr(method, "text", None) or "") for method in calls)
+                    assert any("Общая статистика" in (getattr(method, "text", None) or "") for method in calls)
                     assert ("‹ Назад", "hub:main") in current_keyboard()
                     reject_rich = False
 
@@ -980,7 +986,9 @@ def main() -> int:
                     calls.clear()
                     with patch.object(app, "_interface_image_photo_file_id", return_value=None):
                         await app.dp.feed_update(app.bot, private_text(8892, app.BTN_HUB_OFFERS, fresh))
-                        assert [method.__api_method__ for method in calls] == ["sendMessage"]
+                        assert [method.__api_method__ for method in calls] == ["sendRichMessage"]
+                        assert app.BTN_HUB_OFFERS in calls[0].rich_message["html"]
+                        assert "media" not in calls[0].rich_message
                         assert ("⌂ Главная", "hub:main") in current_keyboard()
                         calls.clear()
                         inline = callback(8893, "hub:traffic", fresh)
@@ -1049,6 +1057,34 @@ def main() -> int:
                     soft_notices.reset_mock()
                     await app._hub_notice_view(reader, "read:traffic", return_route="hub:n:traffic:0")
                     soft_notices.assert_not_awaited()
+
+                calls.clear()
+                with patch.object(app.bot.session, "make_request", AsyncMock(side_effect=record_telegram)):
+                    await app.dp.feed_update(app.bot, callback(8895, "hub:workspace", u_5001))
+                workspace = next(method for method in calls if getattr(method, "rich_message", None))
+                assert "Мой рабочий кабинет" in workspace.rich_message["html"]
+                assert workspace.rich_message["html"].count("<table ") == 2
+                assert ("↻ Обновить", "hub:workspace") in current_keyboard()
+
+                async def press_workspace_panel(update_id, route):
+                    trail = app._navigation.load(u_5001.id)
+                    incoming = callback(update_id, route, u_5001)
+                    query = incoming.callback_query
+                    message = query.message.model_copy(update={"message_id": trail.message_id})
+                    await app.dp.feed_update(app.bot, incoming.model_copy(update={
+                        "callback_query": query.model_copy(update={"message": message}),
+                    }))
+
+                with patch.object(app.bot.session, "make_request", AsyncMock(side_effect=record_telegram)):
+                    assert app._navigation.load(u_5001.id).current == "hub:workspace"
+                    await press_workspace_panel(8896, "hub:soft:account_list")
+                    account_panel = app._navigation.load(u_5001.id)
+                    assert account_panel.current == "hub:soft:account_list" and account_panel.previous[-1] == "hub:workspace"
+                    calls.clear()
+                    await press_workspace_panel(8897, "hub:back")
+                    assert app._navigation.load(u_5001.id).current == "hub:workspace"
+                    assert any("Мой рабочий кабинет" in method.rich_message["html"]
+                               for method in calls if getattr(method, "rich_message", None))
 
             asyncio.run(run())
         finally:

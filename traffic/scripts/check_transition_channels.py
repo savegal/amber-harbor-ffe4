@@ -801,11 +801,8 @@ def _test_database_rules() -> None:
                     )
                 )
                 assert transition.status == "active"
-                assert not transition.auto_replace_enabled
-                assert transition.disabled_reason == "multiple_open_offers"
-                transition.auto_replace_enabled = True
-                transition.disabled_reason = ""
-                transition.status = "active"
+                assert transition.auto_replace_enabled
+                assert transition.disabled_reason == ""
 
             # Rebinding a post must retain the traffer's explicit choice to
             # keep automation disabled after exact synchronization completes.
@@ -1062,14 +1059,13 @@ def _test_database_rules() -> None:
                 )
                 s.add(second)
                 s.flush()
-            # Recovery is the last safety net for two offer-creation callbacks
-            # that commit almost simultaneously.
+            # An unrelated offer must leave the existing transition job intact.
             assert runtime.recover_current_offer_jobs() == 0
             with Session() as s:
                 transitions = list(s.scalars(select(TransitionChannel)).all())
-                assert all(not bool(row.auto_replace_enabled) for row in transitions)
-                assert all(row.disabled_reason == "multiple_open_offers" for row in transitions)
-                assert s.scalar(select(TransitionJob.status)) == "skipped"
+                assert not any(row.disabled_reason == "multiple_open_offers" for row in transitions)
+                assert next(row for row in transitions if row.worker_id == active_worker_id).auto_replace_enabled
+                assert all(status == "pending" for status in s.scalars(select(TransitionJob.status)))
 
             with Session.begin() as s:
                 second = s.scalar(select(Offer).where(Offer.id != offer_id))
@@ -1083,7 +1079,9 @@ def _test_database_rules() -> None:
                     )
                 )
                 assert active_transition is not None
-                assert not active_transition.auto_replace_enabled  # no surprise auto-resume
+                assert active_transition.auto_replace_enabled
+
+            assert runtime.set_auto_enabled(active_worker_id, False)[0]
 
             with Session.begin() as s:
                 rebound = runtime.save_binding_tx(
@@ -1102,7 +1100,7 @@ def _test_database_rules() -> None:
                     },
                 )
                 assert not rebound.auto_replace_enabled
-                assert rebound.disabled_reason == "multiple_open_offers"
+                assert rebound.disabled_reason == "worker_disabled"
 
             enabled, message = runtime.set_auto_enabled(active_worker_id, True)
             assert enabled and "включена" in message.lower()
@@ -2135,6 +2133,41 @@ def _test_job_preserves_extra_links() -> None:
                     s.get(TransitionJob, unknown_job_id).remote_invite_state
                     == "uncertain"
                 )
+            with Session.begin() as s:
+                for old in s.scalars(select(Offer)):
+                    old.is_open = False
+                a = Offer(title="Выбранный", channel_id=-100822091, price_uah=300, description="", is_open=True)
+                b = Offer(title="Другой", channel_id=-100822092, price_uah=500, description="", is_open=True)
+                s.add_all([a, b])
+                s.flush()
+                choices = [WorkerOfferLink(worker_id=owner.id, offer_id=a.id, invite_link=f"https://t.me/+Selected{index}",
+                                          invite_code=f"Selected{index}", link_name=f"Ссылка {index}") for index in (1, 2)]
+                s.add_all(choices)
+                current = s.scalar(select(TransitionChannel))
+                before = {"kind": "text", "text": f"{NEW_LINK}\n{FOREIGN_LINK}", "entities": []}
+                current.status, current.status_reason = "active", ""
+                current.auto_replace_enabled, current.binding_pending = True, False
+                current.disabled_reason = ""
+                current.snapshot_json = runtime.snapshot_json(before)
+                current.content_fingerprint = snapshot_fingerprint(before)
+                current.current_link_id, current.current_offer_id = stored_created_link.id, new_offer.id
+                current.current_source_url = NEW_LINK
+                current.version += 1
+                s.flush()
+                transition_id, revision, picked, other_offer = current.id, current.version, choices[1].id, b.id
+            runtime.recover_current_offer_jobs()
+            with Session() as s:
+                assert runtime.transition_choice_tx(s, owner.id).id == transition_id
+            assert runtime.choose_transition_destination(owner.id, transition_id, revision, link_id=picked)
+            assert not runtime.choose_transition_destination(owner.id, transition_id, revision, offer_id=other_offer)
+            processed = asyncio.run(runtime.process_due_jobs(
+                bot=fake_bot, total_link_limit=50, build_link_name=lambda *_args: "unused",
+                revoke_orphan=revoke_orphan, deliver_worker_notification=deliver_notice, limit=1,
+            ))
+            assert processed == 1
+            assert fake_bot.edits[-1]["text"] == f"https://t.me/+Selected2\n{FOREIGN_LINK}"
+            with Session() as s:
+                assert s.get(TransitionChannel, transition_id).current_link_id == picked
         finally:
             runtime.session = original_session
             runtime.link_control_enabled = original_control

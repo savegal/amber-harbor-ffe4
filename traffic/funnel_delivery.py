@@ -9,16 +9,17 @@ import re
 from uuid import uuid4
 
 from aiogram.exceptions import (
-    TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter, TelegramServerError,
+    TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramNotFound, TelegramRetryAfter, TelegramServerError,
 )
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import exists, func, select, update
 
 from db import Worker, WorkerOfferLink, begin_sqlite_immediate, session
+from funnel_models import bot_funnel
 from funnel_models import (
     Funnel, FunnelBot, FunnelBroadcast, FunnelBroadcastDelivery, FunnelExposure, FunnelMedia, FunnelOutbox, FunnelViewer,
 )
-from funnel_service import available, route, utcnow
+from funnel_service import available, route, utcnow, viewer_route
 from traffic_link_policy import access, clean_text, is_allowed, known_urls
 from transition_posts import utf16_length
 
@@ -26,6 +27,7 @@ from transition_posts import utf16_length
 LOG = logging.getLogger("funnels")
 MEDIA = {"photo": ".jpg", "animation": ".gif", "video": ".mp4", "audio": ".mp3", "document": ""}
 MAX_MEDIA = 10 * 1024 * 1024
+MAX_PHRASES_BYTES = 256 * 1024
 MAX_CAPTION_UTF16 = 1024
 MAX_MESSAGE_UTF16 = 4096
 CLAIMED_TTL = timedelta(minutes=5)
@@ -61,6 +63,12 @@ def _is_caption_too_long(exc: BaseException) -> bool:
 
 def _fits_html(text: str, limit: int, display_fn) -> bool:
     return utf16_length(text) <= limit and utf16_length(display_fn(text)) <= limit
+
+
+def fits_message(text: str) -> bool:
+    from funnel_dialog import display_text
+
+    return _fits_html(text, MAX_MESSAGE_UTF16, display_text)
 
 
 def _split_line_safely(line: str, limit: int, display_fn) -> list[str]:
@@ -202,6 +210,31 @@ def deserialize_markup(data: dict | None) -> InlineKeyboardMarkup | None:
         if row
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+class _PhraseBuffer(BytesIO):
+    def write(self, data):
+        if self.tell() + len(data) > MAX_PHRASES_BYTES:
+            raise ValueError("Пришлите TXT размером до 256 КБ.")
+        return super().write(data)
+
+
+async def download_phrases(bot, document):
+    if not (document.file_name or "").lower().endswith(".txt"):
+        raise ValueError("Пришлите файл с расширением .txt в кодировке UTF-8.")
+    if (document.file_size or 0) > MAX_PHRASES_BYTES:
+        raise ValueError("Пришлите TXT размером до 256 КБ.")
+    try:
+        with _PhraseBuffer() as stream:
+            await bot.download(document.file_id, destination=stream)
+            value = stream.getvalue().decode("utf-8-sig").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError("Не удалось прочитать TXT. Сохраните файл в UTF-8 и отправьте заново.") from exc
+    except (TelegramBadRequest, TelegramNotFound, *_TRANSIENT_ERRORS) as exc:
+        raise ValueError("Не удалось скачать TXT. Список не изменён. Повторите отправку.") from exc
+    if not value or value == "-" or "\x00" in value:
+        raise ValueError("Пришлите непустой TXT в UTF-8, по одной фразе на строку.")
+    return value
 
 
 async def download_attachment(bot, message):
@@ -407,7 +440,7 @@ def _claim_broadcast(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
         identity = s.get(FunnelBot, bot_id)
-        funnel = s.get(Funnel, identity.worker_id) if identity else None
+        funnel = bot_funnel(s, identity)
         if not available(s, funnel, identity) or funnel.generation != generation or funnel.paused:
             return None
         job = s.get(FunnelBroadcast, bot_id, with_for_update=True)
@@ -647,12 +680,12 @@ async def deliver_broadcast(bot, bot_id, generation, db, limit=5, *, claim_ttl=C
 
 
 def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
-    from funnel_dialog import Screen, _viewer_config, offer_screen, render_offer, transition_url
+    from funnel_dialog import Screen, _viewer_config, offer_screen, render_offer, switch_gate_screen, transition_url
 
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
         identity = s.get(FunnelBot, bot_id)
-        funnel = s.get(Funnel, identity.worker_id) if identity else None
+        funnel = bot_funnel(s, identity)
         if not available(s, funnel, identity) or funnel.generation != generation or funnel.paused:
             return None
         now = utcnow()
@@ -691,6 +724,8 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
         viewer = s.get(FunnelViewer, (bot_id, entry.user_id, entry.test))
         stale = (
             not viewer
+            or (viewer.switch_gate_pending and entry.screen_kind in {"stage", "final"})
+            or (entry.screen_kind == "switch_gate" and not viewer.switch_gate_pending)
             or (entry.screen_kind == "intro" and (viewer.stage >= 0 or viewer.finished_at is not None))
             or (entry.screen_kind == "stage" and (viewer.finished_at is not None or viewer.stage != entry.stage))
             or (entry.screen_kind == "final" and viewer.finished_at is None)
@@ -710,15 +745,25 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
         markup_json = entry.markup_json
         link_id = entry.link_id
         offer = link = None
-        if entry.screen_kind in {"intro", "final"} and link_id is not None:
-            offer, link = route(s, funnel)
+        if entry.screen_kind in {"intro", "final", "switch_gate"} and link_id is not None:
+            original = s.get(WorkerOfferLink, link_id)
+            if original and viewer.offer_id is None:
+                viewer.offer_id = original.offer_id
+            offer, link = viewer_route(s, funnel, viewer)
+            if not original or not offer or offer.id != original.offer_id or not offer.is_open:
+                entry.status = "superseded"
+                entry.retry_at = None
+                entry.updated_at = now
+                return None
             if not link:
                 entry.retry_at = now + timedelta(seconds=5)
                 entry.updated_at = now
                 return None
             if link.id != link_id:
                 transit = transition_url(cfg)
-                if entry.screen_kind == "final":
+                if entry.screen_kind == "switch_gate":
+                    rebuilt = switch_gate_screen(offer, link)
+                elif entry.screen_kind == "final":
                     rebuilt = offer_screen(
                         render_offer(cfg["final"], offer, link, transit),
                         offer,
@@ -743,6 +788,7 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
                 text = rebuilt.text
                 markup_json = serialize_markup(rebuilt.markup)
                 link_id = link.id
+                viewer.assigned_link_id = link_id
                 entry.link_id = link_id
                 entry.media_id = rebuilt.media_id
                 entry.media_sent = False
@@ -807,7 +853,7 @@ def update_outbox_result(
                 s.add(FunnelExposure(bot_id=bot_id, user_id=user_id, link_id=link_id,
                                      shown_at=(shown_at or now).replace(microsecond=0)))
             if identity and link:
-                funnel = s.get(Funnel, identity.worker_id, with_for_update=True)
+                funnel = bot_funnel(s, identity, lock=True)
                 if funnel and funnel.auto and funnel.bot_id == bot_id:
                     _, current = route(s, funnel)
                     if current and current.id == link_id:

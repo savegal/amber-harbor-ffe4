@@ -332,7 +332,7 @@ async def checks():
         await fixture.feed(bot, 17101, "ar:home")
         ordinary = next(call for call in reversed(api.calls) if isinstance(call, (EditMessageText, SendMessage)))
         assert "Автоответчик" in ordinary.text
-        assert {"ar:edit:reply_text", "ar:edit:button_url", "ar:settings", "ar:preview"} <= callbacks(ordinary.reply_markup)
+        assert {"ar:edit:reply_text", "ar:links:0", "ar:settings", "ar:preview"} <= callbacks(ordinary.reply_markup)
         api.reject_rich = False
         with db.session() as s:
             worker = s.get(db.Worker, wid)

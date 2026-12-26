@@ -93,7 +93,7 @@ def main() -> int:
         overview_buttons = _buttons(overview_markup)
         assert ("◎ Профиль", "adm_images:profile") in overview_buttons
         assert ("≡ История проектов", "adm_images:history") in overview_buttons
-        assert ("▤ Моя статистика", "adm_images:my_stats") not in overview_buttons
+        assert not any(route == "adm_images:my_stats" for _, route in overview_buttons)
         detail_text, detail_markup = app._admin_image_slot_view("main_menu")
         assert "только в главном меню" in detail_text
         assert ("○ Скрыть изображение", "adm_images:main_menu:hide") in _buttons(detail_markup)
