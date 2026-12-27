@@ -10,12 +10,13 @@ import re
 from types import SimpleNamespace
 
 from aiogram.exceptions import TelegramBadRequest, TelegramNotFound
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import func, select, update
 
 from db import Offer, Worker, WorkerOfferLink, begin_sqlite_immediate, session
+from funnel_editor import content_warning, default_comment, default_words, replace_words, style_post, word_block
 from funnel_models import bot_funnel
-from funnel_models import Funnel, FunnelBot, FunnelBroadcast, FunnelExposure, FunnelMedia, FunnelOutbox, FunnelTemplate, FunnelViewer
+from funnel_models import FunnelBot, FunnelBroadcast, FunnelExposure, FunnelMedia, FunnelOutbox, FunnelTemplate, FunnelViewer
 from funnel_service import (
     MAX_PHRASE_LENGTH, MAX_STAGE_PHRASES, STAGE_VARIANTS, available, default_config, offer_action_done,
     parse_phrases, present, route, settings, stage_variants, utcnow, viewer_offer_id, viewer_route,
@@ -116,6 +117,7 @@ class Screen:
     outbox_id: int | None = None
     screen_kind: str = ""
     next_prompt: tuple[list[str], int] | None = None
+    copy_source: bool = False
 
 
 def duplicate_notice(count):
@@ -617,16 +619,30 @@ _TEXTS = {
 }
 _OFFER_BUTTONS = {"offer_button", "verify_button"}
 _MEDIA_FIELDS = set(_TEXTS) - {"intro_button", "custom_url"} - _OFFER_BUTTONS
-_STAGE_FIELDS = {"text": "Текст этапа", "photos": "Количество скриншотов", "phrases": "Фразы для подстановки"}
+_STAGE_FIELDS = {"text": "Текст этапа", "photos": "Скриншоты", "phrases": "Комментарии", "words": "Слова для поиска"}
 _ENTRY_FIELDS = {"intro", "intro_button", "custom_url"}
 _DELAYS = {"delay": ("Финал и напоминание", "напоминания", "мин", (0, 15, 30, 60, 120)),
            "photo_delay": ("Приём скриншотов", "ответа на альбом", "сек", (0, .5, 1, 2)),
            "start_delay": ("Напоминания в процессе", "до начала заданий", "мин", (0, 15, 20, 30)),
            "screenshots_delay": ("Напоминания в процессе", "на этапе со скриншотами", "мин", (0, 15, 20, 30))}
-_STAGE_ACTIONS = {"stage", "field", "drop", "drop_confirm", "move"}
+_STAGE_ACTIONS = {"stage", "field", "set_photos", "drop", "drop_confirm", "move", "insert", "variants", "variant",
+                  "remove_confirm", "remove"}
 _MUTATIONS = {"save_template", "apply_template", "reset", "new", "drop", "move", "gate", "unique_photos", "publish", "cancel_broadcast",
-              *("set_" + key for key in _DELAYS)}
+              "format", "insert", "remove", "set_photos", *("set_" + key for key in _DELAYS)}
 _HOME = (("‹ К настройкам", "fa:home"),)
+_STYLES = {"title": "Заголовок", "bold": "Всё жирным", "plain": "Обычный"}
+_PAGE_SIZE = 8
+_PHOTO_PRESETS = ("0", "1", "5", "10", "20")
+
+
+def is_post(args):
+    return bool(args) and (args[0] in _MEDIA_FIELDS or args[0] == "field" and args[2:] == ["text"])
+
+
+def _copy_row(markup, *items):
+    markup.inline_keyboard.append([
+        InlineKeyboardButton(text=label, copy_text=CopyTextButton(text=text)) for label, text in items
+    ])
 
 
 def _text_section(key):
@@ -639,9 +655,16 @@ def _text_section(key):
     return "broadcast_menu" if key == "broadcast" else "finish"
 
 
-def _broadcast_card(funnel, job, *, running=False, note=""):
-    status = "В очереди" if running else f"Отправлено · {job.sent}" if job else "Готова к настройке"
-    return Screen(f"**Рассылка посетителям бота**\n\n{note}{status}", keyboard(
+def _broadcast_card(funnel, job, cfg, *, running=False, note=""):
+    if running:
+        status = f"Идёт отправка · отправлено {job.sent if job else 0}"
+    elif job:
+        status = ("Завершена" if job.status == "done" else "Остановлена") + f" · отправлено {job.sent}"
+    else:
+        status = "Ещё не запускалась"
+    draft = _clip(cfg["broadcast"], 500) or "Без текста"
+    media = "есть" if cfg.get("media", {}).get("broadcast") else "нет"
+    return Screen(f"**Рассылка посетителям бота**\n\n{note}{status}\n\n**Черновик** · медиа {media}\n{draft}", keyboard(
         (("Текст", "fa:broadcast"), ("Медиа", _versioned("fa:media:broadcast", funnel))),
         (("Предпросмотр", "fa:preview:broadcast"),),
         (("Остановить", _versioned("fa:cancel_broadcast", funnel)),) if running else
@@ -698,25 +721,97 @@ def _duration(value, unit):
     return f"{value:g} {unit}" if value else "Выкл."
 
 
+def _post_summary(cfg, key, label):
+    media = " · с медиа" if cfg.get("media", {}).get(key) else ""
+    sample = _clip(" ".join(cfg[key].replace("**", "").split()), 110)
+    return f"**{label}**{media}\n{sample}"
+
+
+def _comment_summary(stage):
+    count = len(stage["phrases"])
+    if "{comment}" not in stage["text"]:
+        return f"⚠️ Список не вставлен · {count}" if count else "Без комментариев"
+    if not count:
+        return "⚠️ Нет комментариев для подстановки"
+    stock = sum(map(default_comment, stage["phrases"]))
+    warning = f"\n⚠️ Замените комментарии по умолчанию · {stock}" if stock else ""
+    shown = f" · в задании {STAGE_VARIANTS}" if count > STAGE_VARIANTS else ""
+    return f"Комментариев в списке · {count}{shown}{warning}"
+
+
+def _comment_menu(funnel, cfg):
+    lines = ["**Комментарии и слова**", "Выберите этап. У каждого свой список ответов."]
+    rows = []
+    for index, stage in enumerate(cfg["stages"]):
+        title = f"Этап {index + 1}"
+        lines.extend(("", f"**{title}** · {_comment_summary(stage)}"))
+        words = default_words(stage)
+        if words:
+            lines.append("⚠️ Слова из шаблона · " + ", ".join(words))
+        row = [(f"{index + 1} · Комментарии", _versioned(f"fa:field:{index}:phrases", funnel))]
+        if word_block(stage["text"]):
+            row.append((f"{index + 1} · Слова", _versioned(f"fa:field:{index}:words", funnel)))
+        else:
+            row.append((f"{index + 1} · Текст", _versioned(f"fa:field:{index}:text", funnel)))
+        rows.append(row)
+    if not rows:
+        lines = ["**Комментарии и слова**", "Сначала добавьте этап."]
+    return Screen("\n".join(lines), keyboard(*rows, (("К этапам", "fa:stages"),), _HOME))
+
+
+def _variant_list(funnel, stage, index, page, note=""):
+    phrases = stage["phrases"]
+    pages = max(1, (len(phrases) + _PAGE_SIZE - 1) // _PAGE_SIZE)
+    page = min(page, pages - 1)
+    offset = page * _PAGE_SIZE
+    lines = [f"**Этап {index + 1} · Комментарии**", f"{note}{len(phrases)} из {MAX_STAGE_PHRASES} · стр. {page + 1}/{pages}"]
+    items = []
+    for pos, phrase in enumerate(phrases[offset:offset + _PAGE_SIZE], offset):
+        badge = "⚠️ " if default_comment(phrase) else ""
+        lines.append(f"{badge}{pos + 1}. {phrase}")
+        items.append((f"✎ {pos + 1}", _versioned(f"fa:variant:{index}:{pos}", funnel)))
+    if items:
+        lines.extend(("", "Выберите номер для изменения или удаления."))
+    paging = tuple((label, _versioned(f"fa:variants:{index}:{p}", funnel))
+                   for label, p in (("‹ Назад", page - 1), ("Далее ›", page + 1)) if 0 <= p < pages)
+    return Screen("\n".join(lines), keyboard(
+        items[:4], items[4:], paging,
+        (("＋ Добавить", _versioned(f"fa:field:{index}:phrases:add", funnel)),) if len(phrases) < MAX_STAGE_PHRASES else (),
+        (("Заменить список", _versioned(f"fa:field:{index}:phrases", funnel)),),
+        (("‹ К этапу", _versioned(f"fa:stage:{index}", funnel)),),
+    ))
+
+
 def _stage_list(funnel, cfg, note=""):
     stages = cfg["stages"]
     rows = []
     for index, stage in enumerate(stages):
-        sample = " ".join(stage["text"].replace("**", "").split())
-        rows.append(((f"{index + 1}. {_clip(sample, 27)} · {stage['photos']} фото",
+        sample = " ".join(stage["text"].replace("**", "").replace("{comment}", "Комментарии").split())
+        badge = "⚠️ " if content_warning({"stages": [stage]}) else ""
+        requirement = f"{stage['photos']} фото" if stage["photos"] else "Готово"
+        rows.append(((f"{badge}{index + 1}. {_clip(sample, 27)} · {requirement}",
                       _versioned(f"fa:stage:{index}", funnel)),))
     if len(stages) < 10:
         rows.append((("+ Добавить этап", _versioned("fa:new", funnel), "primary"),))
     summary = f"{len(stages)} из 10" if stages else "Пока пусто. Добавьте этап, чтобы появились задания."
-    return Screen(f"**Этапы воронки**\n\n{note}{summary}", keyboard(*rows, _HOME))
+    if stages:
+        rows.append((("💬 Комментарии и слова", "fa:comments"),))
+        summary += f" · всего скриншотов {sum(stage['photos'] for stage in stages)}"
+    warning = content_warning(cfg)
+    return Screen(f"**Этапы воронки**\n\n{note}{summary}" + ("\n\n" + warning if warning else ""), keyboard(*rows, _HOME))
 
 
 def _stage_card(funnel, cfg, index, note="", *, keep_adding=False):
     stage = cfg["stages"][index]
-    rows = [
-        ((label, _versioned(f"fa:field:{index}:{field}", funnel)),)
-        for field, label in _STAGE_FIELDS.items()
-    ]
+
+    def field(key):
+        return _STAGE_FIELDS[key], _versioned(f"fa:field:{index}:{key}", funnel)
+
+    rows = [(field("text"), ("Медиа этапа", _versioned(f"fa:media:{index}", funnel))),
+            (field("phrases"), field("words")) if word_block(stage["text"]) else (field("phrases"),)]
+    if stage["phrases"] and "{comment}" not in stage["text"]:
+        rows.append((("＋ Вставить список в конец текста", _versioned(f"fa:insert:{index}", funnel)),))
+    rows.append((field("photos"), ("Посмотреть этап", _versioned(f"fa:preview:stage:{index}:card", funnel))))
     if keep_adding:
         rows.insert(0, (("✓ Готово", _versioned(f"fa:stage:{index}", funnel), "success"),))
     order = []
@@ -725,23 +820,111 @@ def _stage_card(funnel, cfg, index, note="", *, keep_adding=False):
     if index + 1 < len(cfg["stages"]):
         order.append(("↓ Ниже", _versioned(f"fa:move:{index}:down", funnel)))
     photos = f"Скриншоты · {stage['photos']}" if stage["photos"] else "Проход по кнопке «Готово»"
-    count = len(stage["phrases"])
-    info = f"Фразы для подстановки · {count} из {MAX_STAGE_PHRASES}"
-    if count and "{comment}" not in stage["text"]:
-        info += "\n⚠️ Добавьте {comment} в «Текст этапа», чтобы показать варианты."
-    elif not count and "{comment}" in stage["text"]:
-        info += "\n⚠️ Список пуст. Загрузите фразы или уберите {comment} из текста."
-    elif count:
-        info += f"\nВариантов в задании · {min(count, STAGE_VARIANTS)}"
+    info = _comment_summary(stage)
+    words = default_words(stage)
+    if words:
+        info += "\n⚠️ Замените слова из шаблона · " + ", ".join(words)
+    media = "Медиа прикреплено" if stage.get("media_id") else "Без медиа"
     return Screen(
         f"**Этап {index + 1} из {len(cfg['stages'])}**\n\n{note}{_clip(stage['text'], 1400)}\n\n"
-        f"{photos}\n{info}",
-        keyboard(*rows, (("Медиа этапа", _versioned(f"fa:media:{index}", funnel)),
-                         ("Посмотреть этап", _versioned(f"fa:preview:stage:{index}:card", funnel))), tuple(order),
+        f"{photos} · {media}\n{info}",
+        keyboard(*rows, tuple(order),
                  (("Удалить этап", _versioned(f"fa:drop_confirm:{index}", funnel), "danger"),),
-                 (("‹ К этапам", "fa:stages"),)),
+                 (("‹ К этапам", "fa:stages"), ("Все списки", "fa:comments"))),
         next_prompt=(["field", str(index), "phrases", "add"], funnel.config_version) if keep_adding else None,
     )
+
+
+def _post_args(key, cfg):
+    if key in _MEDIA_FIELDS:
+        return [key]
+    if _stage_index(["stage", key], cfg) is not None:
+        return ["field", key, "text"]
+    return None
+
+
+def _post_prompt(funnel, cfg, args):
+    stage = args[0] == "field"
+    key = args[1] if stage else args[0]
+    if stage:
+        item = cfg["stages"][int(key)]
+        current, media = item["text"], item.get("media_id")
+        title = f"Этап {int(key) + 1} · Текст задания"
+        back = _versioned(f"fa:stage:{key}", funnel)
+        preview = _versioned(f"fa:preview:stage:{key}:card", funnel)
+    else:
+        current, media = cfg[key], cfg.get("media", {}).get(key)
+        title = _TEXTS[key][0]
+        back = f"fa:{_text_section(key)}"
+        preview = f"fa:preview:{key}:{_text_section(key)}"
+    lines = [f"**{title}** · {len(current)}/1600 · " + ("с медиа" if media else "без медиа"),
+             "", current or "Текста пока нет.", "",
+             "**Как изменить**", "Пришлите новый текст. Выделите слова в Telegram и выберите «Жирный» "
+             "или обрамите их звёздочками.", "<code>**жирный** и обычный</code>"]
+    if key == "broadcast":
+        lines.append("Чтобы удалить текст, отправьте «-».")
+    markup = keyboard()
+    if current:
+        if len(current.encode("utf-16-le")) <= 512:
+            _copy_row(markup, ("⧉ Скопировать текст с разметкой", current))
+        else:
+            markup.inline_keyboard.extend(keyboard(
+                (("⧉ Открыть текст для копирования", _versioned(f"fa:source:{key}", funnel)),),
+            ).inline_keyboard)
+        markup.inline_keyboard.extend(keyboard(tuple(
+            (label, _versioned(f"fa:style:{key}:{mode}", funnel)) for mode, label in _STYLES.items()
+        )).inline_keyboard)
+    if stage:
+        lines.extend(("", "Вставьте {comment} отдельной строкой. Здесь появятся варианты для копирования.",
+                      _comment_summary(item)))
+        _copy_row(markup, ("⧉ Скопировать {comment}", "{comment}"))
+        markup.inline_keyboard.extend(keyboard(
+            (("💬 Настроить комментарии", _versioned(f"fa:field:{key}:phrases", funnel)),),
+        ).inline_keyboard)
+        if "{comment}" not in current and item["phrases"]:
+            markup.inline_keyboard.extend(keyboard(
+                (("＋ Вставить список в конец текста", _versioned(f"fa:insert:{key}", funnel)),),
+            ).inline_keyboard)
+    elif key != "success":
+        lines.extend(("", "Кнопки ⧉ копируют метки. Вставьте их в сообщение в нужном месте."))
+        _copy_row(markup, ("⧉ Ссылка оффера", "{offer_link}"), ("⧉ Действие", "{offer_action}"))
+        if key in {"intro", "start_reminder", "screenshots_reminder"}:
+            more = [("⧉ Имя кнопки", "{tasks_button}")]
+            if key == "intro":
+                more.append(("⧉ О заданиях", "{tasks_hint}"))
+            _copy_row(markup, *more)
+    markup.inline_keyboard.extend(keyboard(
+        (("▶ Предпросмотр", preview), ("Медиа", _versioned(f"fa:media:{key}", funnel))),
+        (("× Отменить", back),),
+    ).inline_keyboard)
+    return Screen("\n".join(lines), markup)
+
+
+def _post_tool(funnel, cfg, args):
+    action, key = args[:2]
+    target = _post_args(key, cfg)
+    if not target:
+        return Screen("Сообщение не найдено.", keyboard(_HOME))
+    back = (("‹ В редактор", _versioned("fa:" + ":".join(target), funnel)),)
+    current = cfg[key] if key in _MEDIA_FIELDS else cfg["stages"][int(key)]["text"]
+    if not current:
+        return Screen("Сначала добавьте текст.", keyboard(back))
+    if action == "source":
+        return Screen(current, keyboard(back), next_prompt=(target, funnel.config_version), copy_source=True)
+    mode = args[2] if len(args) == 3 else None
+    if mode not in _STYLES:
+        return Screen("Выберите оформление в редакторе.", keyboard(back))
+    updated = style_post(current, mode)
+    if len(updated) > 1600:
+        return Screen("С оформлением текст длиннее 1600 символов. Сократите его в редакторе.", keyboard(back))
+    if updated == current:
+        return Screen("Такое оформление уже выбрано.", keyboard(back))
+    if action == "style":
+        hint = {"title": "Жирной будет только первая строка.", "bold": "Ссылки и метки остаются обычными.",
+                "plain": "Жирное выделение будет снято."}[mode]
+        return Screen(f"**{_STYLES[mode]} · Предпросмотр**\n\n{updated}\n\n{hint}",
+                      keyboard((("✓ Применить", _versioned(f"fa:format:{key}:{mode}", funnel), "success"),), back))
+    return target, updated
 
 
 def _preview(s, funnel, cfg, args, user_id):
@@ -752,7 +935,9 @@ def _preview(s, funnel, cfg, args, user_id):
         stages = tuple((f"Этап {i + 1}", _versioned(f"fa:preview:stage:{i}", funnel))
                        for i in range(len(cfg["stages"])))
         _, link = route(s, funnel)
+        warning = content_warning(cfg)
         return Screen("**Предпросмотр**\n\nОткройте любое сообщение или пройдите воронку целиком."
+                      + ("\n\n" + warning if warning else "")
                       + ("" if link and not funnel.paused else
                          "\n\nДля просмотра текстов ссылка не нужна. Для тестового прохода нужна активная выдача."),
                       keyboard((("Первый экран", "fa:preview:intro"),),
@@ -760,6 +945,7 @@ def _preview(s, funnel, cfg, args, user_id):
                                (("Финал", "fa:preview:final"), ("Напоминание", "fa:preview:reminder")),
                                (("Подтверждение", "fa:preview:success"),),
                                (("До начала", "fa:preview:start_reminder"), ("О скриншотах", "fa:preview:screenshots_reminder")),
+                               (("💬 Комментарии и слова", "fa:comments"),) if warning else (),
                                (("▶ Пройти как посетитель", "fa:test", "primary"),)
                                if link and not funnel.paused else (), _HOME))
     stage_index = _stage_index(args[1:], cfg) if args[1] == "stage" else None
@@ -770,29 +956,92 @@ def _preview(s, funnel, cfg, args, user_id):
                                         last_update=0)
         sample, _ = stage_text(sample_viewer, cfg, transition_url(cfg))
         media_id = cfg["stages"][stage_index].get("media_id")
+        edit = _versioned(f"fa:field:{stage_index}:text", funnel)
     elif args[1] in _MEDIA_FIELDS:
+        key = args[1]
+        edit = _versioned(f"fa:{key}", funnel)
         if args[2:] == ["entry"]:
             back = (("‹ К первому экрану", "fa:entry"),)
         elif args[2:] == ["finish"]:
             back = (("‹ К финалу и напоминанию", "fa:finish"),)
+        elif args[2:] == ["followups"]:
+            back = (("‹ К напоминаниям", "fa:followups"),)
         offer, link = route(s, funnel)
-        sample = render_offer(cfg[args[1]], offer or SimpleNamespace(billing_basis="join_request"),
-                              link or SimpleNamespace(invite_link="«ссылка оффера»"), transition_url(cfg),
-                              tasks=args[1] == "intro" and bool(cfg["stages"]), tasks_button=cfg["intro_button"])
-        if args[1] in {"intro", "final", "reminder"}:
+        if key == "success":
+            sample = cfg[key]
+        elif key == "broadcast" and not (offer and link):
+            sample = cfg[key].replace("{offer_link}", "").replace("{offer_action}", "").strip()
+        else:
+            tasks = key == "intro" and bool(cfg["stages"])
+            label = cfg["intro_button"] if key in {"intro", "start_reminder", "screenshots_reminder"} else "К заданиям"
+            sample = render_offer(cfg[key], offer or SimpleNamespace(billing_basis="join_request"),
+                                  link or SimpleNamespace(invite_link="«ссылка оффера»"), transition_url(cfg),
+                                  tasks=tasks, tasks_button=label)
+        if key in {"intro", "final", "reminder"} or key == "start_reminder" and cfg["gate"] == "offer":
             join, verify = offer_button_labels(offer, cfg)
-            secondary = cfg["intro_button"] if args[1] == "intro" and cfg["stages"] else verify
+            secondary = cfg["intro_button"] if key == "start_reminder" or key == "intro" and cfg["stages"] else verify
             sample += f"\n\nКнопки · {join} · {secondary}"
-        if args[1] != "success" and cfg.get("custom_url"):
-            if args[1] in {"intro", "final", "reminder"}:
+            if cfg.get("custom_url") and (not link or reference_key(cfg["custom_url"]) != reference_key(link.invite_link)):
                 sample += f"\n\nДополнительная ссылка · {cfg['custom_url']}"
-        media_id = cfg.get("media", {}).get(args[1])
-        if args[1] == "broadcast":
+        elif key == "start_reminder":
+            sample += f"\n\nКнопка · {cfg['intro_button']}"
+        media_id = cfg.get("media", {}).get(key)
+        if key == "broadcast":
             back = (("‹ К рассылке", "fa:broadcast_menu"),)
     else:
         return Screen("Этот экран уже изменился.", keyboard(back))
-    body = sample if stage_index is not None else _clip(sample, 1850)
-    return Screen(f"**Предпросмотр**\n\n{body or 'Текст ещё не настроен.'}", keyboard(back), media_id=media_id)
+    return Screen(f"**Предпросмотр**\n\n{sample or 'Текст ещё не настроен.'}",
+                  keyboard((("✎ Изменить текст", edit),), back), media_id=media_id)
+
+
+def _statistics(s, funnel, args):
+    from funnel_service import FunnelCohort, PERIODS, cohort_metrics, period_buttons, report_days, unfinished_by_stage
+    from utils import fmt_count
+
+    days = int(args[1]) if len(args) >= 2 and args[1] in {"1", "7", "30"} else 7
+    bot_id, worker_id = funnel.bot_id, funnel.worker_id
+    back = (("‹ К статистике", f"fa:stats:{days}"),)
+    if args[0] == "days":
+        page = int(args[2]) if len(args) == 3 and args[2] in {"0", "1", "2"} and days == 30 else 0
+        rows = report_days(s, worker_id, min(days, 10), bot_id=bot_id, offset=page * 10)
+        lines = [f"**▤ По дням · {PERIODS[days]}**", "По дате каждого действия, время Киева.", "",
+                 "**Дата · Первые запуски · Заявки**"]
+        lines.extend(f"{date:%d.%m}  ·  {fmt_count(starts)}  ·  {fmt_count(requests)}" for date, starts, requests in rows)
+        lines.extend(("", "Заявки учитываются после показа той же ссылки. Посетитель мог запустить бота раньше."))
+        paging = tuple((label, f"fa:days:{days}:{p}") for label, p in (("‹ Новее", page - 1), ("Старше ›", page + 1))
+                       if 0 <= p * 10 < days)
+        return Screen("\n".join(lines), keyboard(period_buttons("fa:days", days), paging, back, _HOME))
+    if args[0] == "progress":
+        rows = unfinished_by_stage(s, worker_id, bot_id, days)
+        lines = [f"**Задания в процессе · {PERIODS[days]}**",
+                 "Впервые запустили бота за этот период и ещё не закончили задания.", ""]
+        if rows:
+            total = sum(count for _, count in rows)
+            lines.append(f"Всего в процессе · **{fmt_count(total)}**")
+            lines.extend(f"Этап {index + 1} · **{fmt_count(count)}**" for index, count in rows)
+            lines.extend(("", "Каждый человек учтён один раз. Номера этапов соответствуют его версии воронки."))
+        else:
+            lines.append("Среди новых посетителей нет людей с незавершёнными заданиями.")
+        return Screen("\n".join(lines), keyboard(period_buttons("fa:progress", days),
+                      (("↻ Обновить", f"fa:progress:{days}"),), back, _HOME))
+    data = cohort_metrics(s, worker_id, [bot_id], days).get(bot_id, FunnelCohort())
+    lines = [f"**▤ Статистика · {PERIODS[days]}**", "Первые запуски по времени Киева. Без тестов.", ""]
+    if data.starts:
+        def metric(label, count):
+            return f"{label} · **{fmt_count(count)}** · {data.share(count)}"
+
+        lines.extend((
+            f"Новые посетители · **{fmt_count(data.starts)}**", "",
+            "**Задания**", metric("Открыли", data.entered), metric("Завершили все этапы", data.finished), "",
+            "**Оффер**", metric("Получили ссылку", data.shown), metric("Прошли проверку", data.confirmed), "",
+            "Проценты от всех новых посетителей. Ссылка может быть уже на первом экране. "
+            "Проверка в боте не означает начисление.",
+        ))
+    else:
+        lines.append("За период новых посетителей пока нет. Заявки прежних посетителей видны в разделе «По дням».")
+    return Screen("\n".join(lines), keyboard(period_buttons("fa:stats", days),
+                  (("По этапам", f"fa:progress:{days}"), ("По дням", f"fa:days:{days}")),
+                  (("↻ Обновить", f"fa:stats:{days}"),), _HOME))
 
 
 def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None):
@@ -816,20 +1065,20 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
             target = "fa:preview" if action == "preview" else "fa:stages" if action in _STAGE_ACTIONS | {"new"} else "fa:home"
             return Screen("Настройки уже изменились. Откройте актуальный экран и повторите действие.",
                           keyboard((("↻ Открыть актуальный экран", target),)))
-        if action == "stats":
-            from funnel_service import FunnelCohort, PERIODS, cohort_metrics, period_buttons
-
-            days = int(args[1]) if len(args) == 2 and args[1] in {"1", "7", "30"} else 7
-            data = cohort_metrics(s, worker.id, [bot_id], days).get(bot_id, FunnelCohort())
-            lines = [f"**▤ Статистика · {PERIODS[days]}**", "Первые запуски по времени Киева", ""]
-            if data.starts:
-                lines.extend(f"{label} · **{count}** · {share}" for label, count, share in data.rows())
-                lines.extend(("", "Доля от всех запустивших за период. Проверка в боте не означает начисление."))
-            else:
-                lines.append("За период новых посетителей пока нет. Тестовые запуски исключены.")
-            return Screen("\n".join(lines), keyboard(period_buttons("fa:stats", days),
-                          (("↻ Обновить", f"fa:stats:{days}"),), _HOME))
+        if action in {"stats", "progress", "days"}:
+            return _statistics(s, funnel, args)
         note = ""
+        if action == "comments":
+            return _comment_menu(funnel, cfg)
+        if action == "set_photos" and len(args) == 3 and args[2] in _PHOTO_PRESETS:
+            args, value = ["field", args[1], "photos"], args[2]
+            action = "field"
+        if action in {"source", "style", "format"} and len(args) >= 2:
+            result = _post_tool(funnel, cfg, args)
+            if isinstance(result, Screen):
+                return result
+            args, value = result
+            action = args[0]
         if action == "media" and value is not None:
             target = _media_target(cfg, args, funnel)
             if target is None:
@@ -844,6 +1093,8 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
             else:
                 return Screen("Пришлите медиафайл или «-», чтобы удалить вложение.", retry_input=True)
             _save(funnel, cfg)
+            if field == "media_id":
+                return _stage_card(funnel, cfg, int(args[1]), "✓ Медиа сохранено.\n\n")
             return Screen("✓ Медиа сохранено.", keyboard((("‹ К настройке", back),), _HOME))
         if action in {"broadcast_menu", "publish_confirm", "publish", "cancel_broadcast"}:
             broadcast = s.get(FunnelBroadcast, bot_id, with_for_update=writing)
@@ -867,11 +1118,11 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                 if message and not allows_input(s, worker, (message,)):
                     return Screen(RESTRICTED, keyboard((("‹ К рассылке", "fa:broadcast_menu"),)))
                 next_run = ((broadcast.run_id or 1) + 1) if broadcast else 1
-                s.merge(FunnelBroadcast(bot_id=bot_id, run_id=next_run, generation=generation, started_at=utcnow(),
-                                        text=message, media_id=attachment, cursor=0, sent=0, status="queued"))
+                broadcast = s.merge(FunnelBroadcast(bot_id=bot_id, run_id=next_run, generation=generation, started_at=utcnow(),
+                                                    text=message, media_id=attachment, cursor=0, sent=0, status="queued"))
                 _save(funnel, cfg)
                 running = True
-            return _broadcast_card(funnel, broadcast, running=running)
+            return _broadcast_card(funnel, broadcast, cfg, running=running)
         if action == "save_template":
             saved = s.get(FunnelTemplate, funnel.worker_id)
             if saved:
@@ -916,6 +1167,47 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
             if index is None:
                 return _stage_list(funnel, cfg, "Этап уже изменился.\n\n")
             stage = cfg["stages"][index]
+            if action == "insert":
+                if "{comment}" in stage["text"]:
+                    return _stage_card(funnel, cfg, index)
+                if len(stage["text"]) + len("\n\n{comment}") > 1600:
+                    return _stage_card(funnel, cfg, index, "Текст слишком длинный. Освободите место для {comment}.\n\n")
+                stage["text"] += "\n\n{comment}"
+                _save(funnel, cfg)
+                return _stage_card(funnel, cfg, index, "✓ Список вставлен в конец текста.\n\n")
+            if action in {"variants", "variant", "remove_confirm", "remove"}:
+                phrases = stage["phrases"]
+                if len(args) != 3 or args[2] not in map(str, range(MAX_STAGE_PHRASES)):
+                    return _stage_card(funnel, cfg, index)
+                pos = int(args[2])
+                if action == "variants":
+                    return _variant_list(funnel, stage, index, pos)
+                page = pos // _PAGE_SIZE
+                if pos >= len(phrases):
+                    return _variant_list(funnel, stage, index, page)
+                back = (("‹ К списку", _versioned(f"fa:variants:{index}:{page}", funnel)),)
+                if action == "remove_confirm":
+                    return Screen(f"**Удалить комментарий {pos + 1}?**\n\n{phrases[pos]}",
+                                  keyboard((("Удалить", _versioned(f"fa:remove:{index}:{pos}", funnel), "danger"),), back))
+                if action == "remove":
+                    phrases.pop(pos)
+                    _save(funnel, cfg)
+                    return _variant_list(funnel, stage, index, page, "✓ Удалено.\n\n")
+                if value is not None:
+                    try:
+                        if len(value.splitlines()) != 1:
+                            raise ValueError("Отправьте один комментарий в одну строку.")
+                        updated, skipped = parse_phrases(value, phrases[:pos] + phrases[pos + 1:])
+                        if skipped:
+                            raise ValueError("Такой комментарий уже есть. Пришлите другой.")
+                    except ValueError as exc:
+                        return Screen(str(exc), keyboard(back), retry_input=True)
+                    if not allows_input(s, worker, (updated[-1],), previous_texts=(phrases[pos],)):
+                        return Screen(RESTRICTED, keyboard(back), retry_input=True)
+                    phrases[pos] = updated[-1]
+                    _save(funnel, cfg)
+                    return _variant_list(funnel, stage, index, page, "✓ Комментарий обновлён.\n\n")
+                return _variant_list(funnel, stage, index, page)
             if action == "drop_confirm":
                 return Screen(f"**Удалить этап {index + 1}?**\n\n{_clip(stage['text'], 260)}",
                               keyboard((("Удалить", _versioned(f"fa:drop:{index}", funnel), "danger"),),
@@ -965,12 +1257,17 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                     if more:
                         note += "\nПришлите ещё строки или TXT, чтобы добавить их, либо нажмите «Готово»."
                     return _stage_card(funnel, cfg, index, note + "\n\n", keep_adding=more)
-                elif field == "text":
+                elif field in {"text", "words"}:
+                    if field == "words":
+                        try:
+                            value = replace_words(stage["text"], value)
+                        except ValueError as exc:
+                            return Screen(str(exc), retry_input=True)
                     if not value or len(value) > 1600:
-                        return Screen("Введите текст длиной до 1600 символов.", retry_input=True)
-                    if not allows_input(s, worker, (value,), previous_texts=(stage[field],)):
+                        return Screen("Текст этапа вместе с оформлением должен занимать до 1600 символов.", retry_input=True)
+                    if not allows_input(s, worker, (value,), previous_texts=(stage["text"],)):
                         return Screen(RESTRICTED, retry_input=True)
-                    stage[field] = value
+                    stage["text"] = value
                 if field in _STAGE_FIELDS:
                     _save(funnel, cfg)
                     note = "✓ Сохранено.\n\n"
@@ -1000,7 +1297,7 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
             if action == "broadcast_menu":
                 job = s.get(FunnelBroadcast, bot_id)
                 running = bool(job and job.generation == generation and job.status == "queued")
-                return _broadcast_card(funnel, job, running=running, note=note)
+                return _broadcast_card(funnel, job, cfg, running=running, note=note)
         elif action == "unique_photos":
             cfg[action] = not cfg[action]
             _save(funnel, cfg)
@@ -1042,6 +1339,8 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
             status = ("Сохранённая копия в актуальном состоянии." if saved and saved.config == cfg else
                       "Есть сохранённая копия. Текущие настройки отличаются." if saved else
                       "Сохрани настройки, чтобы перенести их в другую свою воронку.")
+            if note and content_warning(cfg):
+                note += content_warning(cfg) + "\n\n"
             return Screen(f"**Шаблон воронки**\n\n{note}{status}", keyboard(
                 (("Сохранить текущие настройки как шаблон", _versioned("fa:save_template", funnel)),),
                 (("Применить сохранённый шаблон", "fa:apply_template_confirm", "primary"),) if saved else (),
@@ -1054,7 +1353,12 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                 (("Изменить подпись проверки", "fa:verify_button"),),
                 (("‹ К первому экрану", "fa:entry"),), _HOME))
         if action == "entry":
-            return Screen(f"**Первый экран**\n\n{note}Кнопка · {cfg['intro_button'] or 'без подписи'}", keyboard(
+            button = cfg["intro_button"] if cfg["stages"] else "Нет этапов, вместо заданий доступна проверка"
+            gate = ("Сначала нужно выполнить действие в канале." if cfg["gate"] == "offer"
+                    else "Задания доступны сразу.") if cfg["stages"] else ""
+            return Screen(f"**Первый экран**\n\n{note}{_post_summary(cfg, 'intro', 'Приветствие')}\n\n"
+                          f"К заданиям · {button}\nДополнительная ссылка · {_clip(cfg.get('custom_url') or 'нет', 80)}\n"
+                          f"{gate}", keyboard(
                 (("Текст приветствия", "fa:intro"), ("Подпись кнопки", "fa:intro_button")),
                 (("Кнопки оффера", "fa:offer_buttons"), ("Дополнительная ссылка", "fa:custom_url")),
                 (("Медиа приветствия", _versioned("fa:media:intro", funnel)),),
@@ -1062,7 +1366,10 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                   _versioned("fa:gate", funnel)),),
                 (("Посмотреть приветствие", "fa:preview:intro:entry"),), _HOME))
         if action == "finish":
-            return Screen(f"**Финал и напоминание**\n\n{note}Когда отправлять напоминание · {_duration(cfg['delay'], 'мин')}",
+            return Screen(f"**Финал и напоминание**\n\n{note}{_post_summary(cfg, 'final', 'После последнего этапа')}\n\n"
+                          f"{_post_summary(cfg, 'success', 'После успешной проверки')}\n\n"
+                          f"{_post_summary(cfg, 'reminder', 'Если действие не подтверждено')}\n"
+                          f"Задержка · {_duration(cfg['delay'], 'мин')}",
                           keyboard(
                 (("Финальный текст", "fa:final"), ("Текст подтверждения", "fa:success")),
                 (("Текст напоминания", "fa:reminder"),),
@@ -1072,15 +1379,15 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                 (("Выбрать время напоминания", "fa:delay"),),
                 (("Посмотреть финал", "fa:preview:final:finish"),), _HOME))
         if action == "followups":
+            start = _duration(cfg["start_delay"], "мин")
+            photos = _duration(cfg["screenshots_delay"], "мин")
             return Screen(f"**Напоминания в процессе**\n\n{note}"
-                          f"Не начал · {_duration(cfg['start_delay'], 'мин')}\n"
-                          f"На скриншотах · {_duration(cfg['screenshots_delay'], 'мин')}", keyboard(
-                (("Текст до начала", "fa:start_reminder"),
-                 ("Медиа", _versioned("fa:media:start_reminder", funnel))),
-                (("Время до начала", "fa:start_delay"),),
-                (("Текст о скриншотах", "fa:screenshots_reminder"),
-                 ("Медиа", _versioned("fa:media:screenshots_reminder", funnel))),
-                (("Время на этапе", "fa:screenshots_delay"),), _HOME))
+                          f"{_post_summary(cfg, 'start_reminder', 'Не открыл задания')}\nЗадержка · {start}\n\n"
+                          f"{_post_summary(cfg, 'screenshots_reminder', 'Не прислал все скриншоты')}\nЗадержка · {photos}",
+                          keyboard(
+                (("✎ До заданий", "fa:start_reminder"), ("Время · " + start, "fa:start_delay")),
+                (("✎ Скриншоты", "fa:screenshots_reminder"), ("Время · " + photos, "fa:screenshots_delay")),
+                _HOME))
         if action == "protection":
             return Screen(f"**Приём скриншотов**\n\n{note}Задержка ответа на альбом · {_duration(cfg['photo_delay'], 'сек')}",
                           keyboard(
@@ -1090,12 +1397,18 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
         offer, link = route(s, funnel)
         status = "На паузе" if funnel.paused else "Выдача включена" if link else "Ожидает ссылку"
         title = _clip(offer.title, 160) if offer else "Не назначен"
+        warning = content_warning(cfg)
+        photos = sum(stage["photos"] for stage in cfg["stages"])
         return Screen(
-            f"**Настройки воронки**\n\n{status}\nОффер · {title}\nЭтапов · {len(cfg['stages'])}",
+            f"**Настройки воронки** · @{s.get(FunnelBot, bot_id).username}\n\n{status}\nОффер · {title}\n"
+            f"Этапов · {len(cfg['stages'])}  /  скриншотов · {photos}\n\n"
+            "Изменения видят новые посетители. У тех, кто уже начал, остаётся прежняя версия."
+            + ("\n\n" + warning if warning else ""),
             keyboard((("Первый экран", "fa:entry"), ("Этапы", "fa:stages")),
+                     ((("⚠️ " if warning else "💬 ") + "Комментарии и слова", "fa:comments"),),
                      (("Финал и напоминание", "fa:finish"), ("Приём скриншотов", "fa:protection")),
-                     (("▶ Предпросмотр", "fa:preview", "primary"), ("▤ Статистика", "fa:stats:7")),
                      (("Напоминания в процессе", "fa:followups"), ("Рассылка", "fa:broadcast_menu")),
+                     (("▶ Предпросмотр", "fa:preview", "primary"), ("▤ Статистика", "fa:stats:7")),
                      (("Шаблон воронки", "fa:template"),)),
         )
 
@@ -1128,53 +1441,89 @@ def admin_prompt(bot_id, generation, user_id, args, *, expected=None):
                 f"**Медиа сообщения**\n\n{status}\nПришлите фото, GIF, видео, аудио или файл до 10 МБ. "
                 "Для удаления отправьте «-».", keyboard((("× Отменить", back),)),
             )
+        if is_post(args):
+            if args[0] == "field" and _stage_index(args, cfg) is None:
+                return None
+            return funnel.config_version, _post_prompt(funnel, cfg, args)
+        if args[0] == "variant" and len(args) == 3:
+            index = _stage_index(args, cfg)
+            if index is None or args[2] not in map(str, range(len(cfg["stages"][index]["phrases"]))):
+                return None
+            pos = int(args[2])
+            current = cfg["stages"][index]["phrases"][pos]
+            warning = "\n⚠️ Комментарий по умолчанию" if default_comment(current) else ""
+            markup = keyboard()
+            if len(current.encode("utf-16-le")) <= 512:
+                _copy_row(markup, ("⧉ Скопировать", current))
+            markup.inline_keyboard.extend(keyboard(
+                (("Удалить", _versioned(f"fa:remove_confirm:{index}:{pos}", funnel), "danger"),),
+                (("‹ К списку", _versioned(f"fa:variants:{index}:{pos // _PAGE_SIZE}", funnel)),),
+            ).inline_keyboard)
+            return funnel.config_version, Screen(
+                f"**Этап {index + 1} · Комментарий {pos + 1}**{warning}\n\n<code>{current}</code>\n\n"
+                f"Пришлите замену одной строкой до {MAX_PHRASE_LENGTH} символов.", markup)
         if args[0] in _TEXTS:
             key = args[0]
             label, limit = _TEXTS[key]
             current = cfg.get(key) or "Не задано"
             back = f"fa:{_text_section(key)}"
-            hint = f"Отправьте новый текст. До {limit} символов."
-            if key in {"intro", "reminder"}:
-                hint += "\nМожно вставить {offer_link} для ссылки и {offer_action} для заявки или подписки."
-            elif key == "final":
-                hint += "\nМожно вставить {offer_link} и {offer_action}."
-            elif key == "custom_url":
+            if key == "custom_url":
                 hint = ("Отправьте ссылку HTTP/HTTPS. Чтобы убрать её, отправьте «-». "
                         "Сторонние ссылки доступны по подписке TikTok Soft.")
-            elif key in _OFFER_BUTTONS:
-                hint += "\nОтправьте «-», чтобы вернуть подпись по типу оффера."
-            elif key == "broadcast":
-                hint += "\nМожно вставить {offer_link}. Чтобы убрать текст, отправьте «-»."
-            elif key == "start_reminder":
-                hint += "\n{tasks_button} подставит название кнопки заданий."
+            else:
+                hint = f"Отправьте подпись до {limit} символов. На кнопках доступен только обычный текст."
+                if key in _OFFER_BUTTONS:
+                    hint += "\nОтправьте «-», чтобы вернуть подпись по типу оффера."
         elif args[0] == "field" and (len(args) == 3 or args[2:] == ["phrases", "add"]) and args[2] in _STAGE_FIELDS:
             index = _stage_index(args, cfg)
             if index is None:
                 return None
             key = args[2]
             label = f"Этап {index + 1} · {_STAGE_FIELDS[key]}"
-            current = cfg["stages"][index][key]
+            stage = cfg["stages"][index]
             back = _versioned(f"fa:stage:{index}", funnel)
+            if key == "words":
+                block = word_block(stage["text"])
+                if not block:
+                    return None
+                warning = "\n⚠️ В тексте остались слова из шаблона." if default_words(stage) else ""
+                return funnel.config_version, Screen(
+                    f"**{label}**{warning}\n\n{block[0]}\n\nПришлите новый список, по одному запросу на строку. "
+                    "Бот сам расставит кавычки. Остальной текст этапа сохранится.",
+                    keyboard((("Изменить весь текст", _versioned(f"fa:field:{index}:text", funnel)),),
+                             (("‹ К этапу", back), ("‹ Все списки", "fa:comments"))))
+            current = stage[key]
             if key == "phrases":
                 append = args[3:] == ["add"]
                 mode = "Новые строки дополнят список." if append else "Первая отправка заменит список. Следующие дополнят его."
                 toggle = ("Заменить список", "") if append else ("＋ Добавить к текущим", ":add")
                 buttons = []
                 if current:
+                    stock = next((i for i, phrase in enumerate(current) if default_comment(phrase)), None)
+                    if stock is not None and len(current) > 1:
+                        buttons.append(((f"⚠️ Изменить пример №{stock + 1}", _versioned(f"fa:variant:{index}:{stock}", funnel)),))
+                    buttons.append((("✎ Изменить по одному", _versioned(f"fa:variants:{index}:0", funnel)),))
                     buttons.append(((toggle[0], _versioned(f"fa:field:{index}:phrases{toggle[1]}", funnel)),))
-                buttons.append((("× Отменить", back),))
-                sample = _clip("\n".join(current), 950) if current else "Пока нет фраз."
+                    if "{comment}" not in stage["text"]:
+                        buttons.append((("＋ Вставить список в конец текста", _versioned(f"fa:insert:{index}", funnel)),))
+                buttons.append((("Текст этапа", _versioned(f"fa:field:{index}:text", funnel)),
+                                ("▶ Посмотреть", _versioned(f"fa:preview:stage:{index}:card", funnel))))
+                buttons.append((("‹ К этапу", back), ("‹ Все списки", "fa:comments")))
+                sample = _clip("\n".join(("⚠️ " if default_comment(p) else "") + p for p in current), 850) if current else "Пока нет вариантов."
                 clear = "\nЧтобы очистить список, отправьте «-»." if current and not append else ""
                 return funnel.config_version, Screen(
-                    f"**{label}**\n\nСейчас · {len(current)} из {MAX_STAGE_PHRASES}\n{sample}\n\n"
-                    f"**{mode}**\nОтправьте текст или TXT в UTF-8 до 256 КБ. Одна фраза на строку, до {MAX_PHRASE_LENGTH} символов."
-                    f"\nПовторы пропустим. На месте {{comment}} появится до {STAGE_VARIANTS} вариантов.{clear}",
+                    f"**{label}**\n{_comment_summary(stage)}\n\n{sample}\n\n"
+                    f"**{mode}**\nОтправьте текст или TXT в UTF-8 до 256 КБ. Одна строка — один вариант "
+                    f"до {MAX_PHRASE_LENGTH} символов. Максимум {MAX_STAGE_PHRASES} вариантов, повторы пропустим."
+                    f"\nНа месте {{comment}} появится до {STAGE_VARIANTS} вариантов без форматирования.{clear}",
                     keyboard(*buttons),
                 )
-            hint = {
-                "text": f"Отправьте текст до 1600 символов. Вставьте {{comment}} отдельной строкой для показа до {STAGE_VARIANTS} вариантов.",
-                "photos": "Отправьте число от 0 до 20. При 0 посетитель нажимает «Готово».",
-            }[key]
+            choices = tuple((("✓ " if str(current) == count else "") + count,
+                             _versioned(f"fa:set_photos:{index}:{count}", funnel)) for count in _PHOTO_PRESETS)
+            return funnel.config_version, Screen(
+                f"**{label}**\n\nСейчас · {current}\nВыберите количество или отправьте число от 0 до 20. "
+                "При 0 посетитель нажимает «Готово».\n\nЧисло в тексте задания меняется отдельно.",
+                keyboard(choices, (("× Отменить", back),)))
         else:
             return None
         return funnel.config_version, Screen(
@@ -1198,9 +1547,10 @@ async def send_screen(bot, update, screen, *, fresh=False):
         message = query.message
         from funnel_delivery import fits_message
         if (not fresh and not screen.media_id and query.data.startswith("fa:") and hasattr(message, "edit_text")
-                and fits_message(screen.text)):
+                and (screen.copy_source or fits_message(screen.text))):
             try:
-                await bot.edit_message_text(display_text(screen.text), chat_id=message.chat.id, message_id=message.message_id,
+                rendered = f"<pre>{escape(screen.text, quote=False)}</pre>" if screen.copy_source else display_text(screen.text)
+                await bot.edit_message_text(rendered, chat_id=message.chat.id, message_id=message.message_id,
                                             reply_markup=screen.markup, parse_mode="HTML",
                                             link_preview_options={"is_disabled": True})
             except TelegramBadRequest as exc:
@@ -1215,6 +1565,10 @@ async def send_screen(bot, update, screen, *, fresh=False):
                 pass
             else:
                 return True
+    if screen.copy_source:
+        await bot.send_message(message.chat.id, f"<pre>{escape(screen.text, quote=False)}</pre>",
+                               reply_markup=screen.markup, parse_mode="HTML")
+        return True
     if screen.delay:
         await asyncio.sleep(screen.delay)
     from funnel_delivery import send_payload

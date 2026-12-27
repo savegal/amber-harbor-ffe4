@@ -27,7 +27,7 @@ from aiogram.exceptions import (
 )
 from aiogram.methods import AnswerCallbackQuery, DeleteMessage, EditMessageText, GetUpdates, SendMessage, SendPhoto
 from aiogram.types import Message, Update
-from sqlalchemy import create_engine, select, text, update
+from sqlalchemy import create_engine, select, update
 
 import db
 from autoresponder_models import ReplyAccount, ReplyLinkAutomation, ReplyProfile
@@ -36,12 +36,13 @@ from funnel_dialog import (
     Screen, _clip, admin_action, admin_prompt, display_text, due_reminders, duplicate_notice,
     record_exposure, reminder_result, send_screen, viewer_action,
 )
+from funnel_editor import content_warning, default_words, replace_words, style_post
 from funnel_hub_ui import mutate_worker, owner_mutate, register, worker_card
 from funnel_models import (
     Funnel, FunnelBot, FunnelBroadcast, FunnelBroadcastDelivery, FunnelExposure, FunnelMedia,
     FunnelOutbox, FunnelTemplate, FunnelViewer,
 )
-from funnel_delivery import deliver_broadcast, deliver_outbox, send_payload, split_text_chunks
+from funnel_delivery import deliver_broadcast, deliver_outbox, send_payload
 from funnel_runner import missing_schema_items, poll_bot, wait_for_schema
 from funnel_service import change_status, check_route_status, default_config, report, report_days, report_offers, route, save_identity
 from hub_features import disabled_feature_for_callback
@@ -259,12 +260,12 @@ async def click_funnel_admin(bot_id, worker_id):
     api = SimpleNamespace(panel=None, message_id=600, serial=200, answers=[], edit_error=None,
                           sends=0, failure=None, finished=False)
 
-    def event(*, text=None, prefix=None, direct=None, actor=owner):
+    def event(*, text=None, prefix=None, direct=None, actor=owner, entities=None):
         api.serial += 1
         message = {"message_id": api.serial, "date": 1, "chat": {"id": actor["id"], "type": "private"},
                    "from": actor}
         if text is not None:
-            return Update.model_validate({"update_id": api.serial, "message": {**message, "text": text}})
+            return Update.model_validate({"update_id": api.serial, "message": {**message, "text": text, "entities": entities}})
         if actor == owner:
             message = api.panel.model_dump(mode="json", by_alias=True, exclude_none=True)
         data = direct if direct else button(prefix)
@@ -285,6 +286,91 @@ async def click_funnel_admin(bot_id, worker_id):
         with db.session() as s:
             return s.get(Funnel, worker_id).config
 
+    def edit_posts():
+        yield event(prefix="fa:intro")
+        copied = {b.copy_text.text for row in api.panel.reply_markup.inline_keyboard for b in row if b.copy_text}
+        assert {"{offer_link}", "{offer_action}", "{tasks_hint}", "{tasks_button}"} <= copied
+        yield event(text="example.org", entities=[{"type": "bold", "offset": 0, "length": 3}])
+        assert RESTRICTED in api.panel.text
+        yield event(text="  🎁 Заголовок\nТекст <b>&</b> {offer_link}  ",
+                    entities=[{"type": "bold", "offset": 5, "length": 9}])
+        assert config()["intro"] == "🎁 **Заголовок**\nТекст <b>&</b> {offer_link}", config()["intro"]
+        yield event(prefix="fa:preview:intro:entry")
+        assert "<b>Заголовок</b>" in api.panel.text and "&lt;b&gt;&amp;&lt;/b&gt;" in api.panel.text
+        yield event(prefix="fa:intro:")
+        yield event(prefix="fa:style:intro:plain:")
+        assert "**" in config()["intro"] and "<b>Заголовок</b>" not in api.panel.text
+        stale = button("fa:format:intro:plain:")
+        yield event(direct=stale)
+        assert config()["intro"] == "🎁 Заголовок\nТекст <b>&</b> {offer_link}"
+        yield event(prefix="fa:intro")
+        yield event(prefix="fa:style:intro:title:")
+        yield event(prefix="fa:format:intro:title:")
+        assert config()["intro"].startswith("**🎁 Заголовок**\nТекст")
+        yield event(direct=stale)
+        assert "уже изменились" in api.panel.text and config()["intro"].startswith("**🎁")
+        yield event(prefix="fa:home")
+        yield event(prefix="fa:entry")
+        yield event(prefix="fa:intro")
+        long = "📷 **Фото**\n" + "данные " * 45 + "<длинный текст>"
+        yield event(text=long)
+        yield event(prefix="fa:intro")
+        yield event(prefix="fa:source:intro:")
+        assert "<pre>📷 **Фото**" in api.panel.text and "&lt;длинный текст&gt;</pre>" in api.panel.text
+        yield event(text="Скопировано")
+        assert config()["intro"] == "Скопировано"
+
+    def edit_comments():
+        assert "по умолчанию · 1, 2, 3" in api.panel.text and "слова для поиска · 2, 3" in api.panel.text
+        assert "по умолчанию" in worker_card(owner["id"], "home")[1]
+        yield event(prefix="fa:comments")
+        yield event(prefix="fa:field:0:phrases:")
+        yield event(prefix="fa:field:0:phrases:add:")
+        yield event(text="Новая строка\nновая   строка")
+        assert "Пропущено повторов · 1" in api.panel.text and "по умолчанию" in api.panel.text
+        yield event(prefix="fa:field:0:phrases:")
+        assert button("fa:variant:0:0:")
+        yield event(prefix="fa:variants:0:0:")
+        yield event(prefix="fa:variant:0:0:")
+        yield event(text="НОВАЯ строка")
+        assert "уже есть" in api.panel.text
+        yield event(text="Один\nДва")
+        assert "одну строку" in api.panel.text
+        yield event(text="Мой ответ")
+        assert config()["stages"][0]["phrases"] == ["Мой ответ", "Новая строка"]
+        yield event(prefix="fa:variant:0:1:")
+        yield event(prefix="fa:remove_confirm:0:1:")
+        assert len(config()["stages"][0]["phrases"]) == 2
+        yield event(prefix="fa:remove:0:1:")
+        assert config()["stages"][0]["phrases"] == ["Мой ответ"]
+        yield event(text="/admin")
+        for index in (1, 2):
+            yield event(prefix="fa:comments")
+            yield event(prefix=f"fa:field:{index}:words:")
+            yield event(text="Мой запрос\nИ ещё один")
+            stage = config()["stages"][index]
+            assert "«Мой запрос»" in stage["text"] and "«И ещё один»" in stage["text"] and not default_words(stage)
+            assert "{comment}" in stage["text"]
+            yield event(prefix=f"fa:field:{index}:phrases:")
+            yield event(text=f"Вариант этапа {index + 1}")
+            yield event(text="/admin")
+        assert "Проверьте этапы" not in api.panel.text and "Проверьте этапы" not in worker_card(owner["id"], "home")[1]
+        yield event(prefix="fa:stats:7")
+        assert "Новые посетители" in api.panel.text
+        yield event(prefix="fa:progress:7")
+        assert "нет людей с незавершёнными заданиями" in api.panel.text
+        with db.session() as s:
+            link_id = s.get(FunnelViewer, (bot_id, 9901, False)).assigned_link_id
+        assert "Этап 1" in viewer_action(bot_id, 1, 9901, 3, f"next:{link_id}").text
+        yield event(prefix="fa:progress:7")
+        assert "Этап 1 · <b>1</b>" in api.panel.text
+        yield event(prefix="fa:stats:7")
+        yield event(prefix="fa:days:7")
+        yield event(prefix="fa:days:30")
+        yield event(prefix="fa:days:30:1")
+        assert "Первые запуски · Заявки" in api.panel.text
+        yield event(prefix="fa:home")
+
     def scenario():
         yield event(direct="fa:home", actor={**owner, "id": 9002})
         assert api.answers[-1]["show_alert"] and api.panel is None
@@ -295,6 +381,7 @@ async def click_funnel_admin(bot_id, worker_id):
         yield event(prefix="fa:save_template:")
         assert "Шаблон сохранён" in api.panel.text
         yield event(prefix="fa:home")
+        yield from edit_comments()
         previous = api.panel.message_id
         api.edit_error = TelegramBadRequest(EditMessageText(text="menu"), "message to edit not found")
         yield event(prefix="fa:entry")
@@ -303,6 +390,7 @@ async def click_funnel_admin(bot_id, worker_id):
         yield event(prefix="fa:preview:intro:entry")
         assert api.panel.message_id == previous and "Кнопки ·" in api.panel.text
         yield event(prefix="fa:entry")
+        yield from edit_posts()
         yield event(prefix="fa:intro")
         yield event(text="Приветствие https://unknown.example.org")
         assert "Без активной подписки" in api.panel.text
@@ -328,6 +416,9 @@ async def click_funnel_admin(bot_id, worker_id):
         yield event(prefix="fa:new:")
         assert "Этап 4 из 4" in api.panel.text
         yield event(prefix="fa:field:3:photos:")
+        yield event(prefix="fa:set_photos:3:5:")
+        assert config()["stages"][3]["photos"] == 5
+        yield event(prefix="fa:field:3:photos:")
         yield event(text="21")
         assert "от 0 до 20" in api.panel.text
         yield event(text="2")
@@ -336,6 +427,21 @@ async def click_funnel_admin(bot_id, worker_id):
         yield event(text="\n".join(f"{i:02d} " + "ф" * 197 for i in range(25)))
         yield event(prefix="fa:field:3:phrases:")
         assert len(api.panel.text) < 2200 and "…" in api.panel.text
+        yield event(prefix="fa:variants:3:0:")
+        yield event(prefix="fa:variants:3:1:")
+        yield event(prefix="fa:variant:3:8:")
+        yield event(text="Исправлено")
+        assert config()["stages"][3]["phrases"][8] == "Исправлено"
+        yield event(prefix="fa:stage:3:")
+        assert "Список не вставлен" in api.panel.text
+        yield event(prefix="fa:insert:3:")
+        assert config()["stages"][3]["text"].endswith("\n\n{comment}")
+        yield event(prefix="fa:field:3:text:")
+        assert any(b.copy_text and b.copy_text.text == "{comment}" for row in api.panel.reply_markup.inline_keyboard for b in row)
+        yield event(prefix="fa:style:3:bold:")
+        yield event(prefix="fa:format:3:bold:")
+        assert config()["stages"][3]["text"].startswith("**") and "**{comment}**" not in config()["stages"][3]["text"]
+        yield event(prefix="fa:field:3:phrases:")
         yield event(prefix="fa:stage:3:")
         yield event(prefix="fa:preview:stage:3:card:")
         assert "Предпросмотр" in api.panel.text
@@ -360,6 +466,7 @@ async def click_funnel_admin(bot_id, worker_id):
         assert config()["delay"] == 30
         yield event(prefix="fa:reset:v:")
         assert config() == default_config()
+        assert "Проверьте этапы" in api.panel.text
         with db.session() as s:
             assert s.get(FunnelTemplate, worker_id).config == default_config()
         yield event(prefix="fa:home")
@@ -439,7 +546,7 @@ async def click_funnel_admin(bot_id, worker_id):
     else:
         raise AssertionError("An uncertain edit must not trigger a replacement message")
     assert api.sends == sends
-    print("PASS: owner admin clicks, stale controls, input recovery, templates and isolated previews")
+    print("PASS: admin clicks, comment lists, words, native bold, previews, reports, stale controls and templates")
 
 
 async def check_subscription_links(bot_id, worker_id, offer_url):
@@ -1556,7 +1663,30 @@ def check_pinned_funnel_and_frozen_requests():
     print("PASS: pinned offer, archived verification, and stable Kyiv conversion day after finalization")
 
 
+def check_funnel_editor():
+    cfg = default_config()
+    cfg["stages"].reverse()
+    cfg["stages"][2]["phrases"] = ["Свой", " СКИНУЛИ    В шапке "]
+    assert "слова для поиска · 1, 2" in content_warning(cfg)
+    assert "по умолчанию · 1, 2, 3" in content_warning(cfg)
+    cfg["stages"][2]["phrases"] = []
+    assert "Нет вариантов комментариев · 3" in content_warning(cfg)
+    assert not content_warning({"stages": [{"text": "Обычный шаг", "phrases": []}]})
+    for stage in cfg["stages"][:2]:
+        text = style_post(stage["text"], "bold")
+        assert style_post(text, "plain") == stage["text"]
+        replaced = replace_words(text, "А\nБ\nВ")
+        assert not default_words({"text": replaced})
+        assert "{comment}" in replaced and "«В»" in replaced
+        assert replace_words(replaced, "Другой").count("«") == 1
+    assert style_post("Строка\n\nСсылка https://t.me/+abc\n{comment}", "bold") == (
+        "**Строка**\n\n**Ссылка** https://t.me/+abc\n{comment}"
+    )
+    print("PASS: stock words and comments, multiline emphasis and substitutions")
+
+
 async def run():
+    check_funnel_editor()
     db.init_db()
     await click_hub_funnel()
     with db.session() as s, s.begin():

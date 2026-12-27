@@ -14,8 +14,9 @@ from sqlalchemy.exc import IntegrityError
 
 from config import CFG
 from db import Offer, Setting, Worker, WorkerOfferLink, begin_sqlite_immediate, session
+from funnel_editor import content_warning
 from funnel_models import ExtraFunnel, Funnel, FunnelBot, worker_funnels
-from funnel_service import FunnelCohort, PERIODS, cohort_metrics, period_buttons
+from funnel_service import FunnelCohort, PERIODS, cohort_metrics, period_buttons, settings
 from funnel_service import cancel_reminders, offer_breakdown, open_offers, report, report_days, report_offers, route, save_identity
 from notifier_control import TOKEN_RE, encrypt_token
 from offer_tool_links import (
@@ -82,9 +83,10 @@ def funnel_stats_panel(metrics, username=None):
     results = [("Заявки", *map(fmt_count, metrics["Заявки по показанной ссылке"]))]
     results.extend((label, *map(fmt_count, values)) for label, values in metrics.items()
                    if label.startswith("Подписчики") and any(values))
-    period_note = "Периоды считаются по времени Киева."
-    note = "Учитываем заявки, поданные по той же ссылке после её показа в воронке."
-    fallback = [f"<b>{title}</b>", f"{' / '.join(periods)} · время Киева"]
+    period_note = "Каждое действие относится к дате, когда оно произошло, по времени Киева."
+    note = ("Заявки учитываем после показа той же ссылки. В «Конверсии» можно посмотреть, "
+            "как прошли воронку те, кто впервые запустил бота за период.")
+    fallback = [f"<b>{title}</b>", f"{' / '.join(periods)} · по дате действия, Киев"]
     rich = [f"<h2>{title}</h2>", f"<p>{period_note}</p>"]
     for heading, rows in (("Действия в воронке", activity), ("Результаты по показанным ссылкам", results)):
         fallback.extend(("", f"<b>{heading}</b>", *(
@@ -373,6 +375,9 @@ def worker_card(tg_id, action):
         if link and identity.status == "online" and not funnel.paused and funnel.enabled:
             public_url = f"https://t.me/{identity.username}"
             text += f"\n\nДля трафика · <code>{escape(public_url)}</code>"
+        warning = content_warning(settings(funnel))
+        if warning:
+            text += f"\n\n{escape(warning)}\nОткройте /admin в своём боте → «Комментарии и слова»."
         if identity.status != "invalid":
             buttons_rows.append((("⚙ Открыть настройки в своём боте", f"https://t.me/{identity.username}?start=admin"),))
         if offer and not link:

@@ -18,9 +18,10 @@ from sqlalchemy import inspect as sa_inspect, select, text
 from config import CFG, FUNNEL_RUNTIME_HEARTBEAT_PATH
 from db import Base, Worker, begin_sqlite_immediate, engine, session
 from funnel_dialog import (
-    Screen, admin_action, admin_prompt, due_reminders, duplicate_notice, keyboard,
+    Screen, admin_action, admin_prompt, due_reminders, duplicate_notice, is_post, keyboard,
     record_exposure, reminder_result, send_screen, viewer_action,
 )
+from funnel_editor import telegram_post
 from funnel_models import ExtraFunnel, bot_funnel
 from funnel_models import Funnel, FunnelBot, FunnelOutbox, FunnelViewer
 from funnel_delivery import (
@@ -193,7 +194,9 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
                 if args == ["home"] and hub_url and not screen.alert:
                     append_button(screen, "‹ Proxima Hub", hub_url)
             if await send_screen(bot, update, screen):
-                if prompt:
+                if screen.next_prompt:
+                    prompts[uid] = screen.next_prompt
+                elif prompt:
                     prompts[uid] = args, version
                 else:
                     prompts.pop(uid, None)
@@ -215,11 +218,13 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
             elif not content:
                 await send_screen(bot, update, Screen("Отправьте новое значение текстом или нажмите «Отменить»."))
                 return
+            elif is_post(args):
+                content = telegram_post(message)
             targets = list(dict.fromkeys(message_link_targets(message)))
             if len(targets) == 1 and args[0] == "custom_url":
                 content = targets[0]
-            elif targets and phrases:
-                await send_screen(bot, update, Screen("Пришлите фразы обычным текстом без скрытых ссылок или файлом TXT."))
+            elif targets and (phrases or args[0] == "variant" or args[2:3] == ["words"]):
+                await send_screen(bot, update, Screen("Пришлите варианты обычным текстом без скрытых ссылок."))
                 return
             elif targets and args[0] != "media":
                 content = "\n".join([content, *targets])

@@ -548,13 +548,28 @@ class FunnelCohort:
         )]
 
 
+def _cohort_since(days):
+    if days not in PERIODS:
+        raise ValueError("Unsupported period")
+    return (_today_kyiv() - timedelta(days=days - 1)).astimezone(timezone.utc)
+
+
+def unfinished_by_stage(s, worker_id, bot_id, days):
+    """Group unfinished visitors by position in their own frozen sequence."""
+    return s.execute(select(FunnelViewer.stage, func.count()).join_from(
+        FunnelViewer, FunnelBot, FunnelViewer.bot_id == FunnelBot.bot_id,
+    ).where(
+        FunnelBot.worker_id == worker_id, FunnelViewer.bot_id == bot_id, FunnelViewer.test.is_(False),
+        FunnelViewer.started_at >= _cohort_since(days), FunnelViewer.entered_at.is_not(None),
+        FunnelViewer.finished_at.is_(None), FunnelViewer.stage >= 0,
+    ).group_by(FunnelViewer.stage).order_by(FunnelViewer.stage)).all()
+
+
 def cohort_metrics(s, worker_id, bot_ids, days):
     """Count each non-test viewer once per bot, even after several link changes."""
-    if days not in (1, 7, 30):
-        raise ValueError("Unsupported period")
+    since = _cohort_since(days)
     if not bot_ids:
         return {}
-    since = (_today_kyiv() - timedelta(days=days - 1)).astimezone(timezone.utc)
     exposure = select(1).select_from(FunnelExposure).where(
         FunnelExposure.bot_id == FunnelViewer.bot_id,
         FunnelExposure.user_id == FunnelViewer.user_id,
