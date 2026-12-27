@@ -14,7 +14,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from config import CFG
+from config import CFG, FUNNEL_RUNTIME_HEARTBEAT_PATH
 from db import engine
 from utils import normalize_datetime_for_db
 
@@ -48,7 +48,11 @@ def runtime_heartbeat_error(
     return None
 
 
-def main() -> int:
+def main(*, funnel: bool = False) -> int:
+    if funnel:
+        error = runtime_heartbeat_error(FUNNEL_RUNTIME_HEARTBEAT_PATH)
+        print(f"unhealthy: funnel {error}" if error else "healthy: funnel runner")
+        return int(error is not None)
     try:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
@@ -123,4 +127,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(funnel=sys.argv[1:] == ["--funnel"]))

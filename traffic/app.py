@@ -630,6 +630,7 @@ from db import (
     MembershipEvent,
     NotifierControlNotice,
     ObservedInviteLink,
+    PaymentLinkDelivery,
     ChannelAdminPerson,
     OfferWorkerUnitLimit,
     Setting,
@@ -5049,6 +5050,7 @@ def _payment_confirmation_fingerprint(
     payment_id: int,
     *,
     wallet_selection: dict[str, str] | None = None,
+    link_delivery: PaymentLinkDelivery | None = None,
 ) -> str:
     """Hash every persisted component shown/authorized by a payment preview."""
     payment_id = int(payment_id)
@@ -5112,7 +5114,7 @@ def _payment_confirmation_fingerprint(
         ).all()
     ]
     subscriber_state = _subscriber_payment_state_snapshot_tx(s, payment_id)
-    return _confirmation_hash({
+    snapshot = {
         "payment": [
             int(pay.id),
             int(pay.worker_id),
@@ -5130,7 +5132,10 @@ def _payment_confirmation_fingerprint(
         "subscriber_state": subscriber_state,
         "wallet_selection": _normalize_wallet_snapshot([wallet_selection or {}]),
         "external_payment": bool(wallet_selection and wallet_selection.get("network") == PAYMENT_EXTERNAL_NETWORK),
-    })
+    }
+    if link_delivery is not None:
+        snapshot["link_delivery"] = [link_delivery.status, link_delivery.message_id, link_delivery.url_hash]
+    return _confirmation_hash(snapshot)
 
 
 def _manual_payment_snapshot_fingerprint(snapshot: dict | None) -> str:
@@ -5269,9 +5274,31 @@ def _get_paid_payment_ids(s, payment_ids: list[int]) -> list[int]:
     )
 
 
+def _assert_offer_has_no_payment_link_reservations(s, payment_ids: list[int]) -> None:
+    if not payment_ids:
+        return
+    payment_id = s.scalar(
+        select(PaymentLinkDelivery.payment_id)
+        .join(Payment, Payment.id == PaymentLinkDelivery.payment_id)
+        .where(PaymentLinkDelivery.payment_id.in_(payment_ids),
+               PaymentLinkDelivery.status != "cancelled", Payment.status != "paid")
+        .order_by(PaymentLinkDelivery.payment_id)
+        .limit(1)
+    )
+    if payment_id is not None:
+        raise ValueError(f"В чеке #{payment_id} есть выплата по ссылке. Сначала проверь результат отправки в чеке.")
+
+
 def _delete_offer_fully_tx(s, offer_id: int) -> dict:
+    begin_sqlite_immediate(s)
     snapshot = _collect_offer_delete_snapshot(s, offer_id)
     payment_ids = snapshot["affected_payment_ids"]
+    if payment_ids:
+        worker_ids = s.scalars(
+            select(Payment.worker_id).where(Payment.id.in_(payment_ids)).distinct().order_by(Payment.worker_id)
+        ).all()
+        for worker_id in worker_ids:
+            _acquire_worker_financial_lock_tx(s, worker_id=worker_id, offer_ids=(offer_id,))
     paid_payment_ids = _get_paid_payment_ids(s, payment_ids)
     if paid_payment_ids:
         return {
@@ -5280,6 +5307,7 @@ def _delete_offer_fully_tx(s, offer_id: int) -> dict:
             "payments_updated": 0,
             "payments_deleted": 0,
         }
+    _assert_offer_has_no_payment_link_reservations(s, payment_ids)
 
     _channel_admins.snapshot_offer_sources_tx(s, int(offer_id))
     s.execute(delete(FinancialAdjustment).where(FinancialAdjustment.offer_id == offer_id))
@@ -10085,6 +10113,7 @@ _PAYOUT_DECLINE_REASONS = {
     "wallet": "Проверь реквизиты для выплаты.",
     "projects": "Проверь выбранные проекты и их статус оплаты.",
     "details": "Свяжись с администратором, чтобы уточнить детали.",
+    "link_unusable": "Ссылка для этой выплаты недействительна. Можно подать новый чек.",
 }
 
 
@@ -16627,8 +16656,6 @@ async def _show_link_payment_prompt(c, pay_id, back, target, *, note=""):
 
 @dp.callback_query(F.data.regexp(r"^pl[ck]:\d+(?::.*)?$"))
 async def payment_link_start(c: CallbackQuery, state: FSMContext):
-    from db import PaymentLinkDelivery
-
     if not c.message or c.message.chat.type != "private" or not has_permission(c.from_user.id, "payments.manage"):
         return await c.answer("Открой чек в личном чате администратора.", show_alert=True)
     pay_id = parse_callback_int(c.data, 1)
@@ -16687,17 +16714,16 @@ async def payment_link_preview(m: Message, state: FSMContext):
                    link_preview_options=LinkPreviewOptions(is_disabled=True), protect_content=True)
 
 
-def _link_delivery_busy(s, pay_id):
-    from db import PaymentLinkDelivery
-    delivery = s.get(PaymentLinkDelivery, pay_id)
+def _link_delivery_busy(delivery: PaymentLinkDelivery | None) -> bool:
     return (delivery is not None and delivery.status == "sending"
             and _confirmation_dt_utc(delivery.created_at) > datetime.now(timezone.utc) - timedelta(minutes=2))
 
 
+_LINK_DELIVERY_LOCKED = "В чеке есть выплата по ссылке. Проверь её в карточке перед изменением чека."
+
+
 @dp.callback_query(F.data.regexp(r"^pls:\d+:[\w-]+$"))
 async def payment_link_send(c: CallbackQuery, state: FSMContext):
-    from db import PaymentLinkDelivery
-
     _, raw_id, token = c.data.split(":")
     pay_id = int(raw_id)
     data = await state.get_data()
@@ -16742,7 +16768,9 @@ async def payment_link_send(c: CallbackQuery, state: FSMContext):
             )
         except (TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter) as exc:
             with session() as s, s.begin():
-                s.delete(s.get(PaymentLinkDelivery, pay_id))
+                s.execute(delete(PaymentLinkDelivery).where(
+                    PaymentLinkDelivery.payment_id == pay_id, PaymentLinkDelivery.status == "sending",
+                ))
             await state.update_data(link_url=None, link_token=None)
             await state.set_state(PaymentLinkForm.waiting)
             if isinstance(exc, TelegramRetryAfter):
@@ -16755,7 +16783,9 @@ async def payment_link_send(c: CallbackQuery, state: FSMContext):
             return await _show_link_payment_prompt(c, pay_id, data["link_back"], target, note=note)
         except Exception as exc:
             with session() as s, s.begin():
-                s.get(PaymentLinkDelivery, pay_id).status = "unknown"
+                s.execute(update(PaymentLinkDelivery).where(
+                    PaymentLinkDelivery.payment_id == pay_id, PaymentLinkDelivery.status == "sending",
+                ).values(status="unknown"))
             logging.warning("Payout link delivery for payment %s is unconfirmed (%s)", pay_id, type(exc).__name__)
             await state.clear()
             await c.answer("Доставка не подтверждена. Сверь получение с траффером перед ручной отметкой.",
@@ -16769,7 +16799,7 @@ async def payment_link_send(c: CallbackQuery, state: FSMContext):
                 record = s.get(PaymentLinkDelivery, pay_id)
                 record.status, record.message_id = "sent", sent.message_id
                 pay.status, pay.processed_at = "paid", datetime.now(timezone.utc)
-                pay.admin_id, pay.payout_network, pay.usdt_trc20 = c.from_user.id, "link", ""
+                pay.admin_id, pay.payout_network, pay.usdt_trc20 = c.from_user.id, PAYMENT_LINK_NETWORK, ""
                 add_admin_audit_tx(s, c.from_user, category="payments", action_key="payment_marked_paid",
                                    summary=f"Отправил выплату по ссылке · чек #{pay_id}",
                                    target_type="Чек", target_id=pay_id, target_label=f"Чек #{pay_id}",
@@ -16778,9 +16808,9 @@ async def payment_link_send(c: CallbackQuery, state: FSMContext):
             logging.error("Payout link was sent for payment %s but closing failed (%s)", pay_id, type(exc).__name__)
             try:
                 with session() as s, s.begin():
-                    record = s.get(PaymentLinkDelivery, pay_id)
-                    if record and record.status == "sending":
-                        record.status, record.message_id = "sent", sent.message_id
+                    s.execute(update(PaymentLinkDelivery).where(
+                        PaymentLinkDelivery.payment_id == pay_id, PaymentLinkDelivery.status == "sending",
+                    ).values(status="sent", message_id=sent.message_id))
             except SQLAlchemyError as record_error:
                 logging.error("Could not record delivery for payment %s (%s)", pay_id, type(record_error).__name__)
             await state.clear()
@@ -17161,6 +17191,7 @@ def _payout_wallet_prompt(network: str, *, invalid: bool = False) -> str:
 
 
 PAYMENT_EXTERNAL_NETWORK = "external"
+PAYMENT_LINK_NETWORK = "link"
 
 
 def _normalize_wallet_snapshot(raw_wallets: object) -> list[dict[str, str]]:
@@ -19807,7 +19838,10 @@ async def cb_pay_approve_confirmation(c: CallbackQuery):
         worker = s.get(Worker, int(pay.worker_id))
         worker_name = _md_escape(_get_worker_telegram_name(worker)) if worker else f"ID {pay.worker_id}"
         amount_text = _fmt_money_cents(int(pay.amount_uah or 0))
+        delivery = s.get(PaymentLinkDelivery, pay_id)
         wallets = _payment_wallet_options(pay)
+    if delivery is not None:
+        return await _show_payment_paid_confirmation(c, int(pay_id), PAYMENT_LINK_NETWORK)
     if not wallets:
         return await _show_payment_paid_confirmation(c, int(pay_id), PAYMENT_EXTERNAL_NETWORK)
 
@@ -19855,8 +19889,13 @@ async def _show_payment_paid_confirmation(c: CallbackQuery, pay_id: int, network
             _assert_payment_subscriber_finals_payable_tx(s, int(pay_id))
         except ValueError as exc:
             return await c.answer(f"⊘ {exc}", show_alert=True)
-        wallet = ({"network": PAYMENT_EXTERNAL_NETWORK, "address": ""}
-                  if network == PAYMENT_EXTERNAL_NETWORK else
+        link_delivery = s.get(PaymentLinkDelivery, pay_id)
+        if _link_delivery_busy(link_delivery):
+            return await c.answer("Выплата по ссылке уже отправляется.", show_alert=True)
+        if (link_delivery is not None) != (network == PAYMENT_LINK_NETWORK):
+            return await c.answer(_LINK_DELIVERY_LOCKED, show_alert=True)
+        wallet = ({"network": network, "address": ""}
+                  if network in {PAYMENT_EXTERNAL_NETWORK, PAYMENT_LINK_NETWORK} else
                   next((item for item in _payment_wallet_options(pay) if item["network"] == network), None))
         if not wallet:
             return await c.answer("× Эти реквизиты больше недоступны в чеке.", show_alert=True)
@@ -19867,7 +19906,9 @@ async def _show_payment_paid_confirmation(c: CallbackQuery, pay_id: int, network
             action_kind="payment_mark_paid",
             admin_tg_id=int(c.from_user.id),
             subject_key=f"payment:{pay_id}",
-            snapshot_hash=_payment_confirmation_fingerprint(s, pay_id, wallet_selection=wallet),
+            snapshot_hash=_payment_confirmation_fingerprint(
+                s, pay_id, wallet_selection=wallet, link_delivery=link_delivery,
+            ),
             context={
                 "payout_network": wallet["network"],
                 "payout_address": wallet["address"],
@@ -19882,7 +19923,12 @@ async def _show_payment_paid_confirmation(c: CallbackQuery, pay_id: int, network
         f"◇ {usdt_network_label(wallet['network'])}: `{wallet['address']}`\n\n"
         "Подтверди только после фактического перевода на выбранный кошелёк."
     )
-    if int(pay.amount_uah or 0) == 0:
+    if network == PAYMENT_LINK_NETWORK:
+        transfer_text = (
+            "↗ Оплата по ранее отправленной ссылке\n\n"
+            "Сверь сумму и убедись, что траффер получил ссылку. Подтверждение закроет чек."
+        )
+    elif int(pay.amount_uah or 0) == 0:
         transfer_text = "◇ Перевод не требуется: нулевой чек. Подтверждение закроет учтённые позиции."
     text = (
         f"₽ *Подтвердить оплату чека #{pay_id}?*\n\n"
@@ -19953,7 +19999,8 @@ async def cb_pay_ok(c: CallbackQuery):
                         worker_id=int(worker_id),
                         offer_ids=payment_offer_ids,
                     )
-                    if _link_delivery_busy(s, pay_id):
+                    link_delivery = s.get(PaymentLinkDelivery, pay_id)
+                    if _link_delivery_busy(link_delivery):
                         return await c.answer("Выплата по ссылке уже отправляется.", show_alert=True)
                     pay_refreshed = s.get(Payment, pay_id)
                     if not pay_refreshed:
@@ -19974,9 +20021,13 @@ async def cb_pay_ok(c: CallbackQuery):
                             "address": requested_context.get("payout_address", "") if isinstance(requested_context, dict) else "",
                         }])
                         selected_wallet = selected_wallets[0] if selected_wallets else None
-                        if isinstance(requested_context, dict) and requested_context.get("payout_network") == PAYMENT_EXTERNAL_NETWORK:
-                            selected_wallet = {"network": PAYMENT_EXTERNAL_NETWORK, "address": ""}
-                        if selected_wallet and selected_wallet["network"] != PAYMENT_EXTERNAL_NETWORK and selected_wallet not in _payment_wallet_options(pay_refreshed):
+                        requested_network = requested_context.get("payout_network") if isinstance(requested_context, dict) else None
+                        if (link_delivery is not None) != (requested_network == PAYMENT_LINK_NETWORK):
+                            return await c.answer(_LINK_DELIVERY_LOCKED, show_alert=True)
+                        if requested_network in (PAYMENT_EXTERNAL_NETWORK, PAYMENT_LINK_NETWORK):
+                            selected_wallet = {"network": requested_network, "address": ""}
+                        if (selected_wallet and selected_wallet["network"] in USDT_NETWORKS
+                                and selected_wallet not in _payment_wallet_options(pay_refreshed)):
                             early_answer = ("! Выбранные реквизиты не относятся к этому чеку. Открой чек повторно.", True)
                         if selected_wallet is None:
                             # A pre-update confirmation may exist only for a
@@ -19993,7 +20044,7 @@ async def cb_pay_ok(c: CallbackQuery):
                                 admin_tg_id=int(c.from_user.id),
                                 subject_key=f"payment:{int(pay_id)}",
                                 current_snapshot_hash=_payment_confirmation_fingerprint(
-                                    s, int(pay_id), wallet_selection=selected_wallet,
+                                    s, int(pay_id), wallet_selection=selected_wallet, link_delivery=link_delivery,
                                 ),
                             )
                         )
@@ -20186,8 +20237,14 @@ async def cb_pay_decline(c: CallbackQuery, state: FSMContext | None = None):
                         worker_id=int(worker_id),
                         offer_ids=payment_offer_ids,
                     )
-                    if _link_delivery_busy(s, pay_id):
-                        return await c.answer("Выплата по ссылке уже отправляется.", show_alert=True)
+                    link_delivery = s.get(PaymentLinkDelivery, pay_id)
+                    reason_key = c.data.rsplit(":", 1)[-1]
+                    if link_delivery is not None:
+                        if (_link_delivery_busy(link_delivery) or link_delivery.status == "sent"
+                                or reason_key != "link_unusable"):
+                            return await c.answer(_LINK_DELIVERY_LOCKED, show_alert=True)
+                    elif reason_key == "link_unusable":
+                        return await c.answer("Состояние выплаты изменилось. Открой чек заново.", show_alert=True)
                     pay_refreshed = s.get(Payment, pay_id)
                     if not pay_refreshed:
                         early_answer = ("× Чек не найден", True)
@@ -20210,7 +20267,8 @@ async def cb_pay_decline(c: CallbackQuery, state: FSMContext | None = None):
                         else:
                             _release_declined_payment_resources_tx(s, pay_id)
                             s.refresh(pay_refreshed)
-                            reason_key = c.data.split(":")[-1]
+                            if link_delivery is not None:
+                                link_delivery.status = "cancelled"
                             reason = _PAYOUT_DECLINE_REASONS.get(reason_key, "")
                             notification_id = _queue_worker_payment_declined_tx(s, int(pay_id), reason=reason)
                             add_admin_audit_tx(
@@ -23463,16 +23521,17 @@ async def adm_payment_detail(c: CallbackQuery, *, answer_callback=True):
         amount_text = _fmt_money_cents(int(pay.amount_uah or 0))
         created_date = fmt_dt_short(pay.created_at) if pay.created_at else "—"
         processed_date = fmt_dt_short(pay.processed_at) if pay.processed_at else "—"
-        from db import PaymentLinkDelivery
         wallet_lines = _payment_wallet_lines(pay)
         link_attempt = s.get(PaymentLinkDelivery, payment_id)
+        link_busy = _link_delivery_busy(link_attempt)
+        can_decline = link_attempt is None or (link_attempt.status != "sent" and not link_busy)
         if pay.status == "pending" and link_attempt:
             if link_attempt.status == "sent":
-                wallet_lines.append("! Ссылка доставлена. Сверь сумму и подтверди оплату вручную.")
-            elif _link_delivery_busy(s, payment_id):
+                wallet_lines.append("! Ссылка доставлена. Сверь сумму и подтверди оплату по ссылке.")
+            elif link_busy:
                 wallet_lines.append("◌ Выплата по ссылке отправляется. Обнови чек через несколько секунд.")
             else:
-                wallet_lines.append("! Доставка ссылки не подтверждена. Сверь её с траффером перед ручной оплатой.")
+                wallet_lines.append("! Доставка не подтверждена. Уточни, получил ли траффер ссылку.")
         items_total_cents = sum(int(item.subtotal_uah or 0) for item in items)
         detached_adjustment_delta_cents = 0
         if pay.status == "declined" and not payment_adjustments:
@@ -23517,12 +23576,17 @@ async def adm_payment_detail(c: CallbackQuery, *, answer_callback=True):
             lines.append(f"· *{status_event_label}:* {processed_date}")
 
         if confirm_reject and pay.status == "pending":
-            lines.extend([
-                "",
-                "*Отклонить заявку на выплату*",
-                "Выбери причину, которую увидит траффер.",
-                "После отклонения чек исчезнет из ожидающих, а траффер сможет повторно подать запрос только по проектам, которые ещё доступны по текущим правилам оплаты.",
-            ])
+            lines.extend(["", "*Отклонить заявку на выплату*"])
+            if link_attempt:
+                if can_decline:
+                    lines.append("Отклоняй чек только после отмены ссылки у платёжного сервиса. Убедись, что по ссылке не получили деньги.")
+                else:
+                    lines.append("Отклонение недоступно во время отправки или после доставки ссылки.")
+            else:
+                lines.extend([
+                    "Выбери причину, которую увидит траффер.",
+                    "После отклонения траффер сможет подать новый чек по доступным проектам.",
+                ])
         elif confirm_manual_unpay and is_manual_admin_paid:
             lines.extend([
                 "",
@@ -23692,19 +23756,30 @@ async def adm_payment_detail(c: CallbackQuery, *, answer_callback=True):
             # Чек обрабатывается только из pending.
             if pay.status == "pending":
                 if confirm_reject:
-                    for reason_key, label in (("wallet", "Проверить реквизиты"),
-                                              ("projects", "Уточнить проекты"),
-                                              ("details", "Связаться с администратором")):
-                        kb.row(InlineKeyboardButton(text=label, style="danger",
-                                                    callback_data=f"pay_decline:{payment_id}{context_suffix}:{reason_key}"))
-                    kb.row(InlineKeyboardButton(text="Отклонить без причины", style="danger",
-                                                callback_data=f"pay_decline:{payment_id}{context_suffix}"))
+                    if can_decline and link_attempt:
+                        callback = f"pay_decline:{payment_id}{context_suffix}:link_unusable"
+                        if len(callback.encode("utf-8")) > 64:
+                            callback = f"pay_decline:{payment_id}:link_unusable"
+                        kb.row(InlineKeyboardButton(text="Ссылка отменена · отклонить", style="danger",
+                                                    callback_data=callback))
+                    elif can_decline:
+                        for reason_key, label in (("wallet", "Проверить реквизиты"),
+                                                  ("projects", "Уточнить проекты"),
+                                                  ("details", "Связаться с администратором")):
+                            kb.row(InlineKeyboardButton(text=label, style="danger",
+                                                        callback_data=f"pay_decline:{payment_id}{context_suffix}:{reason_key}"))
+                        kb.row(InlineKeyboardButton(text="Отклонить без причины", style="danger",
+                                                    callback_data=f"pay_decline:{payment_id}{context_suffix}"))
                     kb.row(InlineKeyboardButton(text="← Назад к чеку", callback_data=detail_callback))
                 else:
-                    kb.row(
-                        InlineKeyboardButton(text="₽ Отметить оплаченным", callback_data=f"pay_approve:{payment_id}{context_suffix}"),
-                        InlineKeyboardButton(text="× Отклонить", callback_data=f"adm_payment_detail_reject:{payment_id}{context_suffix}"),
-                    )
+                    actions = []
+                    if not link_busy:
+                        label = "✓ Подтвердить оплату по ссылке" if link_attempt else "₽ Отметить оплаченным"
+                        actions.append(InlineKeyboardButton(text=label, callback_data=f"pay_approve:{payment_id}{context_suffix}"))
+                    if can_decline:
+                        actions.append(InlineKeyboardButton(text="× Отклонить", callback_data=f"adm_payment_detail_reject:{payment_id}{context_suffix}"))
+                    if actions:
+                        kb.row(*actions)
                     if (can_manage_payment and pay.amount_uah > 0 and accounting_total_matches and not link_attempt
                             and getattr(c.message.chat, "type", None) == "private"):
                         kb.row(InlineKeyboardButton(text="↗ Отправить ссылку",
@@ -23723,6 +23798,7 @@ async def adm_payment_detail(c: CallbackQuery, *, answer_callback=True):
             if (
                 can_manage_payment
                 and page_adjustments
+                and link_attempt is None
                 and str(getattr(pay, "status", "") or "") == "pending"
             ):
                 removable_adjustment_rows = [
@@ -24025,6 +24101,8 @@ async def adm_payment_adjustment_delete_confirm(c: CallbackQuery):
             return await c.answer("× Начисление не найдено в этом чеке", show_alert=True)
         if str(getattr(pay, "status", "") or "") != "pending":
             return await c.answer("× Редактировать строки можно только в чеке, который ещё ожидает проверки.", show_alert=True)
+        if s.get(PaymentLinkDelivery, payment_id) is not None:
+            return await c.answer(_LINK_DELIVERY_LOCKED, show_alert=True)
         if not _is_admin_payment_adjustment_removable(adjustment):
             return await c.answer(
                 "⊘ Это системная строка зачёта. Её нельзя удалять отдельно от исходной финансовой операции.",
@@ -24101,8 +24179,8 @@ async def adm_payment_adjustment_delete_apply(c: CallbackQuery):
                     _acquire_worker_financial_lock_tx(
                         s, worker_id=int(worker_id), offer_ids=()
                     )
-                    if _link_delivery_busy(s, payment_id):
-                        return await c.answer("Выплата по ссылке уже отправляется.", show_alert=True)
+                    if s.get(PaymentLinkDelivery, payment_id) is not None:
+                        return await c.answer(_LINK_DELIVERY_LOCKED, show_alert=True)
                     pay = s.get(Payment, payment_id)
                     adjustment = s.get(FinancialAdjustment, adjustment_id)
                     if not pay or not adjustment or int(getattr(adjustment, "payment_id", 0) or 0) != payment_id:
@@ -30580,6 +30658,10 @@ async def adm_offer_delete(c: CallbackQuery):
         if not ofr:
             return await c.answer(OFFER_NOT_FOUND, show_alert=True)
         snapshot = _collect_offer_delete_snapshot(s, offer_id)
+        try:
+            _assert_offer_has_no_payment_link_reservations(s, snapshot["affected_payment_ids"])
+        except ValueError as exc:
+            return await c.answer(str(exc), show_alert=True)
         confirmation_token = _issue_admin_action_confirmation_tx(
             s,
             action_kind="offer_delete",

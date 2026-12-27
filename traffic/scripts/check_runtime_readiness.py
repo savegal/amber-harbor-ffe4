@@ -128,6 +128,35 @@ def main() -> int:
             healthcheck.runtime_heartbeat_error(Path(temp_dir) / "missing.heartbeat")
         )
 
+    import funnel_runner
+
+    with tempfile.TemporaryDirectory(prefix="funnel_heartbeat_") as temp_dir:
+        path = Path(temp_dir) / "funnel.heartbeat"
+        with (patch.object(healthcheck, "FUNNEL_RUNTIME_HEARTBEAT_PATH", path),
+              patch.object(funnel_runner, "FUNNEL_RUNTIME_HEARTBEAT_PATH", path),
+              patch.object(funnel_runner, "publish_runner_heartbeat", side_effect=RuntimeError)):
+            assert healthcheck.main(funnel=True) == 1
+            try:
+                funnel_runner._publish_heartbeat()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("Runner published readiness despite a failed DB heartbeat")
+            assert not path.exists()
+            with patch.object(funnel_runner, "publish_runner_heartbeat"):
+                funnel_runner._publish_heartbeat()
+            assert healthcheck.main(funnel=True) == 0
+            old_timestamp = time.time() - int(CFG.RUNTIME_HEARTBEAT_MAX_AGE_SECONDS) - 10
+            os.utime(path, (old_timestamp, old_timestamp))
+            assert healthcheck.main(funnel=True) == 1
+            path.touch()
+            with patch.object(funnel_runner, "wait_for_schema", side_effect=RuntimeError):
+                try:
+                    funnel_runner.main()
+                except RuntimeError:
+                    pass
+            assert not path.exists()
+
     source = Path(app.__file__).read_text(encoding="utf-8")
     assert "link_url={link_url[:50]}" not in source
     assert "code='{invite_code_normalized}'" not in source

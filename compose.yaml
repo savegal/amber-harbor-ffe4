@@ -205,7 +205,11 @@ services:
     networks:
       - hub_internal
     healthcheck:
-      disable: true
+      test: ["CMD", "python", "scripts/healthcheck.py", "--funnel"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
     stop_grace_period: 30s
     logging:
       driver: json-file

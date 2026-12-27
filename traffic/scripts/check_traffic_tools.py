@@ -445,6 +445,95 @@ async def check_payment(wid, offer_id):
                     assert s.get(db.Payment, pid).payout_network == "link"
 
 
+async def check_payment_link_reconciliation(worker_id):
+    from check_optional_payout_wallet import Callback, WALLET
+
+    def new_payment():
+        with db.session() as s, s.begin():
+            offer = db.Offer(title="Delivery recovery", channel_id=-100918, description="", is_open=False)
+            pay = db.Payment(worker_id=worker_id, amount_uah=140, usdt_trc20=WALLET, payout_network="trc20")
+            s.add_all([offer, pay])
+            s.flush()
+            s.add_all([
+                db.PaymentItem(payment_id=pay.id, offer_id=offer.id, leads_count=1, price_uah=120, subtotal_uah=120),
+                db.FinancialAdjustment(worker_id=worker_id, offer_id=offer.id, amount_uah=20,
+                                       kind="accounting_correction", taken=1, payment_id=pay.id),
+                db.PaymentProjectClaim(worker_id=worker_id, offer_id=offer.id, payment_id=pay.id),
+            ])
+            return pay.id, offer.id
+
+    def reserve(payment_id, status, fingerprint):
+        with db.session() as s, s.begin():
+            s.add(db.PaymentLinkDelivery(
+                payment_id=payment_id, admin_id=999, status=status, url_hash=fingerprint * 64,
+                message_id=42 if status == "sent" else None,
+            ))
+
+    def callbacks(markup):
+        return [btn.callback_data for row in markup.inline_keyboard for btn in row if btn.callback_data]
+
+    with (patch.object(app, "edit_panel", AsyncMock()) as edit,
+          patch.object(app, "_deliver_worker_notification", AsyncMock())):
+        pid, offer_id = new_payment()
+        await app.cb_pay_select_wallet(Callback(f"pay_wallet:{pid}:trc20"))
+        old_token = callbacks(edit.await_args.args[3])[0]
+        assert old_token.startswith("pcf:")
+        reserve(pid, "sent", "d")
+        await app.adm_payment_detail(Callback(f"adm_payment_detail:{pid}"))
+        buttons = callbacks(edit.await_args.args[3])
+        assert any(route.startswith("pay_approve:") for route in buttons)
+        assert not any(route.startswith(("plk:", "adm_payment_detail_reject:", "padc:")) for route in buttons)
+        declined = Callback(f"pay_decline:{pid}:details")
+        await app.cb_pay_decline(declined)
+        assert declined.answers[-1][1]["show_alert"]
+        await app.cb_pay_decline(Callback(f"pay_decline:{pid}:link_unusable"))
+        with db.session() as s:
+            aid = s.scalar(select(db.FinancialAdjustment.id).where(db.FinancialAdjustment.payment_id == pid))
+        await app.adm_payment_adjustment_delete_apply(Callback(f"pada:{pid}:{aid}"))
+        try:
+            with db.session() as s, s.begin():
+                app._delete_offer_fully_tx(s, offer_id)
+        except ValueError as exc:
+            assert f"#{pid}" in str(exc)
+        else:
+            raise AssertionError("Deleting the offer discarded evidence of payment link delivery")
+        await app.cb_pay_ok(Callback(old_token))
+        with db.session() as s:
+            assert s.get(db.Payment, pid).status == "pending"
+            assert s.get(db.PaymentLinkDelivery, pid).status == "sent"
+            assert s.get(db.FinancialAdjustment, aid) is not None
+            assert s.scalar(select(db.PaymentProjectClaim.id).where(db.PaymentProjectClaim.payment_id == pid))
+
+        await app.cb_pay_approve_confirmation(Callback(f"pay_approve:{pid}"))
+        assert "ранее отправленной ссылке" in edit.await_args.args[2]
+        pay_route = callbacks(edit.await_args.args[3])[0]
+        await app.cb_pay_ok(Callback(pay_route))
+        with db.session() as s:
+            payment = s.get(db.Payment, pid)
+            assert (payment.status, payment.payout_network, payment.usdt_trc20) == ("paid", "link", "")
+            assert s.get(db.PaymentLinkDelivery, pid).message_id == 42
+
+        unknown, _ = new_payment()
+        reserve(unknown, "unknown", "e")
+        await app.cb_pay_decline(Callback(f"pay_decline:{unknown}"))
+        with db.session() as s:
+            assert s.get(db.Payment, unknown).status == "pending"
+        await app.adm_payment_detail(Callback(f"adm_payment_detail_reject:{unknown}"))
+        confirm = next(route for route in callbacks(edit.await_args.args[3]) if route.endswith(":link_unusable"))
+        await app.cb_pay_decline(Callback(confirm))
+        with db.session() as s:
+            assert s.get(db.Payment, unknown).status == "declined"
+            assert s.get(db.PaymentLinkDelivery, unknown).status == "cancelled"
+            assert not s.scalar(select(db.PaymentProjectClaim.id).where(db.PaymentProjectClaim.payment_id == unknown))
+
+        inflight, _ = new_payment()
+        reserve(inflight, "sending", "f")
+        await app.cb_pay_decline(Callback(f"pay_decline:{inflight}:link_unusable"))
+        with db.session() as s:
+            assert s.get(db.Payment, inflight).status == "pending"
+            assert s.get(db.PaymentLinkDelivery, inflight).status == "sending"
+
+
 if __name__ == "__main__":
     import atexit
     atexit.register(db.engine.dispose)
@@ -454,6 +543,7 @@ if __name__ == "__main__":
     check_funnel_configuration(*args)
     asyncio.run(check_panels(*args))
     asyncio.run(check_payment(*args))
+    asyncio.run(check_payment_link_reconciliation(args[0]))
     check_scale()
     asyncio.run(check_busy_queue())
     print("PASS: migration, multiple tools, offer selection, isolated reporting, payout delivery and races")

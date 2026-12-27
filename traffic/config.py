@@ -11,6 +11,7 @@ except ImportError:  # pragma: no cover
 
 
 BASE_DIR = Path(__file__).resolve().parent
+FUNNEL_RUNTIME_HEARTBEAT_PATH = BASE_DIR / ".runtime" / "funnel.heartbeat"
 
 
 def _load_local_dotenv() -> None:

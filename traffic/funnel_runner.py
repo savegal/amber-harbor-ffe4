@@ -15,7 +15,7 @@ from aiogram.exceptions import (
 from aiogram.types import BotCommand
 from sqlalchemy import inspect as sa_inspect, select, text
 
-from config import CFG
+from config import CFG, FUNNEL_RUNTIME_HEARTBEAT_PATH
 from db import Base, Worker, begin_sqlite_immediate, engine, session
 from funnel_dialog import (
     Screen, admin_action, admin_prompt, due_reminders, duplicate_notice, keyboard,
@@ -452,6 +452,12 @@ async def manage_links(primary, db, stop):
         await asyncio.sleep(3)
 
 
+def _publish_heartbeat():
+    publish_runner_heartbeat()
+    FUNNEL_RUNTIME_HEARTBEAT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    FUNNEL_RUNTIME_HEARTBEAT_PATH.touch()
+
+
 async def run(lock):
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -469,7 +475,7 @@ async def run(lock):
     async with create_telegram_bot(CFG.BOT_TOKEN).context() as primary:
         hub_url = None
         with suppress(Exception):
-            hub_url = f"https://t.me/{(await primary.get_me()).username}?start=funnel"
+            hub_url = f"https://t.me/{(await primary.get_me(request_timeout=8)).username}?start=funnel"
         planner = asyncio.create_task(manage_links(primary, db, stop))
         try:
             while not stop.is_set():
@@ -493,7 +499,7 @@ async def run(lock):
                 if loop.time() >= next_heartbeat:
                     next_heartbeat = loop.time() + 20
                     try:
-                        await db(publish_runner_heartbeat)
+                        await db(_publish_heartbeat)
                     except Exception as exc:
                         LOG.warning("Could not publish funnel heartbeat (%s)", type(exc).__name__)
                 await asyncio.sleep(2)
@@ -577,6 +583,8 @@ def wait_for_schema(timeout_seconds: int = 60, *, target_engine=None, sleep_fn=N
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    # A restarted container must produce a fresh heartbeat before reporting ready.
+    FUNNEL_RUNTIME_HEARTBEAT_PATH.unlink(missing_ok=True)
     # Traffic owns migrations. The runner may be started concurrently by the
     # local launcher, so it waits for Traffic to finish creating these tables.
     wait_for_schema(60)
