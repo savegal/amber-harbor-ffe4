@@ -22,6 +22,7 @@ from texts import (
     BTN_MY_STATS,
     BTN_OFFERS,
     BTN_OFFERS_OVERVIEW,
+    BTN_TRAFFIC_STATUS,
     BTN_WORKERS,
 )
 
@@ -151,6 +152,7 @@ def kb_main(
     show_transition: bool = False,
     show_reply: bool = False,
     show_links: bool = False,
+    show_traffic_status: bool = False,
 ):
     """Build the worker main navigation with the primary actions first."""
     b = InlineKeyboardBuilder()
@@ -167,6 +169,8 @@ def kb_main(
         offer_callback = "offers"
 
     b.row(InlineKeyboardButton(text=offer_text, callback_data=offer_callback, style="primary"))
+    if show_traffic_status:
+        b.row(InlineKeyboardButton(text=BTN_TRAFFIC_STATUS, callback_data="hub:workspace"))
     summary = [InlineKeyboardButton(text=BTN_MY_STATS, callback_data="my_stats")]
     if show_links:
         summary.append(InlineKeyboardButton(text="⧉ Мои ссылки", callback_data="hub:links"))

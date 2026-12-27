@@ -1150,7 +1150,8 @@ async def _dispatch_hub_private(handler, event, data, chat_id):
                 await _remember_owner_origin(key, group)
                 query = query.model_copy(update={"data": route})
                 event = event.model_copy(update={"callback_query": query})
-            elif route in {"menu", "hub:main", "hub:main:notice", "hub:owner", "hub:workspace", "admin"} or route.startswith("hub:owner:"):
+            elif (route in {"menu", "hub:main", "hub:main:notice", "hub:owner", "hub:workspace", "admin"}
+                  or route.startswith(("hub:owner:", "hub:workspace:"))):
                 group = None
                 await _remember_owner_origin(key, None)
             else:
@@ -7956,6 +7957,7 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
         show_transition=transition_available,
         show_reply=reply_available,
         show_links=True,
+        show_traffic_status=True,
         admin_label=(
             None
             if owner_account
@@ -9716,6 +9718,18 @@ async def _deliver_worker_notification(
                     s.commit()
                     return False
             raw_text = notification.text
+            if preference == "traffic_tools":
+                from hub_workspace import current_alert_text
+
+                raw_text = current_alert_text(s, notification)
+                if not raw_text:
+                    notification.status = "superseded"
+                    notification.next_attempt_at = None
+                    s.commit()
+                    return False
+                reply_markup = reply_markup or _hub_notice_keyboard([
+                    [("⚠ Проверить инструменты", "hub:workspace:problems:0")],
+                ])
             text = fit_telegram_text(raw_text)
             if category_name != _HUB_HOME_FALLBACK_CATEGORY:
                 text = traffic_notice(text)
@@ -9771,6 +9785,8 @@ async def _deliver_worker_notification(
                     notification.sent_at = datetime.now(timezone.utc)
                     notification.next_attempt_at = None
                     notification.last_error = ""
+                    if preference == "traffic_tools":
+                        notification.text = raw_text
                     s.add(notification)
                     s.commit()
             return True
@@ -10004,6 +10020,7 @@ async def _open_hub_main_menu(target: Message | CallbackQuery, worker: Worker, s
     if has_soft and rows[0][0].callback_data != "hub:soft":
         sections.insert(0, InlineKeyboardButton(text=BTN_HUB_TIKTOK, callback_data="hub:soft"))
     rows.append(sections)
+    rows.append([InlineKeyboardButton(text=BTN_TRAFFIC_STATUS, callback_data="hub:workspace", style="primary")])
     if await asyncio.to_thread(_read_hub_draft, worker.tg_id, "payout"):
         rows.append([InlineKeyboardButton(text="↪ Продолжить выплату", callback_data="hub:resume_payout")])
     if is_owner(worker.tg_id) and await asyncio.to_thread(_read_hub_draft, worker.tg_id, "offer"):
@@ -10011,8 +10028,7 @@ async def _open_hub_main_menu(target: Message | CallbackQuery, worker: Worker, s
     rows.extend([
         [InlineKeyboardButton(text=BTN_WORKER_LINKS, callback_data="hub:links"),
          InlineKeyboardButton(text="₽ Выплаты", callback_data="hub:funds")],
-        [InlineKeyboardButton(text="◈ Мой рабочий кабинет", callback_data="hub:workspace"),
-         InlineKeyboardButton(text="◎ Профиль", callback_data="profile")],
+        [InlineKeyboardButton(text="◎ Профиль", callback_data="profile")],
     ])
     if is_owner(worker.tg_id):
         rows.append([InlineKeyboardButton(text="◈ Панель владельца", callback_data="hub:owner")])
@@ -12731,10 +12747,14 @@ async def cb_menu(c: CallbackQuery, state: FSMContext):
     await _open_hub_main_menu(c, worker, state, preserve_source=_preserve_notice_message(c, "Открыть Proxima Hub"))
 
 
-@dp.callback_query(F.data == "hub:workspace")
+@dp.callback_query(F.data.regexp(r"^hub:workspace(?::(?:all|problems|transition|reply|funnel):[0-9]{1,5})?$"))
 async def cb_hub_workspace(c: CallbackQuery, state: FSMContext):
     from hub_workspace import tool_statuses, workspace_panel
 
+    if not c.message or c.message.chat.type != "private":
+        return await c.answer("Открой этот раздел в личном чате.", show_alert=True)
+    _, _, *scope = c.data.split(":")
+    kind, page = (scope[0], int(scope[1])) if scope else ("all", 0)
     uid = int(c.from_user.id)
     worker = await asyncio.to_thread(_load_hub_worker, uid)
     if not worker or not _worker_can_enter(worker, "traffic"):
@@ -12746,19 +12766,12 @@ async def cb_hub_workspace(c: CallbackQuery, state: FSMContext):
         if _resolve_hub_worker_section(worker, owner_ids=CFG.ADMIN_IDS) == "soft":
             await asyncio.to_thread(_set_worker_last_section_sync, uid, "traffic")
             await asyncio.to_thread(set_setting, f"hub_last:{uid}", "traffic")
-        has_soft = _worker_can_enter(worker, "soft")
-        data = await asyncio.gather(
-            asyncio.to_thread(tool_statuses, worker), asyncio.to_thread(_hub_home_snapshot, worker.id),
-            *([_fetch_soft_member_summary(uid, timeout_seconds=3.4, workspace_status=True)] if has_soft else []),
-            return_exceptions=True,
-        )
-        tools, snapshot, *soft = data
-        if isinstance(tools, Exception):
-            logging.warning("Could not load workspace tools for worker %s", worker.id, exc_info=tools)
-            tools = [("Инструменты", "warning", "сводка недоступна", "profile")]
-        panel, markup = workspace_panel(tools, soft[0] if soft and isinstance(soft[0], dict) else None,
-                                       snapshot[2] if isinstance(snapshot, tuple) else None, has_soft=has_soft,
-                                       owner_view=is_owner(uid))
+        try:
+            tools = await asyncio.to_thread(tool_statuses, worker)
+        except SQLAlchemyError:
+            logging.warning("Could not load traffic tools for worker %s", worker.id, exc_info=True)
+            tools = []
+        panel, markup = workspace_panel(tools, kind=kind, page=page)
         await edit_panel(c.bot, worker, panel, markup, parse_mode="HTML", message=c.message)
 
 
@@ -12801,7 +12814,7 @@ async def _hub_notice_view(worker: Worker, action: str, *, return_route: str = "
             policy = await asyncio.to_thread(_hub_notice_policy, uid)
         categories = dict(_HUB_NOTICE_OPTIONS)
         if not has_soft:
-            categories = {key: item for key, item in categories.items() if key in {"offers", "payments", "daily"}}
+            categories = {key: item for key, item in categories.items() if key in {"offers", "traffic_tools", "payments", "daily"}}
         rows = [[(("✓ " if policy[key] else "○ ") + label, f"hub:n:toggle:{key}")] for key, (label, _) in categories.items()]
         rows.append([(("✓ " if policy["quiet"] else "○ ") + "Тихие часы · 22:00–08:00", "hub:n:toggle:quiet")])
         if HUB_FEATURES.lead_notifier_ui:
@@ -12853,6 +12866,8 @@ async def _hub_notice_view(worker: Worker, action: str, *, return_route: str = "
                 rows.insert(0, [("₽ Открыть выплаты", "history_ops")])
             if group == "traffic-item" and _traffic_notice_category(item["category"]) == "offers":
                 rows.insert(0, [("▣ Открыть офферы", "offers")])
+            if group == "traffic-item" and _traffic_notice_category(item["category"]) == "traffic_tools":
+                rows.insert(0, [("⚠ Проверить инструменты", "hub:workspace:problems:0")])
             if group == "soft-item":
                 for row in (item.get("markup") or {}).get("inline_keyboard", []):
                     for button in row:
@@ -41204,6 +41219,7 @@ async def _scan_offer_lead_notifications() -> None:
 
 _LAST_OFFER_ACCESS_CHECK_AT = 0.0
 _LAST_TRAFFIC_QUALITY_SCAN_AT = 0.0
+_TRAFFIC_STATUS_SCAN_CURSOR = 0
 TRAFFIC_QUALITY_RECOVERY_SCAN_INTERVAL_SECONDS = 5 * 60
 _RUNTIME_HEARTBEAT_PATH = Path(__file__).resolve().parent / ".runtime" / "bot.heartbeat"
 _RUNTIME_HEARTBEAT_INTERVAL_SECONDS = 15.0
@@ -41459,7 +41475,7 @@ async def _queue_hub_daily_summary(worker, category, local_time):
 async def minute_tick():
     """Обновляет панели и повторяет недоставленные системные сообщения трафферам."""
     global _LAST_TICK_AT, _LAST_OFFER_ACCESS_CHECK_AT, _LAST_LEAD_INGEST_CLEANUP_AT
-    global _LAST_TRAFFIC_QUALITY_SCAN_AT
+    global _LAST_TRAFFIC_QUALITY_SCAN_AT, _TRAFFIC_STATUS_SCAN_CURSOR
     try:
         await _refresh_all_panels()
         _LAST_TICK_AT = datetime.now(timezone.utc)
@@ -41469,6 +41485,12 @@ async def minute_tick():
         await _queue_hub_daily_summaries()
     except Exception:
         logging.exception("[minute_tick] Не удалось подготовить ежедневную сводку")
+    try:
+        from hub_workspace import scan_status_alerts
+
+        _TRAFFIC_STATUS_SCAN_CURSOR = await asyncio.to_thread(scan_status_alerts, _TRAFFIC_STATUS_SCAN_CURSOR)
+    except Exception:
+        logging.exception("[minute_tick] Could not scan traffic tool status")
     try:
         await _retry_queued_worker_notifications()
     except Exception:

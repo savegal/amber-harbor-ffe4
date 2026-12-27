@@ -26,7 +26,7 @@ from funnel_models import Funnel, FunnelBot, FunnelOutbox, FunnelViewer
 from funnel_delivery import (
     deliver_broadcast, deliver_outbox, download_attachment, download_phrases, send_payload, update_outbox_result,
 )
-from funnel_service import check_worker_routes, change_status, route, utcnow
+from funnel_service import check_worker_routes, change_status, publish_runner_heartbeat, route, utcnow
 from notifier_control import decrypt_token
 from offer_tool_links import FUNNEL, active_slots, globally_enabled, provision, reconcile_tools, recover_created_invites
 from telegram_client import create_telegram_bot
@@ -465,6 +465,7 @@ async def run(lock):
             return await asyncio.to_thread(fn, *args, **kwargs)
 
     tasks = {}
+    next_heartbeat = 0.0
     async with create_telegram_bot(CFG.BOT_TOKEN).context() as primary:
         hub_url = None
         with suppress(Exception):
@@ -489,6 +490,12 @@ async def run(lock):
                 for bot_id, config in desired.items():
                     if bot_id not in tasks:
                         tasks[bot_id] = (config[0], asyncio.create_task(poll_bot(bot_id, *config, db, hub_url)))
+                if loop.time() >= next_heartbeat:
+                    next_heartbeat = loop.time() + 20
+                    try:
+                        await db(publish_runner_heartbeat)
+                    except Exception as exc:
+                        LOG.warning("Could not publish funnel heartbeat (%s)", type(exc).__name__)
                 await asyncio.sleep(2)
         finally:
             planner.cancel()

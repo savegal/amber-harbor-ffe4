@@ -304,7 +304,26 @@ def _check(url):
         blocked = Callback("pyt_without_wallet", 701)
         asyncio.run(app.payout_without_wallet(blocked, State()))
         assert blocked.answers[-1][1]["show_alert"]
-    print(f"OK: no-wallet worker requests/admin approvals/manual project/bundle/other/zero/legacy/USDT/duplicates/permissions; {db.engine.dialect.name}; no Telegram")
+    # Deployment restarts must preserve the method stored on already paid checks.
+    with db.session() as s, s.begin():
+        payment = db.Payment(worker_id=workers[701].id, status="paid", amount_uah=300, payout_network="link", usdt_trc20="")
+        old_payment = db.Payment(worker_id=workers[701].id, status="pending", amount_uah=300,
+                                 payout_network="legacy", usdt_trc20=WALLET)
+        s.add_all([payment, old_payment])
+        s.flush()
+        link_payment_id, legacy_payment_id = payment.id, old_payment.id
+        s.add(db.PaymentLinkDelivery(payment_id=link_payment_id, url_hash="a" * 64, admin_id=999,
+                                     status="sent", message_id=17))
+    db._SCHEMA_READY = False
+    db.ensure_schema()
+    with db.session() as s:
+        payment = s.get(db.Payment, link_payment_id)
+        delivery = s.get(db.PaymentLinkDelivery, link_payment_id)
+        assert (payment.payout_network, payment.status) == ("link", "paid")
+        assert (delivery.status, delivery.message_id) == ("sent", 17)
+        assert s.get(db.Payment, self_payment_id).payout_network == "external"
+        assert s.get(db.Payment, legacy_payment_id).payout_network == "trc20"
+    print(f"OK: payout methods survive schema restart; no-wallet worker requests/admin approvals/manual project/bundle/other/zero/legacy/USDT/duplicates/permissions; {db.engine.dialect.name}; no Telegram")
 
 
 def check(url):

@@ -140,6 +140,7 @@ def queue_activation_tx(s, offer):
 def snapshot_tx(s, worker_id):
     a = s.get(Auto, worker_id)
     status, reason = (a.status, a.reason) if a else ("off", "")
+    offer = None
     access = s.get(ReplyWorkerAccess, worker_id)
     if a and a.enabled and access and access.link_resume_required:
         status, reason = "access_paused", "Включите автоответчик, чтобы возобновить автозамену."
@@ -174,6 +175,8 @@ def snapshot_tx(s, worker_id):
         auto_link_status=status,
         auto_link_reason=reason,
         auto_link_version=a.version if a else 0,
+        auto_link_offer_id=offer.id if offer else None,
+        auto_link_offer_title=offer.title if offer else "",
     )
 
 

@@ -12,7 +12,7 @@ _ROOTS = {"menu": "hub:main", "hub:main:notice": "hub:main", "admin": "hub:owner
 _VIEWS = re.compile(
     r"(?:hub:(?:main|workspace|traffic(?:_admin)?|soft(?:_admin|:(?:attention|billing|analytics|subscription|account_list|proxies))?"
     r"|owner(?::[a-z_]+)?|profile|funds|preferences|access|worker(?:-access)?:[0-9]+(?::(?:pg|team):[0-9]+)?)"
-    r"|hub:links(?::(?:work|available|archive):[0-9]+(?::refresh)?)?"
+    r"|hub:workspace:(?:all|problems|transition|reply|funnel):[0-9]{1,5}|hub:links(?::(?:work|available|archive):[0-9]+(?::refresh)?)?"
     r"|hub:n:(?:settings|(?:all|traffic|soft|mix|traffic-item|soft-item):[0-9:a-f]+)"
     r"|(?:adm_soft_controls|adm_soft_profile|offers|adm_offers|adm_workers|adm_w|adm_wr|adm_worker_profile|adm_worker_offers"
     r"|adm_worker_payments|adm_wll|adm_payments|adm_approvals|adm_link_requests|adm_link_permissions"
@@ -62,6 +62,9 @@ def family(route: str) -> str:
             return ":".join(parts[:2]) + marker + bot
         if parts[1] in {"links", "breakoffer"}:
             return ":".join(parts[:3]) + marker + bot
+    if route.startswith("hub:workspace:"):
+        kind = route.split(":")[2]
+        return "hub:workspace" if kind == "all" else f"hub:workspace:{kind}"
     if route.startswith(("hub:links:", "transition:menu:list:")):
         return ":".join(route.split(":")[:3])
     return _PAGING.sub("", route)

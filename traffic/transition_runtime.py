@@ -1484,6 +1484,10 @@ def recover_terminal_remote_invites_tx(s) -> int:
     return queued
 
 
+def transition_job_key(transition: TransitionChannel, offer_id: int) -> str:
+    return f"transition:{int(transition.id)}:offer:{int(offer_id)}:v:{int(transition.version or 1)}"
+
+
 def queue_transition_job_tx(
     s,
     transition: TransitionChannel,
@@ -1491,9 +1495,7 @@ def queue_transition_job_tx(
     *,
     priority: int = BACKGROUND_TELEGRAM_PRIORITY,
 ) -> TransitionJob:
-    job_key = (
-        f"transition:{int(transition.id)}:offer:{int(offer.id)}:v:{int(transition.version or 1)}"
-    )
+    job_key = transition_job_key(transition, offer.id)
     # Sessions use autoflush=False.  A repeated enqueue in the same transaction
     # must also see a not-yet-flushed object, otherwise both rows reach the
     # unique constraint at commit time.

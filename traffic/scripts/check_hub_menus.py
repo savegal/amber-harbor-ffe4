@@ -259,28 +259,25 @@ def main() -> int:
                         ("＋ Новый заказ", "hub:soft:create"),
                         (BTN_HUB_TIKTOK, "hub:soft"),
                         (BTN_HUB_OFFERS, "hub:traffic"),
+                        ("◈ Состояние трафика", "hub:workspace"),
                         ("▤ Ссылки и заявки", "hub:links"),
                         ("₽ Выплаты", "hub:funds"),
-                        ("◈ Мой рабочий кабинет", "hub:workspace"),
                         ("◎ Профиль", "profile"),
                         ("◈ Панель владельца", "hub:owner"),
                     ]
 
-                from hub_workspace import workspace_panel
+                from hub_workspace import ToolStatus, workspace_panel
 
-                panel, actions = workspace_panel(
-                    [("Автоответчик", "ready", "работает", "ar:home"),
-                     ("Переходник", "error", "нужно обновить ссылку", "transition:menu")],
-                    {"is_active": True, "account_count": 143, "available_accounts": 127,
-                     "running_orders": 3, "paused_orders": 1,
-                     "workspace_proxy": {"state": "warning", "text": "Flash · осталось 340 МБ"}},
-                    {"lead_count": 384, "total_earned_cents": 115200}, has_soft=True,
-                )
-                assert panel.rich_html.count("<table ") == 2
-                assert panel.rich_html.index("Переходник") < panel.rich_html.index("Автоответчик")
-                assert "127 из 143 активны" in str(panel) and "340 МБ" in str(panel)
-                assert "1 152" in str(panel).replace("\u202f", " ").replace("\u00a0", " ")
-                assert _flat_cbs(actions)[:2] == [("🔴 Переходник", "transition:menu"), ("🟡 Прокси", "hub:soft:proxies")]
+                panel, actions = workspace_panel([
+                    ToolStatus("reply", "Автоответчик", "ready", "Отвечает", "ar:home", "Оффер A"),
+                    ToolStatus("transition", "Мост", "error", "Нет прав на изменение", "transition:menu:id:1", "Оффер Б"),
+                ])
+                assert panel.rich_html.index("Мост") < panel.rich_html.index("Оффер A")
+                assert "Проверить 1" in str(panel) and "В работе 1" in str(panel), str(panel)
+                assert "TikTok" not in str(panel) and "Прокси" not in panel.rich_html
+                assert ("→ Мост", "transition:menu:id:1") in _flat_cbs(actions)
+                assert 'data="transition:menu:id:1"' in panel.rich_html
+                assert all(cb != "transition:menu:id:1" for _, cb in _flat_cbs(panel.rich_markup))
 
                 # Traffic-only worker menu & unavailable summary fallbacks
                 tr_panel = app._hub_main_menu_panel(

@@ -13,7 +13,7 @@ from sqlalchemy import case, exists, func, literal, or_, select, union_all, upda
 from db import (
     JoinRequestFact, Lead, LeadIngestEvent, Offer, OfferWorkerFinal, OfferWorkerFinalLead,
     OfferWorkerLinkLeadSource, OfferWorkerRateOverride, SubscriberParticipation, SubscriberProjectFinalLine,
-    Worker, WorkerNotification, WorkerOfferLink, begin_sqlite_immediate, session,
+    Setting, Worker, WorkerNotification, WorkerOfferLink, begin_sqlite_immediate, session,
 )
 from funnel_models import ExtraFunnel, bot_funnel, worker_funnels, Funnel, FunnelBot, FunnelExposure, FunnelOutbox, FunnelViewer
 from offer_tool_links import assignment, globally_enabled, live_bot, valid_link, worker_enabled
@@ -22,6 +22,8 @@ from offer_tool_links import assignment, globally_enabled, live_bot, valid_link,
 MAX_STAGE_PHRASES = 200
 MAX_PHRASE_LENGTH = 200
 STAGE_VARIANTS = 10
+_RUNNER_HEARTBEAT_KEY = "funnel_runner_heartbeat"
+_RUNNER_HEARTBEAT_TTL = 120
 
 
 def unique_phrases(lines):
@@ -109,6 +111,25 @@ def default_config():
 
 def utcnow():
     return datetime.now(timezone.utc)
+
+
+def publish_runner_heartbeat():
+    with session() as s, s.begin():
+        begin_sqlite_immediate(s)
+        row = s.scalar(select(Setting).where(Setting.key == _RUNNER_HEARTBEAT_KEY))
+        value = str(int(utcnow().timestamp()))
+        if row:
+            row.value = value
+        else:
+            s.add(Setting(key=_RUNNER_HEARTBEAT_KEY, value=value))
+
+
+def runner_status_tx(s):
+    value = s.scalar(select(Setting.value).where(Setting.key == _RUNNER_HEARTBEAT_KEY))
+    if not value or not value.isascii() or not value.isdecimal() or len(value) > 12:
+        return "unknown"
+    age = utcnow().timestamp() - int(value)
+    return "online" if -10 <= age <= _RUNNER_HEARTBEAT_TTL else "offline"
 
 
 def open_offers(s):

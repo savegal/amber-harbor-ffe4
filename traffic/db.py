@@ -5565,7 +5565,7 @@ def _ensure_postgresql_wide_columns() -> None:
         connection.execute(_sql_text(
             "UPDATE payments SET payout_network = 'trc20' "
             "WHERE payout_network IS NULL "
-            "OR lower(trim(payout_network)) NOT IN ('trc20', 'bep20', 'ton')"
+            "OR lower(trim(payout_network)) NOT IN ('trc20', 'bep20', 'ton', 'external', 'link')"
         ))
         connection.execute(_sql_text(
             "ALTER TABLE leads ADD COLUMN IF NOT EXISTS language_code VARCHAR(16)"
@@ -6008,7 +6008,7 @@ def _migrate_payments_add_wallet_network():
         con.exec_driver_sql(
             "UPDATE payments SET payout_network = 'trc20' "
             "WHERE payout_network IS NULL "
-            "OR lower(trim(payout_network)) NOT IN ('trc20', 'bep20', 'ton')"
+            "OR lower(trim(payout_network)) NOT IN ('trc20', 'bep20', 'ton', 'external', 'link')"
         )
         # Old checks had exactly one TRC20 wallet.  Preserve it as the only
         # selectable option, rather than making historical payment details

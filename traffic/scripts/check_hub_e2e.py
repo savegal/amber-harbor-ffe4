@@ -280,8 +280,10 @@ def main() -> int:
                 new_order = first_row[0]
                 assert new_order["text"] == "＋ Новый заказ"
                 assert new_order["style"] == "success" and new_order["callback_data"]
-                offers_home, _ = app._main_menu_view(await asyncio.to_thread(app._load_hub_worker, 5001))
-                assert offers_home.index("💼 Офферы и доход") < offers_home.index("Выбери оффер и получи ссылку.")
+                offers_home, offers_menu = app._main_menu_view(await asyncio.to_thread(app._load_hub_worker, 5001))
+                assert "💼 Офферы и доход" in offers_home
+                assert any(button.callback_data == "hub:workspace"
+                           for row in offers_menu.inline_keyboard for button in row)
 
                 for update_id, label, handler in (
                     (8790, "🎬 Кабинет TikTok", "_hub_open_soft"),
@@ -844,7 +846,8 @@ def main() -> int:
                     await app.dp.feed_update(app.bot, callback(8861, "hub:main", fresh))
                     assert app._read_hub_draft(fresh.id, "payout") is None
                     await app.dp.feed_update(app.bot, callback(8862, "hub:funds", fresh))
-                    assert any("Доступно к выплате" in (getattr(method, "text", None) or "") for method in calls)
+                    assert any("Выплата по всем доступным проектам" in (getattr(method, "text", None) or "")
+                               for method in calls)
 
                     await fresh_state.set_state(app.PayForm.preview)
                     await fresh_state.set_data({"sel": [123], "payout_return_callback": "menu"})
@@ -1062,8 +1065,8 @@ def main() -> int:
                 with patch.object(app.bot.session, "make_request", AsyncMock(side_effect=record_telegram)):
                     await app.dp.feed_update(app.bot, callback(8895, "hub:workspace", u_5001))
                 workspace = next(method for method in calls if getattr(method, "rich_message", None))
-                assert "Мой рабочий кабинет" in workspace.rich_message["html"]
-                assert workspace.rich_message["html"].count("<table ") == 2
+                assert "Состояние трафика" in workspace.rich_message["html"]
+                assert "TikTok" not in workspace.rich_message["html"] and "Прокси" not in workspace.rich_message["html"]
                 assert ("↻ Обновить", "hub:workspace") in current_keyboard()
 
                 async def press_workspace_panel(update_id, route):
@@ -1077,13 +1080,14 @@ def main() -> int:
 
                 with patch.object(app.bot.session, "make_request", AsyncMock(side_effect=record_telegram)):
                     assert app._navigation.load(u_5001.id).current == "hub:workspace"
-                    await press_workspace_panel(8896, "hub:soft:account_list")
-                    account_panel = app._navigation.load(u_5001.id)
-                    assert account_panel.current == "hub:soft:account_list" and account_panel.previous[-1] == "hub:workspace"
+                    await press_workspace_panel(8896, "hub:workspace:transition:0")
+                    transition_panel = app._navigation.load(u_5001.id)
+                    assert transition_panel.current == "hub:workspace:transition:0"
+                    assert transition_panel.previous[-1] == "hub:workspace"
                     calls.clear()
                     await press_workspace_panel(8897, "hub:back")
                     assert app._navigation.load(u_5001.id).current == "hub:workspace"
-                    assert any("Мой рабочий кабинет" in method.rich_message["html"]
+                    assert any("Состояние трафика" in method.rich_message["html"]
                                for method in calls if getattr(method, "rich_message", None))
 
             asyncio.run(run())

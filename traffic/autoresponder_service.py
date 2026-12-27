@@ -441,6 +441,55 @@ def _ready_notice(s, pairing, account, connection):
     )
 
 
+def profile_status_tx(s, w, p):
+    """Read the existing worker profile and its actual delivery configuration."""
+    a = (
+        s.get(ReplyAccount, p.active_account_id)
+        if p.active_account_id
+        else None
+    )
+    c = _connection(s, a)
+    data = {
+        key: getattr(p, key)
+        for key in (
+            "worker_id",
+            "active_account_id",
+            "enabled",
+            "revision",
+            "binding_revision",
+            "reply_text",
+            "button_url",
+            "button_text",
+            "use_button",
+            "delay_seconds",
+        )
+    }
+    data.update(
+        is_owner=is_owner(w.tg_id),
+        account_name=a.name if a else "",
+        account_username=a.username if a else None,
+        connection_id=c.id if c else None,
+        connection_enabled=bool(c and c.enabled),
+        can_reply=bool(c and c.can_reply),
+        can_read=bool(c and c.can_read),
+        binding_valid=bool(
+            a and a.worker_id == w.id and not _primary(s, a.tg_id)
+            and (not c or c.account_id == a.tg_id)
+        ),
+    )
+    from autoresponder_links import snapshot_tx
+    from offer_tool_links import known_offer_link, valid_link
+    from traffic_link_policy import reply_links_current
+
+    data.update(snapshot_tx(s, w.id))
+    known, link, offer_id = known_offer_link(s, w.id, p.button_url)
+    offer = s.get(Offer, offer_id) if offer_id else None
+    data.update(offer_title=offer.title if offer else "", offer_id=offer_id, offer_closed=bool(offer and not offer.is_open),
+                link_name=link.link_name if link else "", link_invalid=known and not valid_link(link, w.id, offer),
+                reply_links_invalid=not reply_links_current(s, w.id, data, include_text=True))
+    return data
+
+
 class Repository:
     def access_state(self, tg_id):
         """Read the permission screen without exposing or enabling settings."""
@@ -633,50 +682,7 @@ class Repository:
         with session() as s, s.begin():
             w = _worker(s, tg_id=tg_id)
             p = _profile(s, w.id)
-            a = (
-                s.get(ReplyAccount, p.active_account_id)
-                if p.active_account_id
-                else None
-            )
-            c = _connection(s, a)
-            data = {
-                key: getattr(p, key)
-                for key in (
-                    "worker_id",
-                    "active_account_id",
-                    "enabled",
-                    "revision",
-                    "binding_revision",
-                    "reply_text",
-                    "button_url",
-                    "button_text",
-                    "use_button",
-                    "delay_seconds",
-                )
-            }
-            data.update(
-                is_owner=is_owner(w.tg_id),
-                account_name=a.name if a else "",
-                account_username=a.username if a else None,
-                connection_id=c.id if c else None,
-                connection_enabled=bool(c and c.enabled),
-                can_reply=bool(c and c.can_reply),
-                can_read=bool(c and c.can_read),
-                binding_valid=bool(
-                    a and a.worker_id == w.id and not _primary(s, a.tg_id)
-                    and (not c or c.account_id == a.tg_id)
-                ),
-            )
-            from autoresponder_links import snapshot_tx
-            from offer_tool_links import known_offer_link, valid_link
-            from traffic_link_policy import reply_links_current
-
-            data.update(snapshot_tx(s, w.id))
-            known, link, offer_id = known_offer_link(s, w.id, p.button_url)
-            offer = s.get(Offer, offer_id) if offer_id else None
-            data.update(offer_title=offer.title if offer else "", link_name=link.link_name if link else "",
-                        link_invalid=known and not valid_link(link, w.id, offer),
-                        reply_links_invalid=not reply_links_current(s, w.id, data, include_text=True))
+            data = profile_status_tx(s, w, p)
             if stats:
                 from autoresponder_policy import answered_people
                 from autoresponder_analytics import Exposure, metrics

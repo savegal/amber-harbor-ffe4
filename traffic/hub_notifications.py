@@ -10,6 +10,7 @@ from utils import get_ukraine_tz
 
 OPTIONS = {
     "offers": ("Новости офферов", True),
+    "traffic_tools": ("Сводка сбоев трафика", True),
     "payments": ("Выплаты", True),
     "orders": ("Результаты заказов", True),
     "orders_started": ("Начало заказа", False),
@@ -140,6 +141,8 @@ def traffic_notice_category(category: str) -> str | None:
         return "payments"
     if category.startswith(("offer_", "lead_limit", "link_limit")):
         return "offers"
+    if category == "traffic_tools_status":
+        return "traffic_tools"
     return None
 
 
