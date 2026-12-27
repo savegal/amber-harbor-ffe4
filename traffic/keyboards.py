@@ -295,6 +295,7 @@ def kb_profile_edit(
         b.button(text="◎ Автоответчик", callback_data="ar:home")
     if funnel_available:
         b.button(text="◈ Бот-воронка", callback_data="fb:home")
+    b.button(text="▣ Купить трафик", callback_data="traffic_inquiry:start")
     b.button(text="◇ Уведомления", callback_data="hub:notifications")
     b.button(text="⚙ Экран при запуске", callback_data="hub:preferences")
     b.button(text=BTN_MAIN_MENU, callback_data="menu")

@@ -11958,10 +11958,173 @@ def _days_without_leads_label(
     return f"{days} {suffix}" + (" · заявок ещё не было" if last_lead_at is None else "")
 
 
+class TrafficInquiry(StatesGroup):
+    answers = State()
+    preview = State()
+
+
+_TRAFFIC_INQUIRY_FIELDS = (
+    ("project", "Проект", "Как называется проект? Добавь ссылку, если она есть.", 160),
+    ("volume", "Объём", "Сколько заявок нужно и за какой период? Например, 500 в неделю.", 120),
+    ("sources", "Как сейчас привлекаете трафик", "Откуда сейчас идёт трафик и куда его направляешь? Если ещё не запускали, так и напиши.", 160),
+    ("rate", "Цена за заявку", "Сколько готов платить за одну заявку в рублях? Например, 15 или 15,50.", 16),
+    ("comment", "Комментарий", "Добавь любой комментарий. Можно указать сроки, гео или удобный контакт.", 240),
+)
+
+
+def _traffic_inquiry_start_markup() -> InlineKeyboardMarkup:
+    return _hub_notice_keyboard([[("▣ Купить трафик", "traffic_inquiry:start")]])
+
+
+def _traffic_inquiry_summary(answers: dict[str, str]) -> str:
+    return "\n\n".join(
+        f"<b>{label}</b>\n{html.escape(answers[key], quote=False)}"
+        for key, label, _, _ in _TRAFFIC_INQUIRY_FIELDS
+    )
+
+
+async def _ask_traffic_inquiry(message: Message, index: int, token: str) -> None:
+    _, label, prompt, _ = _TRAFFIC_INQUIRY_FIELDS[index]
+    await message.answer(
+        f"▣ <b>Купить трафик</b> · {index + 1}/{len(_TRAFFIC_INQUIRY_FIELDS)}\n\n"
+        f"<b>{label}</b>\n{prompt}",
+        parse_mode="HTML",
+        reply_markup=_hub_notice_keyboard([[("× Отменить", f"traffic_inquiry:cancel:{token}")]]),
+    )
+
+
+async def _open_traffic_inquiry(message: Message, state: FSMContext, tg_id: int) -> None:
+    await _pause_hub_form(tg_id, state)
+    token = secrets.token_hex(12)
+    await state.update_data(inquiry_token=token, inquiry_answers={}, inquiry_index=0)
+    await state.set_state(TrafficInquiry.answers)
+    await _ask_traffic_inquiry(message, 0, token)
+
+
+@dp.callback_query(F.data == "traffic_inquiry:start")
+async def cb_traffic_inquiry_start(c: CallbackQuery, state: FSMContext):
+    if not c.message or c.message.chat.type != "private":
+        return await c.answer("Открой анкету в личном чате с ботом.", show_alert=True)
+    if not CFG.ADMIN_IDS:
+        return await c.answer("Анкета временно недоступна.", show_alert=True)
+    await c.answer()
+    await _open_traffic_inquiry(c.message, state, c.from_user.id)
+
+
+async def traffic_inquiry_answer(m: Message, state: FSMContext):
+    data = await state.get_data()
+    index = data["inquiry_index"]
+    token = data["inquiry_token"]
+    key, label, _, maximum = _TRAFFIC_INQUIRY_FIELDS[index]
+    value = (m.text or "").strip()
+    if not value:
+        return await m.answer(f"Поле «{label}» обязательное. Пришли ответ текстом.")
+    if len(value) > maximum:
+        return await m.answer(f"Сократи ответ для поля «{label}» до {maximum} символов.")
+    if key == "rate":
+        if not re.fullmatch(r"[0-9]+(?:[.,][0-9]{1,2})?", value):
+            return await m.answer("Введи цену в рублях числом, например 15 или 15,50.")
+        try:
+            cents = _validated_rate_cents(value)
+            if not cents:
+                raise ValueError
+        except ValueError:
+            return await m.answer("Укажи положительную цену за одну заявку в рублях.")
+        formatted_rate = fmt_price(Decimal(cents) / 100).replace(".", ",")
+        value = f"{formatted_rate} руб. за заявку"
+    answers = data["inquiry_answers"]
+    answers[key] = value
+    await state.update_data(inquiry_answers=answers, inquiry_index=index + 1)
+    if index + 1 < len(_TRAFFIC_INQUIRY_FIELDS):
+        return await _ask_traffic_inquiry(m, index + 1, token)
+
+    await state.set_state(TrafficInquiry.preview)
+    await m.answer(
+        "▣ <b>Заявка на покупку трафика</b>\n\n"
+        + _traffic_inquiry_summary(answers)
+        + "\n\nВладелец получит анкету и твой контакт в Telegram.",
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=_hub_notice_keyboard([
+            [("✓ Отправить заявку", f"traffic_inquiry:send:{token}")],
+            [("Заполнить заново", f"traffic_inquiry:edit:{token}"), ("× Отменить", f"traffic_inquiry:cancel:{token}")],
+        ]),
+    )
+
+
+@dp.callback_query(F.data.regexp(r"^traffic_inquiry:(?:edit|cancel):[a-f0-9]{24}$"))
+async def cb_traffic_inquiry_navigation(c: CallbackQuery, state: FSMContext):
+    step = await state.get_state()
+    _, action, token = c.data.split(":")
+    if (not c.message or c.message.chat.type != "private"
+            or step not in {TrafficInquiry.answers.state, TrafficInquiry.preview.state}
+            or (await state.get_data()).get("inquiry_token") != token):
+        return await c.answer("Эта анкета уже закрыта.", show_alert=True)
+    if action == "edit":
+        if step != TrafficInquiry.preview.state:
+            return await c.answer("Сейчас открыт ввод ответа.", show_alert=True)
+        await c.answer()
+        return await _open_traffic_inquiry(c.message, state, c.from_user.id)
+    await state.clear()
+    await c.answer("Анкета закрыта")
+    await c.message.answer("Заявка отменена.", reply_markup=_traffic_inquiry_start_markup())
+
+
+def _queue_traffic_inquiry(tg_id: int, token: str, text: str) -> list[int]:
+    with session() as s, s.begin():
+        begin_sqlite_immediate(s)
+        return _queue_admin_notifications_tx(s, text, category=f"direct:traffic_inquiry:{tg_id}:{token}", parse_mode="HTML")
+
+
+@dp.callback_query(F.data.regexp(r"^traffic_inquiry:send:[a-f0-9]{24}$"))
+async def cb_traffic_inquiry_send(c: CallbackQuery, state: FSMContext):
+    if not c.message or c.message.chat.type != "private":
+        return await c.answer("Открой анкету в личном чате с ботом.", show_alert=True)
+    data = await state.get_data()
+    token = c.data.rsplit(":", 1)[-1]
+    answers = data.get("inquiry_answers", {})
+    if (await state.get_state() != TrafficInquiry.preview.state or token != data.get("inquiry_token")
+            or any(not answers.get(key) for key, *_ in _TRAFFIC_INQUIRY_FIELDS)):
+        return await c.answer("Эта анкета уже закрыта. Открой актуальную форму.", show_alert=True)
+
+    sender = c.from_user
+    name = html.escape((sender.full_name or "Пользователь")[:60], quote=False)
+    username = f" · @{html.escape(sender.username, quote=False)}" if sender.username else ""
+    text = (
+        "▣ <b>Заявка на сотрудничество · покупка трафика</b>\n\n"
+        f'Отправитель · <a href="tg://user?id={sender.id}">{name}</a>{username}\n'
+        f"Telegram ID · <code>{sender.id}</code>\n\n"
+        + _traffic_inquiry_summary(answers)
+    )
+    try:
+        ids = await asyncio.to_thread(_queue_traffic_inquiry, sender.id, token, text)
+    except SQLAlchemyError as exc:
+        logging.warning("Could not save traffic inquiry: %s", _diagnostic_detail(exc))
+        return await c.answer("Не удалось отправить заявку. Нажми «Отправить» ещё раз.", show_alert=True)
+    if not ids:
+        return await c.answer("Анкета временно недоступна. Попробуй позже.", show_alert=True)
+
+    await state.clear()
+    _schedule_admin_notification_delivery(ids, task_name=f"traffic-inquiry-{token}")
+    await c.answer("Заявка отправлена")
+    await c.message.edit_text(
+        "✓ <b>Заявка отправлена</b>\n\nВладелец сможет связаться с тобой в Telegram.",
+        parse_mode="HTML",
+    )
+
+
 @dp.message(CommandStart())
 async def on_start(m: Message, state: FSMContext):
     if not m.from_user:
         return
+    start_args = (m.text or "").split(maxsplit=1)
+    if m.chat.type == "private" and start_args[1:] == ["buy_traffic"]:
+        worker = await asyncio.to_thread(_load_hub_worker, m.from_user.id)
+        if worker and worker.is_blocked:
+            return await m.answer(ACCESS_DENIED)
+        if not CFG.ADMIN_IDS:
+            return await m.answer("Анкета временно недоступна.")
+        return await _open_traffic_inquiry(m, state, m.from_user.id)
     try:
         from db import async_get_or_create_worker
         w = await async_get_or_create_worker(m.from_user.id, m.from_user.username, m.from_user.full_name)
@@ -12010,7 +12173,7 @@ async def on_start(m: Message, state: FSMContext):
 
             if not notify_allowed:
                 logging.info(f"[on_start] Skipping admin notification for worker {w.tg_id} due to cooldown")
-                return await m.answer(PENDING)
+                return await m.answer(PENDING, reply_markup=_traffic_inquiry_start_markup())
             
             # КРИТИЧНО: Используем HTML вместо Markdown для безопасности (избегаем помилок парсинга)
             import html
@@ -12045,9 +12208,8 @@ async def on_start(m: Message, state: FSMContext):
                 # КРИТИЧНО: Логируем ошибку, но не падаем - трафферу все равно показываем PENDING
                 logging.error(f"[on_start] Failed to send admin notification for worker {w.tg_id}: {e}", exc_info=True)
             
-            return await m.answer(PENDING)
+            return await m.answer(PENDING, reply_markup=_traffic_inquiry_start_markup())
 
-        start_args = (m.text or "").split(maxsplit=1)
         await _install_hub_keyboard(w.tg_id, _worker_can_enter(w, "soft"))
         if len(start_args) == 2 and start_args[1] == "stats":
             await _leave_hub_soft(w.tg_id, w)
@@ -12550,6 +12712,8 @@ async def cmd_cancel_hub_input(m: Message, state: FSMContext):
     if current is None:
         return await m.answer("Сейчас нет открытой формы.")
     await state.clear()
+    if current in {TrafficInquiry.answers.state, TrafficInquiry.preview.state}:
+        return await m.answer("Заявка отменена.", reply_markup=_traffic_inquiry_start_markup())
     if current.startswith("PayForm:"):
         await asyncio.to_thread(_clear_hub_draft, m.from_user.id, "payout")
     elif current in _HUB_OFFER_DRAFT_STATES:
@@ -12560,6 +12724,12 @@ async def cmd_cancel_hub_input(m: Message, state: FSMContext):
     await m.answer("Ввод отменён.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="Главное меню", callback_data="hub:main")
     ]]))
+
+
+dp.message.register(
+    traffic_inquiry_answer, TrafficInquiry.answers, F.chat.type == "private",
+    lambda m: not (m.text or "").strip().startswith("/"),
+)
 
 
 @dp.message(Command("stats"))
@@ -24794,6 +24964,7 @@ async def adm_offer_quality(c: CallbackQuery):
     await c.answer("Данные обновлены" if refresh_requested else None)
 
 class CreateOffer(StatesGroup):
+    mode = State()
     title=State(); channel=State(); billing_basis=State(); worker_price=State(); customer_price=State(); desc=State()
     image = State()
     lead_notification = State()
@@ -24846,7 +25017,7 @@ def _offer_channel_candidate_from_message(
         try:
             return int(legacy_chat.id), None
         except (TypeError, ValueError, AttributeError):
-            return None, "Не удалось прочитати ID канала с пересланого публикации."
+            return None, "Не удалось прочитать ID канала из пересланной публикации."
 
     raw_text = (getattr(message, "text", None) or "").strip()
     if raw_text:
@@ -24922,11 +25093,66 @@ async def _cancel_offer_creation_from_message(message: Message, state: FSMContex
 
 
 
-@dp.callback_query(F.data=="adm_create_offer")
+def _offer_copy_source(*, owner_view: bool, source_id: int | None = None) -> dict | None:
+    """Snapshot only the fields the creation wizard can reuse."""
+    with session() as s:
+        query = select(Offer).where(
+            func.length(func.trim(Offer.title)).between(1, _OFFER_TITLE_MAX_CHARS),
+            func.length(Offer.description) <= _OFFER_DESCRIPTION_MAX_CHARS,
+        )
+        if owner_view:
+            query = query.where(Offer.customer_rate_cents.is_not(None))
+        if source_id is not None:
+            query = query.where(Offer.id == source_id)
+        offer = s.scalar(query.order_by(Offer.id.desc()).limit(1))
+        if not offer:
+            return None
+        draft = {
+            "copy_offer_id": offer.id,
+            "title": offer.title,
+            "billing_basis": offer.billing_basis,
+            "worker_price": str(Decimal(offer.price_uah) / 100),
+            "description": offer.description,
+            "offer_image_file_id": offer.image_file_id,
+            "offer_image_visible": offer.image_visible,
+            "offer_image_source_title": offer.title if offer.image_file_id else "",
+            "lead_notification_threshold": offer.lead_notification_threshold,
+            "lead_notification_action": offer.lead_notification_action,
+        }
+        if owner_view:
+            draft["customer_price"] = str(Decimal(offer.customer_rate_cents) / 100)
+        return draft
+
+
+@dp.callback_query(F.data == "adm_create_offer")
 async def adm_create_offer(c: CallbackQuery, state: FSMContext):
+    uid = c.from_user.id
+    if not is_admin(uid):
+        return await c.answer("× Нет доступа", show_alert=True)
+    if not c.message or c.message.chat.type != "private":
+        return await c.answer("Открой создание оффера в личном чате с ботом.", show_alert=True)
+    previous = await asyncio.to_thread(_offer_copy_source, owner_view=is_owner(uid))
+    await state.clear()
+    await state.set_state(CreateOffer.mode)
+    rows = [[("＋ Создать оффер", "adm_create_offer_new")]]
+    text = "≡ <b>Новый оффер</b>\n\nЗаполни оффер с нуля или возьми настройки предыдущего."
+    if previous:
+        title = html.escape(previous["title"])
+        text += f"\n\nКопия из оффера <b>«{title}»</b> · #{previous['copy_offer_id']}. Выбери канал и проверь карточку."
+        rows.insert(0, [("▤ Копия прошлого", f"adm_create_offer_copy:{previous['copy_offer_id']}")])
+    else:
+        text = "≡ <b>Новый оффер</b>\n\nЗаполни параметры проекта."
+    rows.append([("× Отменить", "adm_offer_cancel")])
+    await c.answer()
+    await c.message.answer(text, reply_markup=_hub_notice_keyboard(rows), parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "adm_create_offer_new")
+async def adm_create_offer_new(c: CallbackQuery, state: FSMContext):
     if not is_admin(c.from_user.id):
         return await c.answer("× Нет доступа", show_alert=True)
-    await state.clear()  # Очищаем предыдущее состояние
+    if await state.get_state() != CreateOffer.mode.state:
+        return await c.answer("Открой создание оффера заново.", show_alert=True)
     await state.set_state(CreateOffer.title)
     from keyboards import kb_cancel_offer
     await c.message.edit_text(
@@ -24936,6 +25162,25 @@ async def adm_create_offer(c: CallbackQuery, state: FSMContext):
         parse_mode="Markdown"
     )
     await c.answer()
+
+@dp.callback_query(F.data.regexp(r"^adm_create_offer_copy:[0-9]{1,10}$"))
+async def adm_create_offer_copy(c: CallbackQuery, state: FSMContext):
+    uid = c.from_user.id
+    if not is_admin(uid) or not c.message or c.message.chat.type != "private":
+        return await c.answer("× Нет доступа", show_alert=True)
+    if await state.get_state() != CreateOffer.mode.state:
+        return await c.answer("Открой создание оффера заново.", show_alert=True)
+    source_id = int(c.data.split(":")[1])
+    draft = await asyncio.to_thread(_offer_copy_source, owner_view=is_owner(uid), source_id=source_id)
+    if not draft:
+        return await c.answer("Этот оффер уже недоступен для копирования. Открой создание заново.", show_alert=True)
+    await state.update_data(**draft)
+    await state.set_state(CreateOffer.channel)
+    await c.answer()
+    await _replace_with_offer_channel_choice(
+        c.message, state, f"✓ Параметры оффера *«{_md_escape(draft['title'])}»* перенесены. Теперь выбери канал."
+    )
+
 
 @dp.message(CreateOffer.title)
 async def adm_set_title(m: Message, state: FSMContext):
@@ -24981,12 +25226,17 @@ async def adm_set_channel(m: Message, state: FSMContext):
     if not is_valid:
         return await _ask_offer_channel(m, state, notice=f"× {chat_title}")
     await state.update_data(channel=ch, offer_channel_request_id=None)
-    await state.set_state(CreateOffer.billing_basis)
+    copying = bool(data.get("copy_offer_id"))
+    if copying:
+        await state.update_data(copy_channel_title=chat_title)
+    await state.set_state(CreateOffer.preview if copying else CreateOffer.billing_basis)
     await m.answer(
         f"✓ Канал подтверждён: *{_md_escape(chat_title)}*",
         reply_markup=kb_bottom_main_menu(show_soft=_soft_section_enabled() and is_owner(m.from_user.id)),
         parse_mode="Markdown",
     )
+    if copying:
+        return await _show_offer_preview(m, state, viewer_tg_id=m.from_user.id, private_chat=m.chat.type == "private")
     await _ask_offer_billing_basis(m)
 
 
@@ -25544,17 +25794,25 @@ async def _show_offer_preview(
         if image_file_id and image_source
         else ("новое изображение" if image_file_id else "без изображения")
     )
+    image_visible = bool(image_file_id and data.get("offer_image_visible", True))
+    if image_file_id and not image_visible:
+        image_line += " · скрыто на витрине"
     customer_line = ""
     if customer_price is not None:
         customer_line = (
             f"├ ⊘ Цена заказчика: *{fmt_price(customer_price)}* руб. / {unit}\n"
             f"├ ⊘ Разница с базовой ставкой: *{fmt_price(customer_price - worker_price)}* руб. / {unit}\n"
         )
+    copy_id = data.get("copy_offer_id")
+    channel_title = _md_escape(str(data.get("copy_channel_title") or ""))
+    channel_display = f'`{int(data["channel"])}`'
+    if copy_id and channel_title:
+        channel_display = f"*{channel_title}* · {channel_display}"
     text = (
         f"≡ *Проверь оффер перед созданием*\n\n"
         f"▣ *{title}*\n\n"
         f"▤ *Параметры*\n"
-        f"├ Канал: `{int(data['channel'])}`\n"
+        f"├ Канал: {channel_display}\n"
         f"├ Оплата: *{billing_label}*\n"
         f"├ Вступление: *{join_label}*\n"
         f"├ Базовая ставка трафферу: *{fmt_price(worker_price)}* руб. / {unit}\n"
@@ -25586,14 +25844,36 @@ async def _show_offer_preview(
     preview_id = secrets.token_hex(8)
     await state.update_data(offer_preview_id=preview_id)
     kb.button(text="Создать оффер", callback_data=f"adm_offer_confirm_create:{preview_id}", style="success")
+    if copy_id:
+        kb.button(text="↻ Изменить канал", callback_data=f"adm_create_offer_copy_channel:{preview_id}")
     kb.button(text="≋ Изменить описание", callback_data="adm_offer_edit")
     if customer_price is not None:
         kb.button(text="⊘ Изменить цену заказчика", callback_data="adm_offer_edit_customer_price")
     kb.button(text="▨ Изменить изображение", callback_data="adm_offer_create_image_edit")
     kb.button(text="× Отменить", callback_data="adm_offer_cancel")
     kb.adjust(1)
-    
+
+    if copy_id and image_visible:
+        try:
+            await message_obj.answer_photo(image_file_id, caption="▨ Изображение на витрине офферов")
+        except TelegramBadRequest:
+            text += "\n\n! Предпросмотр изображения недоступен. Можно заменить его перед созданием."
+
     await message_obj.answer(text, reply_markup=kb.as_markup(), parse_mode="Markdown", disable_web_page_preview=True)
+
+
+@dp.callback_query(F.data.regexp(r"^adm_create_offer_copy_channel:[a-f0-9]{16}$"))
+async def adm_create_offer_copy_channel(c: CallbackQuery, state: FSMContext):
+    if not is_admin(c.from_user.id) or not c.message or c.message.chat.type != "private":
+        return await c.answer("× Нет доступа", show_alert=True)
+    data = await state.get_data()
+    if (await state.get_state() != CreateOffer.preview.state or not data.get("copy_offer_id")
+            or data.get("offer_preview_id") != c.data.rsplit(":", 1)[-1]):
+        return await c.answer("Этот предпросмотр устарел.", show_alert=True)
+    await state.update_data(channel=None, copy_channel_title=None, offer_preview_id=None)
+    await state.set_state(CreateOffer.channel)
+    await c.answer()
+    await _replace_with_offer_channel_choice(c.message, state, "Выбери другой канал для этой копии.")
 
 
 @dp.callback_query(F.data == "adm_offer_edit_customer_price")

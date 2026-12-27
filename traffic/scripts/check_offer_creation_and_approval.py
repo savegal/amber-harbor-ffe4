@@ -72,6 +72,9 @@ class FakeMessage:
     async def answer(self, text: str, **kwargs):
         self.rendered.append((str(text), kwargs))
 
+    async def answer_photo(self, photo, **kwargs):
+        self.rendered.append((str(kwargs.get("caption", "")), {"photo": photo}))
+
 
 class FakeCallback:
     def __init__(self, user_id: int, data: str, message: FakeMessage | None = None):
@@ -88,6 +91,70 @@ class FakeCallback:
 
     async def answer(self, *args, **kwargs):
         self.answers.append((args, kwargs))
+
+
+async def check_full_offer_copy(Session, admin_id):
+    with Session.begin() as s:
+        source = Offer(
+            title="Полная копия <проект>", channel_id=-1009900, description="Условия копии",
+            price_uah=1234, customer_rate_cents=2050, billing_basis="subscriber", join_mode="direct",
+            is_open=False, image_file_id="photo-source", image_visible=True,
+            lead_notification_threshold=321, lead_notification_action="stop", lead_notification_reached_count=321,
+        )
+        s.add(source)
+        s.flush()
+        source_id = source.id
+
+    state = FakeState()
+    menu = FakeCallback(admin_id, "adm_create_offer")
+    await app.adm_create_offer(menu, state)
+    buttons = [button for row in menu.message.rendered[-1][1]["reply_markup"].inline_keyboard for button in row]
+    routes = {button.callback_data for button in buttons}
+    copy_route = f"adm_create_offer_copy:{source_id}"
+    assert {"adm_create_offer_new", copy_route} <= routes
+    assert required_permission_for_callback(copy_route) == "offers.create"
+    assert "&lt;проект&gt;" in menu.message.rendered[-1][0]
+
+    await app.adm_create_offer_new(FakeCallback(admin_id, "adm_create_offer_new"), state)
+    assert state.current_state == app.CreateOffer.title
+    await app.adm_create_offer(menu, state)
+    await app.adm_create_offer_copy(FakeCallback(admin_id, copy_route), state)
+    assert state.current_state == app.CreateOffer.channel and "channel" not in state.data
+    assert "customer_price" not in app._offer_copy_source(owner_view=False, source_id=source_id)
+    assert "lead_notification_reached_count" not in state.data
+
+    first_channel = FakeMessage(admin_id, "-1009901")
+    await app.adm_set_channel(first_channel, state)
+    assert state.current_state == app.CreateOffer.preview
+    preview, options = first_channel.rendered[-1]
+    assert "Audit channel" in preview and "-1009901" in preview and "Цена заказчика" in preview
+    assert any(output.get("photo") == "photo-source" for _, output in first_channel.rendered)
+    change = next(button.callback_data for row in options["reply_markup"].inline_keyboard for button in row
+                  if button.text == "↻ Изменить канал")
+    assert required_permission_for_callback(change) == "offers.create"
+    await app.adm_create_offer_copy_channel(FakeCallback(admin_id, change, first_channel), state)
+    assert state.current_state == app.CreateOffer.channel and state.data["channel"] is None
+    chosen_channel = FakeMessage(admin_id, "-1009902")
+    await app.adm_set_channel(chosen_channel, state)
+    snapshot = await state.get_data()
+    assert snapshot["offer_preview_id"] != change.rsplit(":", 1)[1]
+    copy_token = snapshot["create_token"]
+    with Session() as s:
+        assert s.scalar(select(Offer).where(Offer.create_token == copy_token)) is None
+
+    callback = FakeCallback(admin_id, f"adm_offer_confirm_create:{snapshot['offer_preview_id']}", chosen_channel)
+    await app.cb_hub_offer_preview(callback, state)
+    callback.data = f"adm_offer_confirm_multiple:{snapshot['offer_preview_id']}"
+    await app.cb_hub_offer_preview(callback, state)
+    with Session() as s:
+        created = s.scalar(select(Offer).where(Offer.create_token == copy_token))
+        original = s.get(Offer, source_id)
+        assert created.is_open and created.channel_id == -1009902 and original.channel_id == -1009900
+        for field in ("title", "description", "price_uah", "customer_rate_cents", "billing_basis", "join_mode",
+                      "image_file_id", "image_visible", "lead_notification_threshold", "lead_notification_action"):
+            assert getattr(created, field) == getattr(original, field), field
+        assert created.lead_notification_reached_count is None
+        assert not created.owner_approval_pending and not created.auto_start_queued
 
 
 def main() -> int:
@@ -697,6 +764,8 @@ def main() -> int:
             asyncio.run(app.adm_offer_create_description_previous(denied_callback, denied_state))
             assert denied_state.data == missing_state.data
             assert denied_callback.answers[-1][0][0] == "× Нет доступа"
+
+            asyncio.run(check_full_offer_copy(Session, admin_id))
         finally:
             app.CFG.ADMIN_IDS = original_admin_ids
             app.session = original_session

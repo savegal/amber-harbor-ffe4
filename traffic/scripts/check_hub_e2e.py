@@ -1090,6 +1090,41 @@ def main() -> int:
                     assert any("Состояние трафика" in method.rich_message["html"]
                                for method in calls if getattr(method, "rich_message", None))
 
+                # A customer can send the survey before getting worker access.
+                customer = User(id=77921, first_name="Customer <test>", username="traffic_customer", is_bot=False)
+                customer_state = app.dp.fsm.get_context(bot=app.bot, chat_id=customer.id, user_id=customer.id)
+                survey_updates = (
+                    (8921, "/start buy_traffic"), (8922, "Проект <A>"), (8923, "500 в неделю"),
+                    (8924, "Видео → канал"), (8925, "0"), (8926, "12,50"), (8927, "  "),
+                    (8928, "Нужны заявки & согласуем сроки"),
+                )
+                calls.clear()
+                with patch.object(app.bot.session, "make_request", AsyncMock(side_effect=record_telegram)):
+                    for number, answer in survey_updates[:7]:
+                        await app.dp.feed_update(app.bot, private_text(number, answer, customer))
+                    assert (await customer_state.get_data())["inquiry_index"] == 4
+                    assert any("обязательное" in (getattr(method, "text", None) or "") for method in calls)
+                    await app.dp.feed_update(app.bot, private_text(*survey_updates[-1], customer))
+                    assert await customer_state.get_state() == app.TrafficInquiry.preview.state
+                    send = next(route for _, route in current_keyboard() if route.startswith("traffic_inquiry:send:"))
+                    await app.dp.feed_update(app.bot, callback(8929, send, customer))
+                    await app.dp.feed_update(app.bot, callback(8930, send, customer))
+                    await asyncio.gather(*list(app._ADMIN_NOTIFICATION_BACKGROUND_TASKS))
+                    assert await customer_state.get_state() is None
+                    assert any("Заявка отправлена" in (getattr(method, "text", None) or "") for method in calls)
+                with db.session() as s:
+                    inquiries = s.scalars(select(db.AdminNotification).where(
+                        db.AdminNotification.category.startswith(f"direct:traffic_inquiry:{customer.id}:"),
+                    )).all()
+                    assert len(inquiries) == 1 and inquiries[0].status == "sent" and inquiries[0].tg_id == u_owner.id
+                    for value in ("@traffic_customer", "Customer &lt;test&gt;", str(customer.id), "Проект &lt;A&gt;",
+                                  "500 в неделю", "Видео → канал", "12,5", "заявки &amp; согласуем сроки"):
+                        assert value in inquiries[0].text, value
+                    assert not s.scalar(select(db.Worker.is_approved).where(db.Worker.tg_id == customer.id))
+                    assert not s.scalar(select(db.AdminNotification.id).where(
+                        db.AdminNotification.category.startswith(f"worker_approval:{customer.id}:"),
+                    ))
+
             asyncio.run(run())
         finally:
             if soft_proc is not None and soft_proc.poll() is None:
