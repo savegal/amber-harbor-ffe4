@@ -1666,6 +1666,8 @@ def transition_choice_tx(s, worker_id, transition_id=None, *, allow_switch=False
 
 
 def choose_transition_destination(worker_id, transition_id, version, *, offer_id=None, link_id=None):
+    from platform_access import policy
+
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
         link = s.get(WorkerOfferLink, link_id) if link_id else None
@@ -1674,8 +1676,10 @@ def choose_transition_destination(worker_id, transition_id, version, *, offer_id
             s.refresh(offer, with_for_update=True)
         s.get(Worker, worker_id, with_for_update=True)
         channel = s.get(TransitionChannel, transition_id, with_for_update=True)
+        access = policy(s, worker_id)
         if (not channel or channel.version != version or channel is not transition_choice_tx(s, worker_id, transition_id, allow_switch=True)
                 or not offer or not offer.is_open or not offer.channel_id
+                or not access.mode.transitions or not access.accepts(offer.id)
                 or (link_id is not None and not valid_link(link, worker_id, offer))):
             return False
         usable = [row for row in active_links(s, worker_id, offer) if valid_link(row, worker_id, offer)]

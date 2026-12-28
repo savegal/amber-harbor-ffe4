@@ -109,8 +109,10 @@ def message_link_targets(message):
 
 def known_urls(s, worker_id):
     from offer_tool_links import valid_link
+    from platform_access import policy
 
     rows = s.execute(select(WorkerOfferLink, Offer).join(Offer, Offer.id == WorkerOfferLink.offer_id).where(
+        policy(s, worker_id).condition(Offer.id),
         WorkerOfferLink.worker_id == worker_id,
         WorkerOfferLink.is_active.is_(True),
         WorkerOfferLink.revoked_at.is_(None),
@@ -126,6 +128,7 @@ def known_urls(s, worker_id):
 
 def reply_links_current(s, worker_id, settings, *, include_text):
     from offer_tool_links import known_offer_link, valid_link
+    from platform_access import policy
 
     # For split replies, check the upcoming URL before sending the first text.
     references = {settings["button_url"]}
@@ -136,7 +139,8 @@ def reply_links_current(s, worker_id, settings, *, include_text):
         references.update(value for text in fields for _, _, value in reference_spans(text))
     for value in references:
         known, link, _ = known_offer_link(s, worker_id, value)
-        if known and not (link and valid_link(link, worker_id, s.get(Offer, link.offer_id))):
+        if known and not (link and policy(s, worker_id).accepts(link.offer_id)
+                          and valid_link(link, worker_id, s.get(Offer, link.offer_id))):
             return False
     return True
 

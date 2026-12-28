@@ -30,6 +30,7 @@ from funnel_delivery import (
 from funnel_service import check_worker_routes, change_status, publish_runner_heartbeat, route, utcnow
 from notifier_control import decrypt_token
 from offer_tool_links import FUNNEL, active_slots, globally_enabled, provision, reconcile_tools, recover_created_invites
+from platform_access import policy
 from telegram_client import create_telegram_bot
 from traffic_link_policy import message_link_targets
 
@@ -66,7 +67,7 @@ def desired_bots():
                 FunnelBot.status.not_in(("archived", "invalid")),
             ))
             result.update({row.bot_id: (generation, tg_id, row.ciphertext, row.offset)
-                           for row, generation, tg_id in rows})
+                           for row, generation, tg_id in rows if policy(s, row.worker_id, tg_id=tg_id).mode.funnels})
         return result
 
 

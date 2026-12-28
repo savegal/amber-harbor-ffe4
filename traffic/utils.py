@@ -675,6 +675,13 @@ async def edit_panel(
     """
     from rich_ui import RichDelivery, RichPanel, render_delivery, rich_cover_panel
 
+    from platform_access import current, filter_markup
+    reply_markup = filter_markup(reply_markup, current.get())
+    fallback_reply_markup = filter_markup(fallback_reply_markup, current.get())
+    if isinstance(text, RichPanel) and hasattr(text.rich_markup, "inline_keyboard"):
+        filtered = filter_markup(text.rich_markup, current.get())
+        if filtered is not text.rich_markup:
+            text = RichPanel(str(text), text.rich_html, markup=filtered)
     if new_message:
         message = None
     text = rich_cover_panel(text, reply_markup, photo=photo, parse_mode=parse_mode)

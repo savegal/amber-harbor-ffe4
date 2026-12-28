@@ -13,7 +13,7 @@ OFFER_STATES = {
 _OFFER_FIELDS = {
     "title", "channel", "billing_basis", "worker_price", "customer_price", "description",
     "copy_offer_id", "copy_channel_title",
-    "lead_notification_threshold", "lead_notification_action", "create_token",
+    "lead_notification_threshold", "lead_notification_action", "create_token", "platform_group",
     "offer_id", "offer_edit_return_mode", "offer_edit_return_page",
     "offer_image_file_id", "offer_image_visible", "offer_image_source_offer_id", "offer_image_source_title",
 }

@@ -48,7 +48,7 @@ def content_warning(cfg):
             ("Список не вставлен в текст", hidden),
         ) if numbers
     ]
-    return "⚠️ Проверьте этапы\n" + "\n".join(issues) if issues else ""
+    return "! Проверьте этапы\n" + "\n".join(issues) if issues else ""
 
 
 # Search terms belong to the post itself. Only edit an unambiguous list,

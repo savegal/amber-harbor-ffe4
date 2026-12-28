@@ -15,6 +15,9 @@ from autoresponder_models import ReplyAccount, ReplyLinkAutomation, ReplyLinkJob
 from db import InviteLinkRevocation, LinkPermission, Offer, Setting, TransitionChannel, TransitionLinkHistory, Worker, WorkerNotification, WorkerOfferLink, begin_sqlite_immediate, session
 from funnel_models import ExtraFunnel, FunnelBot, ToolInviteAttempt, worker_funnels
 from invite_link_rules import OFFER_TOTAL_LINKS_LIMIT, build_invite_link_name
+from platform_access import DESTINATION, policy
+import platform_access
+from config import CFG
 from transition_posts import distinct_snapshot_urls, link_fingerprint, normalize_url
 
 FUNNEL, REPLY, TRANSITION = "funnel", "reply", "transition"
@@ -127,17 +130,21 @@ def known_offer_link(s, worker_id, value):
     return _resolve_link(s, worker_id, _link_sources(s, [value]).get(value, ((), ())))
 
 
-def replacement_offer(s, incumbent_id=None):
+def replacement_offer(s, incumbent_id=None, *, access=platform_access.DEFAULT):
     incumbent = s.get(Offer, incumbent_id) if incumbent_id else None
-    if incumbent and incumbent.is_open and incumbent.channel_id:
+    if incumbent and incumbent.is_open and incumbent.channel_id and access.accepts(incumbent.id):
         return incumbent
-    offers = list(s.scalars(select(Offer).where(Offer.is_open.is_(True), Offer.channel_id.is_not(None)).limit(2)))
+    offers = list(s.scalars(select(Offer).where(Offer.is_open.is_(True), Offer.channel_id.is_not(None),
+                                                access.condition(Offer.id)).limit(2)))
     return offers[0] if len(offers) == 1 else None
 
 
 def reply_offer(s, profile):
+    access = policy(s, profile.worker_id)
+    if not access.mode.replies:
+        return None
     known, _, offer_id = known_offer_link(s, profile.worker_id, profile.button_url)
-    return replacement_offer(s, offer_id) if known and offer_id is not None else None
+    return replacement_offer(s, offer_id, access=access) if known and offer_id is not None else None
 
 
 def transition_selection_key(channel_id):
@@ -146,7 +153,11 @@ def transition_selection_key(channel_id):
 
 def transition_selection(s, channel):
     value = s.scalar(select(Setting.value).where(Setting.key == transition_selection_key(channel.id)))
-    return _selection(s, channel, value)
+    offer, pin = _selection(s, channel, value)
+    access = policy(s, channel.worker_id)
+    if not access.mode.transitions or offer and not access.accepts(offer.id):
+        return None, None
+    return offer, pin
 
 
 def _selection(s, channel, value, offers=None):
@@ -180,27 +191,40 @@ def _destination(channel, selected, urls, lookup, replace):
 def transition_offer(s, channel):
     if not channel:
         return None
+    access = policy(s, channel.worker_id)
+    if not access.mode.transitions:
+        return None
     selected, _ = transition_selection(s, channel)
     return _destination(channel, selected, _channel_urls(channel),
                         lambda url: known_offer_link(s, channel.worker_id, url),
-                        lambda oid: replacement_offer(s, oid))
+                        lambda oid: replacement_offer(s, oid, access=access))
 
 
 def channel_routes(s, channels):
     """Resolve one snapshot per pass. Never reuse it across transactions or after a lock refresh."""
     if not channels:
         return {}
-    offers = {row.id: row for row in s.scalars(select(Offer).where(
+    catalogue = {row.id: row for row in s.scalars(select(Offer).where(
         Offer.is_open.is_(True), Offer.channel_id.is_not(None)))}
-    fallback = next(iter(offers.values())) if len(offers) == 1 else None
     settings = {}
     for batch in _chunks(channels, 500):
         keys = [transition_selection_key(row.id) for row in batch]
+        keys.append(platform_access.KEY)
         settings.update(s.execute(select(Setting.key, Setting.value).where(Setting.key.in_(keys))).all())
+    data = json.loads(settings[platform_access.KEY]) if settings.get(platform_access.KEY) else None
+    owners = set(s.scalars(select(Worker.id).where(Worker.tg_id.in_(CFG.ADMIN_IDS)))) if data else set()
+    catalogues = {}
     urls = {ch.id: _channel_urls(ch) for ch in channels}
     sources = _link_sources(s, {url for group in urls.values() for url in group or ()})
     result = {}
     for channel in channels:
+        access = (platform_access.resolve(data, channel.worker_id) if data and channel.worker_id not in owners
+                  else platform_access.DEFAULT)
+        if access not in catalogues:
+            catalogues[access] = {oid: offer for oid, offer in catalogue.items()
+                                  if access.mode.transitions and access.accepts(oid)}
+        offers = catalogues[access]
+        fallback = next(iter(offers.values())) if len(offers) == 1 else None
         value = settings.get(transition_selection_key(channel.id))
         selected, pin = _selection(s, channel, value, offers)
         links = {url: _resolve_link(s, channel.worker_id, sources.get(url, ((), ())), offers)
@@ -211,15 +235,20 @@ def channel_routes(s, channels):
 
 
 def funnel_offer(s, funnel):
+    access = policy(s, funnel.worker_id)
+    if not access.mode.links or not access.mode.funnels or (funnel.config or {}).get(DESTINATION):
+        return None
     selected = s.get(Offer, funnel.target_offer_id) if funnel.target_offer_id else None
-    if selected and selected.is_open and selected.channel_id:
+    if selected and selected.is_open and selected.channel_id and access.accepts(selected.id):
         return selected
     for link_id in (funnel.manual_link_id, funnel.auto_link_id, funnel.restored_link_id):
         link = s.get(WorkerOfferLink, link_id) if link_id else None
         offer = s.get(Offer, link.offer_id) if link and link.worker_id == funnel.worker_id else None
-        if offer and offer.is_open and offer.channel_id:
+        if offer and offer.is_open and offer.channel_id and access.accepts(offer.id):
             return offer
-    return replacement_offer(s)
+    offers = list(s.scalars(select(Offer).where(Offer.is_open.is_(True), Offer.channel_id.is_not(None),
+                                               access.condition(Offer.id)).limit(2)))
+    return offers[0] if len(offers) == 1 else None
 
 
 def reply_manual_key(worker_id):
@@ -282,22 +311,23 @@ def active_slots(s, worker_id):
     if not worker_enabled(worker):
         return {}, None
     slots = {}
-    if globally_enabled(s):
+    mode = policy(s, worker_id).mode
+    if mode.funnels and mode.links and globally_enabled(s):
         profiles = worker_funnels(s, worker_id)
         bots = {bot.bot_id: bot for bot in s.scalars(select(FunnelBot).where(
             FunnelBot.worker_id == worker_id, FunnelBot.status != "archived"))} if profiles else {}
         for funnel in profiles:
             identity = bots.get(funnel.bot_id)
-            if (funnel.auto and funnel.enabled and not funnel.paused
+            if (funnel.auto and funnel.enabled and not funnel.paused and not (funnel.config or {}).get(DESTINATION)
                     and identity and identity.status not in {"invalid", "archived", "conflict"}):
                 slots[funnel_slot(funnel)] = funnel
     profile = s.get(ReplyProfile, worker_id)
     auto = s.get(ReplyLinkAutomation, worker_id)
     account = s.get(ReplyAccount, profile.active_account_id) if profile and profile.active_account_id else None
-    if (auto and auto.enabled and account and account.worker_id == worker_id
+    if (mode.replies and auto and auto.enabled and account and account.worker_id == worker_id
             and reply_link_automation_allowed(s, worker)):
         slots[REPLY] = (auto, profile)
-    if automation_enabled_tx(s):
+    if mode.transitions and automation_enabled_tx(s):
         # During post ingestion the in-session status may be newer than the DB.
         for channel in s.scalars(select(TransitionChannel).where(
             TransitionChannel.worker_id == worker_id,

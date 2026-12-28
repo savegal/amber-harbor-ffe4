@@ -69,13 +69,21 @@ def kb_bottom_main_menu(
     *,
     show_soft: bool = False,
     in_soft: bool = False,
+    mode=None,
 ) -> ReplyKeyboardMarkup:
     """Persistent bottom navigation shared by both Hub sections."""
-    menu = KeyboardButton(text="🏠 Меню")
-    offers = KeyboardButton(text=BTN_HUB_OFFERS)
+    from platform_access import current
+    mode = mode or current.get().mode
+    menu = KeyboardButton(text="⌂ Главная" if mode.compact else "🏠 Меню")
+    offers = KeyboardButton(text="▣ Офферы и доход" if mode.compact else BTN_HUB_OFFERS)
+    tiktok = KeyboardButton(text="◇ Кабинет TikTok" if mode.compact else BTN_HUB_TIKTOK)
     rows = [[menu, offers]]
-    if show_soft:
-        rows = [[menu], [offers, KeyboardButton(text=BTN_HUB_TIKTOK)]]
+    if show_soft and mode.soft:
+        rows = [[menu], [offers, tiktok]]
+    if not mode.offers:
+        rows = [[menu]]
+        if show_soft and mode.soft:
+            rows[0].append(tiktok)
     placeholder = "Выбери раздел или отправь сообщение"
     return ReplyKeyboardMarkup(
         keyboard=rows,
@@ -171,7 +179,7 @@ def kb_main(
     b.row(InlineKeyboardButton(text=offer_text, callback_data=offer_callback, style="primary"))
     if show_traffic_status:
         b.row(InlineKeyboardButton(text=BTN_TRAFFIC_STATUS, callback_data="hub:workspace"))
-    summary = [InlineKeyboardButton(text=BTN_MY_STATS, callback_data="my_stats")]
+    summary = [InlineKeyboardButton(text="▤ Статистика" if show_links else BTN_MY_STATS, callback_data="my_stats")]
     if show_links:
         summary.append(InlineKeyboardButton(text="⧉ Мои ссылки", callback_data="hub:links"))
     b.row(*summary)

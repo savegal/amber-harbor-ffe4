@@ -35,6 +35,11 @@ from stats_service import (
     get_best_offer_id_for_worker as _stats_get_best_offer_id_for_worker,
 )
 from worker_link_stats import offer_day_totals as _worker_offer_day_totals
+import platform_access as _platform
+import platform_ui as _platform_ui
+from keyboards import kb_bottom_main_menu
+from texts import APPROVED, BTN_HUB_OFFERS, BTN_HUB_TIKTOK
+from utils import edit_panel, parse_callback_int
 
 # --- injected: _BaseMiddleware alias for aiogram v2/v3 ---
 try:
@@ -1137,6 +1142,67 @@ def _navigation_message_route(message: Message) -> str:
 
 
 async def _dispatch_hub_private(handler, event, data, chat_id):
+    from contextlib import suppress
+    from aiogram.exceptions import TelegramAPIError
+
+    actor = event.callback_query or event.message
+    if not actor or not actor.from_user or is_owner(actor.from_user.id):
+        return await _dispatch_authorized_private(handler, event, data, chat_id)
+    try:
+        access = await asyncio.to_thread(_platform.for_user, actor.from_user.id)
+    except (SQLAlchemyError, ValueError, TypeError, KeyError):
+        logging.exception("Failed to load platform permissions")
+        return await actor.answer("Не удалось проверить доступ. Попробуйте ещё раз.")
+    token = _platform.current.set(access)
+    try:
+        if access != _platform.DEFAULT:
+            state = data.get("state")
+            active = await state.get_state() if state else None
+            expired = not _platform.state_allowed(active, access.mode)
+            if expired:
+                await state.clear()
+                data["raw_state"] = None
+            if event.callback_query:
+                route = str(actor.data or "")
+                allowed = (_platform.callback_allowed(route, access) or
+                           (access.mode.soft and _is_soft_callback_data(route)))
+                if not allowed or (_is_soft_callback_data(route) and not access.mode.soft):
+                    return await actor.answer(_platform.DENIED, show_alert=True)
+                if access.compact and route in {"profile", "hub:profile", "hub:help"}:
+                    route = "hub:guide" if route == "hub:help" else "hub:personal"
+                    event = event.model_copy(update={"callback_query": actor.model_copy(update={"data": route})})
+            else:
+                text = (actor.text or "").strip()
+                command = text.split(maxsplit=1)[0].split("@")[0].lower() if text.startswith("/") else ""
+                if expired and not command and text not in _HUB_MAIN_MENU_ALIASES:
+                    if active == _funnel_ui.FunnelToken.waiting.state:
+                        with suppress(TelegramAPIError):
+                            await actor.delete()
+                    return await actor.answer(_platform.DENIED)
+                if not access.mode.soft and (_is_soft_command(text) or command == "/tiktok" or text in _HUB_SWITCH_TO_SOFT_TEXTS):
+                    return await actor.answer(_platform.DENIED)
+                if not access.mode.offers:
+                    if (text in _HUB_SWITCH_TO_TRAFFIC_TEXTS or
+                            command and command not in {"/start", "/register", "/menu", "/cancel", "/help", "/tiktok"}
+                            and not _is_soft_command(text)):
+                        return await actor.answer(_platform.DENIED)
+                    if command == "/help":
+                        return await cmd_menu(actor, state, new_message=True)
+                if access.compact and command == "/notifications":
+                    return await actor.answer(_platform.DENIED)
+        return await _dispatch_authorized_private(handler, event, data, chat_id)
+    finally:
+        _platform.current.reset(token)
+
+
+async def _dispatch_authorized_private(handler, event, data, chat_id):
+    if event.message and (event.message.text or "").strip() in _HUB_MAIN_MENU_ALIASES:
+        state = data.get("state")
+        if state and await state.get_state() in {_funnel_ui.FunnelToken.waiting.state,
+                                                 _funnel_ui.FunnelDestination.waiting.state,
+                                                 _platform_ui.PlatformInput.waiting.state}:
+            await state.clear()
+            data["raw_state"] = None
     if await _route_hub_input(event, data.get("state")):
         return None
     if event.callback_query:
@@ -6000,10 +6066,11 @@ def _worker_links_landing(worker_id: int, tab: str | None, page: int, *, owner_v
     with session() as s:
         _channel_admins.begin_report_snapshot(s)
         working = _worker_open_work_exists(worker_id)
+        visible = _platform.policy(s, worker_id).condition(Offer.id)
         filters = {
-            "work": and_(Offer.is_open.is_(True), working),
-            "available": and_(Offer.is_open.is_(True), ~working),
-            "archive": and_(Offer.is_open.is_(False), _worker_link_history_exists(worker_id, Offer.id)),
+            "work": and_(Offer.is_open.is_(True), working, visible),
+            "available": and_(Offer.is_open.is_(True), ~working, visible),
+            "archive": and_(Offer.is_open.is_(False), _worker_link_history_exists(worker_id, Offer.id), visible),
         }
         if tab is None:
             working_ids = s.scalars(select(Offer.id).where(filters["work"]).limit(2)).all()
@@ -6087,9 +6154,9 @@ def _worker_links_landing(worker_id: int, tab: str | None, page: int, *, owner_v
                 for key in _LINKS_LISTS if key != tab and available_tabs[key]]
         if tabs:
             buttons.append(tabs)
-        buttons.append([InlineKeyboardButton(text=BTN_MY_STATS, callback_data=f"my_stats:overview:pg:0:l:0:{page}:{_worker_links_source(tab, page)}"),
-                        InlineKeyboardButton(text="≡ История", callback_data="history")])
-        buttons.append([InlineKeyboardButton(text="⌂ Главная", callback_data="hub:main")])
+        buttons.append([InlineKeyboardButton(text=BTN_MY_STATS, callback_data=f"my_stats:overview:pg:0:l:0:{page}:{_worker_links_source(tab, page)}")])
+        buttons.append([InlineKeyboardButton(text="≡ История", callback_data="history"),
+                        InlineKeyboardButton(text="⌂ Главная", callback_data="hub:main")])
         return None, RichPanel("\n".join(fallback), rich), InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -6825,14 +6892,14 @@ def _soft_section_enabled() -> bool:
 
 def _worker_can_enter(worker: Worker | None, section: str = "traffic") -> bool:
     """Enforce Proxima Hub entry rules fail-closed against Worker + owner IDs."""
-    if section == "soft" and not _soft_section_enabled():
+    if section == "soft" and (not _soft_section_enabled() or not _platform.current.get().mode.soft):
         return False
     return _hub_worker_can_enter(worker, section, owner_ids=CFG.ADMIN_IDS)
 
 
 def _resolve_hub_worker_section(worker: Worker | None, *, owner_ids) -> str:
     section = _resolve_saved_worker_section(worker, owner_ids=owner_ids)
-    return "traffic" if section == "soft" and not _soft_section_enabled() else section
+    return "traffic" if section == "soft" and (not _soft_section_enabled() or not _platform.current.get().mode.soft) else section
 
 
 _HUB_USER_LOCKS: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
@@ -6842,8 +6909,8 @@ _HUB_ALBUM_ROUTES: OrderedDict[tuple[int, str], tuple[str, float]] = OrderedDict
 _HUB_FORWARD_PENDING: dict[int, deque] = {}
 _HUB_FORWARD_TASKS: set[asyncio.Task] = set()
 _HUB_MAIN_MENU_ALIASES = {BTN_MAIN_MENU, "🏠 Меню", "🏠 Главное меню", "⌂ Главное меню", "Главное меню", "⌂ Главная"}
-_HUB_SWITCH_TO_SOFT_TEXTS = {BTN_HUB_TIKTOK, "TikTok", "◆ TikTok", "◆ TikTok · Proxima Soft"}
-_HUB_SWITCH_TO_TRAFFIC_TEXTS = {BTN_HUB_OFFERS, "💼 Оферы и доход", "Офферы", "◆ Офферы", "◆ Офферы и статистика"}
+_HUB_SWITCH_TO_SOFT_TEXTS = {BTN_HUB_TIKTOK, "TikTok", "◆ TikTok", "◆ TikTok · Proxima Soft", "◇ Кабинет TikTok"}
+_HUB_SWITCH_TO_TRAFFIC_TEXTS = {BTN_HUB_OFFERS, "💼 Оферы и доход", "Офферы", "◆ Офферы", "◆ Офферы и статистика", "▣ Офферы и доход"}
 _HUB_SOFT_EXACT_CALLBACKS = frozenset({
     "home", "create", "wiz_continue", "wiz_skip", "wiz_saved_videos",
     "save_draft_template", "submit", "tasks", "accounts", "proxies",
@@ -7115,7 +7182,7 @@ def _hub_panel_id(worker: Worker | None, target: CallbackQuery | Message) -> int
 
 async def _install_hub_keyboard(tg_id: int, has_soft: bool, *, force: bool = False) -> None:
     key = f"hub_keyboard:{tg_id}"
-    version = f"2:{int(has_soft)}"
+    version = f"3:{int(has_soft)}:{int(_platform.current.get().mode.offers)}"
     if not force and await asyncio.to_thread(get_setting, key, "") == version:
         return
     try:
@@ -7253,6 +7320,8 @@ async def _hub_open_traffic(
     if from_user is None:
         return False
     tg_id = int(from_user.id)
+    if not _platform.current.get().mode.offers:
+        return False
     async with _hub_user_lock(tg_id):
         worker = get_or_create_worker(tg_id, getattr(from_user, "username", None), getattr(from_user, "full_name", None))
         if not _worker_can_enter(worker, "traffic"):
@@ -7403,10 +7472,11 @@ async def _retry_hub_forward(tg_id: int) -> None:
                     else:
                         try:
                             worker = await asyncio.to_thread(_load_hub_worker, tg_id)
+                            rights = await asyncio.to_thread(_platform.for_user, tg_id)
                         except SQLAlchemyError:
                             logging.warning("Soft forwarding will retry after the database recovers")
                             break
-                        if _worker_can_enter(worker, "soft"):
+                        if rights.mode.soft and _worker_can_enter(worker, "soft"):
                             claim = _build_hub_access_claim(worker, tg_id=tg_id, owner_ids=CFG.ADMIN_IDS)
                             ok, error = await _forward_update_to_soft(update, claim)
                         else:
@@ -7835,7 +7905,8 @@ def _main_menu_offer_state() -> tuple[int | None, int | None]:
     try:
         with session() as s:
             row = s.execute(
-                select(func.count(Offer.id), func.min(Offer.id)).where(Offer.is_open == True)  # noqa: E712
+                select(func.count(Offer.id), func.min(Offer.id)).where(
+                    Offer.is_open.is_(True), _platform.current.get().condition(Offer.id))
             ).one()
         count = max(int(row[0] or 0), 0)
         only_offer_id = int(row[1]) if count == 1 and row[1] is not None else None
@@ -7850,6 +7921,7 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
     from rich_ui import RichPanel
 
     active_offers_count, active_offer_id = _main_menu_offer_state()
+    rights = _platform.current.get()
     owner_account = is_owner(int(worker.tg_id))
     worker_id = getattr(worker, "id", None)
     transition_available = reply_available = False
@@ -7871,7 +7943,7 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
         subtitle = "Пока можно проверить настройки, посмотреть начисления и запросить выплату."
     elif active_offers_count == 1:
         subtitle = "Открой оффер, получи личную ссылку и выбери, куда её поставить."
-    elif active_offers_count:
+    elif active_offers_count and rights.mode.transitions and rights.mode.funnels:
         subtitle = "Для каждого переходника и бота можно выбрать свой оффер и личную ссылку."
     lines = [f"*{BTN_HUB_OFFERS}*", "", subtitle]
     rich_parts = [f"<h2>{html.escape(BTN_HUB_OFFERS)}</h2>", f"<p>{html.escape(subtitle)}</p>"]
@@ -7981,18 +8053,18 @@ def _main_menu_view(worker: Worker) -> tuple[str, InlineKeyboardMarkup]:
         show_recruitment=int(worker.tg_id) == _recruitment_owner_id(),
         show_request_waves=owner_account,
         show_soft=_worker_can_enter(worker, "soft"),
-        show_funnel=funnel_available,
-        show_transition=transition_available,
-        show_reply=reply_available,
+        show_funnel=funnel_available and rights.mode.funnels,
+        show_transition=transition_available and rights.mode.transitions,
+        show_reply=reply_available and rights.mode.replies,
         show_links=True,
-        show_traffic_status=True,
+        show_traffic_status=not rights.compact,
         admin_label=(
             None
             if owner_account
             else "◇ Панель тимлида"
         ),
     )
-    return RichPanel(plain_text, "".join(rich_parts)), markup
+    return RichPanel(plain_text, "".join(rich_parts)), _platform.filter_markup(markup, rights)
 
 
 async def _edit_main_menu_panel(worker: Worker, *, message=None, new_message: bool = False) -> bool:
@@ -9312,6 +9384,19 @@ async def _deliver_worker_notification(
                 return bool(notification and notification.status == "sent")
             category_parts = str(notification.category or "").split(":")
             category_name = str(notification.category or "")
+            permissions = _platform.policy(s, notification.worker_id)
+            mode = permissions.mode
+            if ((category_parts[0] == "offer_announcement" and
+                 (not mode.offers or len(category_parts) < 2 or not category_parts[1].isdecimal()
+                  or not permissions.accepts(int(category_parts[1]))))
+                    or (category_parts[0] in {"funnel_link_required", "funnel_offer_changed"} and not mode.links)
+                    or (category_name.startswith("soft_") and not mode.soft)
+                    or (category_name.startswith("transition_") and not mode.transitions)
+                    or (category_name.startswith("funnel_") and not mode.funnels)
+                    or (category_name.startswith("daily:") and permissions.compact)):
+                notification.status = "superseded"
+                s.commit()
+                return False
             if not HUB_FEATURES.lead_notifier_ui and category_parts[0] in {"lead_notifier_mode", "notifier_bot_changed"}:
                 notification.status = "superseded"
                 s.commit()
@@ -9721,7 +9806,7 @@ async def _deliver_worker_notification(
                     InlineKeyboardButton(text="Открыть Proxima Hub", callback_data="hub:main:notice")
                 ]])
             if reply_markup is None and category_parts[0] == "soft_access":
-                reply_markup = kb_bottom_main_menu(show_soft=category_parts[1] == "1")
+                reply_markup = kb_bottom_main_menu(show_soft=category_parts[1] == "1", mode=mode)
             if reply_markup is None and category_parts[0] in {"payment_paid", "payment_declined", "payment_recalculated"}:
                 reply_markup = InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(text="Открыть выплаты", callback_data="history_ops:notice")
@@ -9732,6 +9817,11 @@ async def _deliver_worker_notification(
                 return False
             tg_id = int(notification.tg_id)
             preference = _traffic_notice_category(category_name)
+            if preference == "offers" and not mode.offers:
+                notification.status = "superseded"
+                notification.next_attempt_at = None
+                s.commit()
+                return False
             if category_parts[0] == "daily":
                 preference = "daily"
             if preference:
@@ -9759,15 +9849,18 @@ async def _deliver_worker_notification(
                     [("⚠ Проверить инструменты", "hub:workspace:problems:0")],
                 ])
             text = fit_telegram_text(raw_text)
-            if category_name != _HUB_HOME_FALLBACK_CATEGORY:
+            if category_name == "access_approved" and not mode.soft:
+                text = APPROVED
+            if category_name != _HUB_HOME_FALLBACK_CATEGORY and mode.offers:
                 text = traffic_notice(text)
             parse_mode = notification.parse_mode
-            if reply_markup is None and str(notification.category or "") in {
+            if (reply_markup is None or permissions != _platform.DEFAULT) and category_name in {
                 "access_approved",
                 "access_unblocked",
             }:
                 notif_worker = s.scalar(select(Worker).where(Worker.tg_id == tg_id))
-                reply_markup = kb_bottom_main_menu(show_soft=_worker_can_enter(notif_worker, "soft"))
+                reply_markup = kb_bottom_main_menu(show_soft=_worker_can_enter(notif_worker, "soft"), mode=mode)
+            reply_markup = _platform.filter_markup(reply_markup, permissions)
 
         try:
             timeout = {"request_timeout": 10}
@@ -10007,6 +10100,83 @@ def _hub_main_menu_panel(
     return RichPanel("\n".join(plain_lines), "".join(rich_parts))
 
 
+def _platform_home(worker, has_soft, page="main"):
+    from funnel_models import worker_funnels
+    from funnel_service import cohort_metrics
+
+    rows = []
+    with session() as database:
+        rights = _platform.policy(database, worker.id)
+        mode = rights.mode
+        funnels = mode.funnels and _funnel_ui.profile_status(database, worker.id) is not None
+        connected = [f.bot_id for f in worker_funnels(database, worker.id) if f.bot_id] if funnels else []
+        replies = mode.replies and _autoresponder.traffer_autoresponder_feature_enabled_tx(database, worker.tg_id)
+        transitions = mode.transitions and _transition_automation_enabled_tx(database)
+        lines = ["<b>◈ Proxima Hub</b>", ""]
+        if page == "personal":
+            lines = ["<b>◎ Профиль</b>", "", html.escape(worker.display_name or "Траффер"),
+                     f"Telegram ID · <code>{worker.tg_id}</code>"]
+            if funnels:
+                lines.append(f"Ботов · {len(connected)} из {mode.limit or '∞'}")
+            if mode.soft:
+                lines.append("TikTok · " + ("доступ открыт" if has_soft else "требуется доступ"))
+        elif page == "guide" and funnels:
+            lines = ["<b>◈ Как подключить воронку</b>", "",
+                     "1. Создайте бота через @BotFather с отдельного технического аккаунта.",
+                     "2. Откройте «Боты-воронки» и передайте токен в личном чате.",
+                     "3. Выберите ссылку в карточке бота.",
+                     "4. В своём боте откройте /admin, замените комментарии и проверьте предпросмотр."]
+            if mode.own:
+                lines += ["", "Для своей ссылки доступны запуски и прохождение заданий. Проверка подписок и выплаты отключены."]
+            rows.append([("◈ Боты-воронки", "fb:home")])
+        else:
+            if funnels:
+                counts = cohort_metrics(database, worker.id, connected, 1)
+                lines.append(f"Подключено ботов · <b>{len(connected)} из {mode.limit or '∞'}</b>")
+                if connected:
+                    lines.extend(("", "<b>Сегодня · по времени Киева</b>",
+                                  f"Новые запуски · {sum(c.starts for c in counts.values())}",
+                                  f"Из них завершили задания · {sum(c.finished for c in counts.values())}"))
+                else:
+                    lines.append("Подключите бота и настройте задания для посетителей.")
+                rows.append([("◈ Мои боты-воронки" if connected else "+ Подключить бота", "fb:home")])
+                if connected and (not mode.limit or len(connected) < mode.limit):
+                    rows.append([("+ Подключить ещё бота", "fb:add")])
+                if connected:
+                    route = f"fb:conversion:7:b:{connected[0]}" if len(connected) == 1 else "fb:compare:7:0"
+                    rows.append([("▤ Статистика воронок", route)])
+            if mode.offers:
+                rows.append([("▣ Офферы и доход", "hub:traffic")])
+            if has_soft and mode.soft:
+                rows.append([("◇ Кабинет TikTok", "hub:soft")])
+            if transitions:
+                rows.append([("≋ Переходники", "transition:menu:traffic")])
+            if replies:
+                rows.append([("◎ Автоответчик", "ar:home")])
+            if not rows and mode.soft and not has_soft:
+                lines.append("Для кабинета TikTok нужен доступ к Proxima Soft. Обратитесь к владельцу панели.")
+            elif not rows:
+                lines.append("Пока нет доступных разделов. Обратитесь к владельцу панели.")
+            elif not funnels:
+                lines.append("Выберите раздел.")
+            rows.append([("◎ Профиль", "hub:personal")] + ([("Как подключить", "hub:guide")] if funnels else []))
+            rows.append([("↻ Обновить", "hub:main")])
+    if page != "main":
+        rows.append([("‹ Главная", "hub:main")])
+    return "\n".join(lines), _platform_ui.keyboard(*rows)
+
+
+@dp.callback_query(F.data.in_({"hub:personal", "hub:guide"}))
+async def cb_platform_info(c: CallbackQuery, state: FSMContext):
+    worker = await asyncio.to_thread(_load_hub_worker, c.from_user.id)
+    if not _worker_can_enter(worker) or not c.message or c.message.chat.type != "private":
+        return await c.answer(_platform.DENIED, show_alert=True)
+    await c.answer()
+    await _pause_hub_form(worker.tg_id, state)
+    text, markup = await asyncio.to_thread(_platform_home, worker, _worker_can_enter(worker, "soft"), c.data.split(":")[1])
+    await edit_panel(c.bot, worker, text, markup, parse_mode="HTML", message=c.message)
+
+
 async def _open_hub_main_menu(target: Message | CallbackQuery, worker: Worker, state: FSMContext,
                               *, install_keyboard: bool = False, preserve_source: bool = False,
                               new_message: bool = False) -> None:
@@ -10019,8 +10189,13 @@ async def _open_hub_main_menu(target: Message | CallbackQuery, worker: Worker, s
         if _resolve_hub_worker_section(worker, owner_ids=CFG.ADMIN_IDS) == "soft":
             await asyncio.to_thread(_set_worker_last_section_sync, worker.tg_id, "traffic")
     has_soft = _worker_can_enter(worker, "soft")
-    if install_keyboard:
+    if install_keyboard or not is_owner(worker.tg_id):
         await _install_hub_keyboard(worker.tg_id, has_soft)
+    if _platform.current.get().compact:
+        panel, markup = await asyncio.to_thread(_platform_home, worker, has_soft)
+        return await edit_panel(bot, worker, panel, markup, parse_mode="HTML",
+                                message=target.message if callback and not preserve_source else None,
+                                photo=_main_menu_photo_file_id(), new_message=new_message)
     summary = None
     rows = []
     if has_soft:
@@ -10578,6 +10753,8 @@ def _queue_traffer_lead_notification_tx(
             if not tracked:
                 continue
             selected_offer = owner[1]
+        if not _platform.policy(s, recipient.id, tg_id=recipient.tg_id).can_open_offer(selected_offer.id):
+            continue
         notification_id = _queue_traffer_recipient_notification_tx(
             s, event, selected_offer, worker, recipient, subscription, mode, control,
             source_snapshot=source_snapshot if mode == "offer" else None,
@@ -10848,10 +11025,19 @@ def _prepare_traffer_notification_batch_sync(notification_id: int) -> dict | boo
         worker = s.get(Worker, worker_id)
         mode = _normalize_traffer_notification_mode(getattr(subscription, "mode", "off"))
         if (worker is None or not worker.is_approved or worker.is_blocked or mode == "off"
+                or not _platform.policy(s, worker_id).mode.offers
                 or (mode in _OWNER_NOTIFICATION_MODES and not is_owner(worker.tg_id))):
             _supersede_pending_traffer_notifications_tx(
                 s, worker_id, reason="Notification settings or worker access changed."
             )
+            s.commit()
+            return False
+        if not _platform.policy(s, worker_id).accepts(notification.offer_id):
+            s.execute(update(TrafferLeadNotification).where(
+                TrafferLeadNotification.worker_id == worker_id,
+                TrafferLeadNotification.offer_id == notification.offer_id,
+                TrafferLeadNotification.status.in_(("pending", "retry", "waiting_start")),
+            ).values(status="superseded", next_attempt_at=None))
             s.commit()
             return False
         if mode != notification.delivery_mode:
@@ -12001,7 +12187,9 @@ _TRAFFIC_INQUIRY_FIELDS = (
 )
 
 
-def _traffic_inquiry_start_markup() -> InlineKeyboardMarkup:
+def _traffic_inquiry_start_markup() -> InlineKeyboardMarkup | None:
+    if not _platform.current.get().mode.offers:
+        return None
     return _hub_notice_keyboard([[("▣ Купить трафик", "traffic_inquiry:start")]])
 
 
@@ -12147,7 +12335,7 @@ async def on_start(m: Message, state: FSMContext):
     if not m.from_user:
         return
     start_args = (m.text or "").split(maxsplit=1)
-    if m.chat.type == "private" and start_args[1:] == ["buy_traffic"]:
+    if start_args[1:] == ["buy_traffic"] and _platform.current.get().mode.offers and m.chat.type == "private":
         worker = await asyncio.to_thread(_load_hub_worker, m.from_user.id)
         if worker and worker.is_blocked:
             return await m.answer(ACCESS_DENIED)
@@ -12240,14 +12428,16 @@ async def on_start(m: Message, state: FSMContext):
             return await m.answer(PENDING, reply_markup=_traffic_inquiry_start_markup())
 
         await _install_hub_keyboard(w.tg_id, _worker_can_enter(w, "soft"))
-        if len(start_args) == 2 and start_args[1] == "stats":
+        if len(start_args) == 2 and start_args[1] == "stats" and _platform.current.get().mode.offers:
             await _leave_hub_soft(w.tg_id, w)
             await asyncio.to_thread(_set_worker_last_section_sync, w.tg_id, "traffic")
             return await cmd_stats(m, state)
-        if len(start_args) == 2 and start_args[1] == "funnel":
+        if len(start_args) == 2 and start_args[1] == "funnel" and _platform.current.get().mode.funnels:
             await _leave_hub_soft(w.tg_id, w)
             await state.clear()
             return await _funnel_ui.open_card(m)
+        if _platform.current.get().compact:
+            return await _open_hub_main_menu(m, w, state, new_message=True)
         choice = await asyncio.to_thread(get_setting, f"hub_start:{w.tg_id}", "hub")
         if choice == "last":
             choice = await asyncio.to_thread(get_setting, f"hub_last:{w.tg_id}",
@@ -12270,6 +12460,7 @@ async def on_start(m: Message, state: FSMContext):
             pass  # Если не вдалося отправить - просто логируем
 
 
+_platform_ui.register(dp, lambda tg_id: is_owner(tg_id))
 _funnel_ui.register(dp, lambda tg_id: is_owner(tg_id))
 
 
@@ -13862,7 +14053,7 @@ async def cb_project_top(c: CallbackQuery, state: FSMContext | None = None):
     with session() as s:
         offers = s.scalars(
             select(Offer)
-            .where(Offer.is_open == True)
+            .where(Offer.is_open.is_(True), _platform.policy(s, worker.id).condition(Offer.id))
             .order_by(Offer.start_at.desc(), Offer.id.desc())
         ).all()
 
@@ -14061,10 +14252,11 @@ async def cb_offers(c: CallbackQuery, state: FSMContext | None = None):
     from db import async_session
     async with async_session() as s:
         per_page = 6
-        count = await s.scalar(select(func.count(Offer.id)).where(Offer.is_open.is_(True)))
+        visible = _platform.current.get().condition(Offer.id)
+        count = await s.scalar(select(func.count(Offer.id)).where(Offer.is_open.is_(True), visible))
         total_pages = max(1, (count + per_page - 1) // per_page)
         page = max(0, min(page, total_pages - 1))
-        offers = (await s.scalars(select(Offer).where(Offer.is_open.is_(True))
+        offers = (await s.scalars(select(Offer).where(Offer.is_open.is_(True), visible)
                   .order_by(Offer.start_at.desc(), Offer.id.desc()).offset(page * per_page).limit(per_page))).all()
         from offer_tool_links import valid_link
         by_id = {o.id: o for o in offers}
@@ -14564,6 +14756,10 @@ async def offer_toggle_payment(c: CallbackQuery):
 @dp.callback_query(F.data.startswith("offer_take:"))
 async def cb_offer_take(c: CallbackQuery, state: FSMContext | None = None):
     w = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
+    with session() as database:
+        permissions = _platform.policy(database, w.id)
+        if not permissions.mode.offers or not permissions.accepts(parse_callback_int(c.data, 1)):
+            return await _notify_callback_query(c, _platform.DENIED, show_alert=True)
     admin_unlimited = _worker_has_unlimited_link_creation(w)
     # Проверка одобрения
     if not w.is_approved:
@@ -14670,6 +14866,7 @@ async def cb_offer_take(c: CallbackQuery, state: FSMContext | None = None):
                 or getattr(current_offer, "channel_id", None) != channel_id
                 or _billing_basis_of(current_offer) != billing_basis
                 or not _is_worker_active_for_actions(current_worker)
+                or not _platform.policy(s, w.id).can_open_offer(offer_id)
             ):
                 offer_changed_while_creating = True
                 revoke_created_invite = True
@@ -20476,6 +20673,7 @@ async def _hub_owner_view(group: str, uid: int) -> tuple[str, InlineKeyboardMark
             *([[("Аналитика TikTok", "hub:soft:analytics")]] if _soft_section_enabled() else []),
         ]),
         "settings": ("⚙ Настройки", [
+            [("◈ Режим платформы", "pa:view:all")],
             [("Изображения", "adm_images"), ("◈ Боты-воронки", "afb:home")],
             *([[("Бот заявок", "adm_notifier")]] if HUB_FEATURES.lead_notifier_ui else []),
             [("Журнал действий", "alog:all:0:a"), ("Настройки офферов", "adm_settings")],
@@ -20488,7 +20686,7 @@ async def _hub_owner_view(group: str, uid: int) -> tuple[str, InlineKeyboardMark
     }
     if group in groups:
         title, rows = groups[group]
-        rows = [[(label, route if route.startswith(("hub:", "afb:")) else f"ov:{group}:{route}")
+        rows = [[(label, route if route.startswith(("hub:", "afb:", "pa:")) else f"ov:{group}:{route}")
                  for label, route in row] for row in rows]
         text = f"<b>{title}</b>"
         if group == "attention" and soft_counts is not None:
@@ -20548,6 +20746,7 @@ async def _hub_owner_view(group: str, uid: int) -> tuple[str, InlineKeyboardMark
         [("▣ Офферы", "hub:owner:offers"), ("◎ Пользователи", "hub:owner:people")],
         [("₽ Финансы", "hub:owner:finance"), ("▤ Аналитика", "hub:owner:analytics")],
         [("▸ Рассылки", "adm_broadcast"), ("⚙ Настройки", "hub:owner:settings")],
+        [("◈ Режим платформы", "pa:view:all")],
         [("✓ Состояние системы", "hub:owner:system")],
         [("↻ Обновить", "hub:owner"), ("⌂ Главная", "hub:main")],
     ]
@@ -25916,12 +26115,23 @@ async def _show_offer_preview(
             "владельца. До подтверждения он не запустится.\n"
         )
 
+    groups = await asyncio.to_thread(_platform.groups) if owner_view else {}
+    group_id = data.get("platform_group")
+    if owner_view and (groups or group_id):
+        if group_id:
+            group_name = _md_escape(groups.get(group_id, "группа удалена, выбери заново"))
+            text += (f"\n◎ Доступ · только группа *{group_name}*.\n"
+                     "Для группы включатся ссылки офферов. В каталоге останутся только закреплённые проекты.\n")
+        else:
+            text += "\n◎ Доступ · общий каталог.\n"
     text += f"\n▤ *Описание*\n{desc if desc else 'Не указано.'}"
     
     kb = InlineKeyboardBuilder()
     preview_id = secrets.token_hex(8)
     await state.update_data(offer_preview_id=preview_id)
     kb.button(text="Создать оффер", callback_data=f"adm_offer_confirm_create:{preview_id}", style="success")
+    if owner_view and (groups or group_id):
+        kb.button(text="◎ Выбрать доступ", callback_data=f"adm_offer_group:{preview_id}:list:0")
     if copy_id:
         kb.button(text="↻ Изменить канал", callback_data=f"adm_create_offer_copy_channel:{preview_id}")
     kb.button(text="≋ Изменить описание", callback_data="adm_offer_edit")
@@ -25938,6 +26148,32 @@ async def _show_offer_preview(
             text += "\n\n! Предпросмотр изображения недоступен. Можно заменить его перед созданием."
 
     await message_obj.answer(text, reply_markup=kb.as_markup(), parse_mode="Markdown", disable_web_page_preview=True)
+
+
+@dp.callback_query(F.data.regexp(r"^adm_offer_group:[a-f0-9]{16}:(?:list|set):[0-9]{1,10}$"))
+async def choose_offer_group(c: CallbackQuery, state: FSMContext):
+    if not is_owner(c.from_user.id) or not c.message or c.message.chat.type != "private":
+        return await c.answer("Доступ владельца.", show_alert=True)
+    _, preview, action, value = c.data.split(":")
+    data = await state.get_data()
+    if preview != data.get("offer_preview_id") or await state.get_state() != CreateOffer.preview.state:
+        return await c.answer("Предпросмотр устарел.", show_alert=True)
+    groups = await asyncio.to_thread(_platform.groups)
+    if action == "set":
+        if value != "0" and value not in groups:
+            return await c.answer("Группа удалена. Выбери другую.", show_alert=True)
+        await state.update_data(platform_group=None if value == "0" else value)
+        await c.answer()
+        return await _show_offer_preview(c.message, state, viewer_tg_id=c.from_user.id, private_chat=True)
+    page = min(int(value), max(0, (len(groups) - 1) // 8))
+    prefix = f"adm_offer_group:{preview}"
+    rows = [[("Общий каталог", f"{prefix}:set:0")]]
+    rows.extend([("Только · " + name, f"{prefix}:set:{key}")] for key, name in list(groups.items())[page*8:page*8+8])
+    rows.append([(title, f"{prefix}:list:{index}") for title, index in (("‹ Ранее", page-1), ("Далее ›", page+1))
+                 if 0 <= index * 8 < len(groups)])
+    await c.answer()
+    await c.message.answer("Кому будет доступен оффер? Выбор появится в предпросмотре.",
+                           reply_markup=_platform_ui.keyboard(*rows))
 
 
 @dp.callback_query(F.data.regexp(r"^adm_create_offer_copy_channel:[a-f0-9]{16}$"))
@@ -26000,7 +26236,8 @@ def _prepare_offer_activation_tx(
     workers = s.scalars(
         select(Worker).where(Worker.is_approved == True, Worker.is_blocked == False)  # noqa: E712
     ).all()
-    announcement_workers = list(workers)
+    announcement_workers = [w for w in workers if (rights := _platform.policy(s, w.id)).mode.offers
+                            and rights.accepts(ofr.id)]
     if current_bot_username:
         deliverable_workers = [
             worker
@@ -26039,7 +26276,8 @@ def _prepare_offer_activation_tx(
         )
         billing_basis = _billing_basis_of(ofr)
         rate_unit = "подписчика" if billing_basis == BILLING_SUBSCRIBER else "заявку"
-        channels = transitions_by_worker.get(int(announcement_worker.id), [])
+        channels = (transitions_by_worker.get(int(announcement_worker.id), [])
+                    if _platform.policy(s, announcement_worker.id).mode.transitions else [])
         # A single-channel notice must never imply that every post was updated.
         transition = channels[0] if len(channels) == 1 else None
         waiting_for_transition = bool(
@@ -26669,6 +26907,10 @@ async def adm_offer_confirm_create(c: CallbackQuery, state: FSMContext):
                     s.add(ofr)
                     try:
                         s.flush()
+                        if group_id := data.get("platform_group"):
+                            if not is_owner(c.from_user.id) or not _platform.bind_new_offer(s, group_id, ofr.id):
+                                s.rollback()
+                                return await c.answer("Группа недоступна. Выбери доступ заново.", show_alert=True)
                         try:
                             with s.begin_nested():
                                 _channel_admins.register_offer_channel_tx(s, validated_channel_id, chat_title)
@@ -26747,6 +26989,7 @@ async def adm_offer_confirm_create(c: CallbackQuery, state: FSMContext):
                                 "price": f"{fmt_price(price_from_cents(int(draft_rate_cents)))} руб.",
                                 "billing_basis": draft_billing_basis,
                                 "join_mode": _join_mode_for_basis(draft_billing_basis),
+                                "group": data.get("platform_group") or "Общий каталог",
                             },
                         )
                         s.commit()
@@ -32138,6 +32381,7 @@ async def adm_worker_access(c: CallbackQuery):
         if worker is None or is_owner(worker.tg_id):
             return await c.answer("× Траффер не найден", show_alert=True)
         reply = database.get(ReplyWorkerAccess, worker_id) if owner else None
+        worker_mode = _platform.policy(database, worker_id).mode if owner else None
         traffers_ar_enabled = _autoresponder.traffers_autoresponder_enabled_tx(database) if owner else True
         limits = "workers.limits" in permissions
         links = "links.manage" in permissions
@@ -32158,22 +32402,27 @@ async def adm_worker_access(c: CallbackQuery):
 
     if owner:
         denied = bool(reply and reply.denied)
+        rows.append([InlineKeyboardButton(text="◈ Режим и группа", callback_data=f"pa:view:u{worker_id}")])
+        lines.append("Режим · " + _platform.title(worker_mode))
+        lines.append("Офферы и доход · " + ("доступны" if worker_mode.offers else "скрыты режимом"))
         ar_status = (
             "запрещён"
             if denied
             else ("разрешён" if traffers_ar_enabled else "отключён глобально")
         )
-        lines.append(f"Автоответчик · {ar_status}")
+        lines.append("Автоответчик · " + (ar_status if worker_mode.replies else "скрыт режимом"))
         add("✓ Разрешить автоответчик" if denied else "⊘ Запретить автоответчик",
             f"adm_war:{worker_id}:{int(not denied)}:{reply.revision if reply else 0}:ar",
             "success" if denied else "danger")
         with session() as s:
             funnel = s.get(Funnel, worker_id)
-        lines.append(f"Бот-воронка · {'запрещён' if funnel and not funnel.enabled else 'разрешён'}")
+        funnel_status = "запрещён" if funnel and not funnel.enabled else "разрешён"
+        lines.append("Бот-воронка · " + (funnel_status if worker_mode.funnels else "скрыт режимом"))
         rows.append([InlineKeyboardButton(text="◈ Доступ к боту-воронке", callback_data=f"afb:worker:{worker_id}")])
         if _soft_section_enabled():
             soft = await _fetch_soft_member_summary(worker.tg_id)
-            lines.extend((f"Кабинет TikTok · {'доступ открыт' if _worker_can_enter(worker, 'soft') else 'доступ закрыт'}",
+            soft_status = "доступ открыт" if _worker_can_enter(worker, "soft") else "доступ закрыт"
+            lines.extend(("Кабинет TikTok · " + (soft_status if worker_mode.soft else "скрыт режимом"),
                           "Подписка TikTok · " + html.escape(str((soft or {}).get("subscription_label") or "данные недоступны"))))
             if worker.soft_access or _worker_can_enter(worker, "traffic"):
                 add("⊘ Закрыть доступ к TikTok" if worker.soft_access else "✓ Выдать доступ к TikTok",
@@ -46581,7 +46830,8 @@ def _transition_choice_markup(s, worker, channel, *, offer=None, page=0):
     key = f"{channel.id}:{channel.version}"
     size = 8
     if offer is None:
-        rows = list(s.scalars(select(Offer).where(Offer.is_open.is_(True), Offer.channel_id.is_not(None))
+        rows = list(s.scalars(select(Offer).where(Offer.is_open.is_(True), Offer.channel_id.is_not(None),
+                                                 _platform.policy(s, worker.id).condition(Offer.id))
                               .order_by(Offer.id.desc()).offset(page * size).limit(size + 1)))
         buttons = [[InlineKeyboardButton(
             text=f"{row.title[:36]} · {fmt_price(price_from_cents(_worker_offer_rate_cents(worker, row)))} ₽ за "
@@ -46634,7 +46884,8 @@ async def transition_select_offer(c: CallbackQuery):
             if not channel or (channel.id, channel.version) != (transition_id, version):
                 return await c.answer("Настройка уже изменилась. Откройте переходник заново.", show_alert=True)
             offer = s.get(Offer, target) if action != "list" else None
-            if action != "list" and (not offer or not offer.is_open or not offer.channel_id):
+            if action != "list" and (not offer or not offer.is_open or not offer.channel_id
+                                     or not _platform.policy(s, worker.id).accepts(offer.id)):
                 return await c.answer("Оффер уже недоступен.", show_alert=True)
             usable = [link for link in active_links(s, worker.id, offer) if valid_link(link, worker.id, offer)] if offer else []
             if action == "page" and len(usable) < 2:
@@ -48123,6 +48374,8 @@ def _render_offer_links_admin(
 @dp.callback_query(F.data == "offer_links")
 async def offer_links_open_noid(c: CallbackQuery, state: FSMContext | None = None):
     offer_id = _find_offer_id_from_keyboard(c.message.reply_markup) or 0
+    if offer_id and not _platform.current.get().can_open_offer(offer_id):
+        return await c.answer(_platform.DENIED, show_alert=True)
     if not offer_id:
         return await c.answer("! Кнопка устарела. Открой оффер повторно.", show_alert=True)
     page = _find_offer_links_page_from_keyboard(c.message.reply_markup) or 0
@@ -48178,6 +48431,8 @@ async def cb_worker_links(c: CallbackQuery, state: FSMContext | None = None):
 
 def _worker_link_screen_available(worker, offer_id: int, offer_page: int) -> bool:
     with session() as s:
+        if not _platform.policy(s, worker.id).can_open_offer(offer_id):
+            return False
         offer = s.get(Offer, offer_id)
         return bool(offer and (offer_page > _LINKS_FROM_MAIN or offer.is_open
                               or s.scalar(select(_worker_link_history_exists(worker.id, offer_id)))))
@@ -48239,6 +48494,8 @@ async def offer_links_open(c: CallbackQuery, state: FSMContext | None = None):
 @dp.callback_query(F.data == "offer_links_refresh")
 async def offer_links_refresh_noid(c: CallbackQuery, state: FSMContext | None = None):
     offer_id = _find_offer_id_from_keyboard(c.message.reply_markup) or 0
+    if offer_id and not _platform.current.get().can_open_offer(offer_id):
+        return await c.answer(_platform.DENIED, show_alert=True)
     if not offer_id:
         return await c.answer("! Кнопка устарела. Открой оффер повторно.", show_alert=True)
     page = _find_offer_links_page_from_keyboard(c.message.reply_markup) or 0
@@ -49036,6 +49293,8 @@ async def offer_newlink(c: CallbackQuery, state: FSMContext):
         await _reconcile_visible_offer_links(offer_id, int(w.id), force=True)
 
         with session() as sess:
+            if not _platform.policy(sess, w.id).can_open_offer(offer_id):
+                return await _notify_callback_query(c, _platform.DENIED, show_alert=True)
             existing_for_request = (
                 sess.scalar(
                     select(WorkerOfferLink)
@@ -49149,7 +49408,7 @@ async def offer_newlink(c: CallbackQuery, state: FSMContext):
                 .where(Worker.id == int(w.id))
                 .with_for_update()
             )
-            if not _is_worker_active_for_actions(current_worker):
+            if not _is_worker_active_for_actions(current_worker) or not _platform.policy(sess, w.id).can_open_offer(offer_id):
                 worker_changed_while_creating = True
                 raise RuntimeError("Worker access changed while creating an invite link")
             if (
@@ -52306,6 +52565,9 @@ if __name__ == "__main__":
         _ensure_configured_admin_accounts_active()
         print("[BOOT] Token status: present")
         print("[BOOT] Entering asyncio.run(main()) …")
+        if os.name == "nt" and CFG.DATABASE_URL.startswith("postgresql"):
+            # psycopg async connections require a selector loop on Windows.
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
         asyncio.run(main(instance_guard))
         print("[BOOT] Bot stopped cleanly")
     except InstanceAlreadyRunningError as error:

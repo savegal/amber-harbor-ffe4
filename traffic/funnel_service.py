@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from html import escape
 import unicodedata
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import case, exists, func, literal, or_, select, union_all, update
@@ -17,6 +18,7 @@ from db import (
 )
 from funnel_models import ExtraFunnel, bot_funnel, worker_funnels, Funnel, FunnelBot, FunnelExposure, FunnelOutbox, FunnelViewer
 from offer_tool_links import assignment, globally_enabled, live_bot, valid_link, worker_enabled
+from platform_access import DESTINATION, policy
 
 
 MAX_STAGE_PHRASES = 200
@@ -132,8 +134,9 @@ def runner_status_tx(s):
     return "online" if -10 <= age <= _RUNNER_HEARTBEAT_TTL else "offline"
 
 
-def open_offers(s):
-    return list(s.scalars(select(Offer).where(Offer.is_open.is_(True)).order_by(Offer.id)))
+def open_offers(s, worker_id=None):
+    visible = policy(s, worker_id).condition(Offer.id)
+    return list(s.scalars(select(Offer).where(Offer.is_open.is_(True), visible).order_by(Offer.id)))
 
 
 def settings(funnel):
@@ -146,6 +149,9 @@ def settings(funnel):
 def route(s, funnel, *, allocations=None):
     from offer_tool_links import funnel_offer, funnel_slot
 
+    access = policy(s, funnel.worker_id)
+    if not access.mode.links or not access.mode.funnels or (funnel.config or {}).get(DESTINATION):
+        return None, None
     if funnel.auto:
         offer = funnel_offer(s, funnel)
         if not offer:
@@ -162,10 +168,23 @@ def route(s, funnel, *, allocations=None):
         return offer, link
     link = s.get(WorkerOfferLink, funnel.manual_link_id) if funnel.manual_link_id else None
     offer = s.get(Offer, link.offer_id) if link else None
-    if valid_link(link, funnel.worker_id, offer):
+    if valid_link(link, funnel.worker_id, offer) and access.accepts(offer.id):
         return offer, link
     selected = s.get(Offer, funnel.target_offer_id) if funnel.target_offer_id else None
-    return (selected, None) if selected and selected.is_open and selected.channel_id else (None, None)
+    return (selected, None) if selected and selected.is_open and selected.channel_id and access.accepts(selected.id) else (None, None)
+
+
+def destination(s, funnel, viewer=None):
+    """A personal URL never has an offer or invite ID in the ledger."""
+    cfg = (viewer.config if viewer else funnel.config) or {}
+    url = cfg.get(DESTINATION)
+    if url:
+        rights = policy(s, funnel.worker_id).mode
+        if not rights.own or not rights.funnels:
+            return None, None
+        return (SimpleNamespace(id=None, title="Своя ссылка", billing_basis="external"),
+                SimpleNamespace(id=None, invite_link=url))
+    return viewer_route(s, funnel, viewer) if viewer else route(s, funnel)
 
 
 def available(s, funnel, identity):
@@ -173,6 +192,7 @@ def available(s, funnel, identity):
         funnel and identity and funnel.bot_id == identity.bot_id and funnel.enabled
         and identity.status in {"starting", "online", "network"}
         and worker_enabled(s.get(Worker, funnel.worker_id)) and globally_enabled(s)
+        and policy(s, funnel.worker_id).mode.funnels
     )
 
 
@@ -191,6 +211,9 @@ def viewer_route(s, funnel, viewer):
     from offer_tool_links import active_links
 
     source = viewer_offer_id(s, viewer)
+    access = policy(s, funnel.worker_id)
+    if not access.mode.links or source is not None and not access.accepts(source):
+        return None, None
     if source is None:
         return route(s, funnel)
     offer = s.get(Offer, source)
@@ -224,6 +247,12 @@ def save_identity(tg_id, bot_id, username, ciphertext, expected_generation, *, t
         if not worker_enabled(worker) or not globally_enabled(s):
             return "Подключение сейчас недоступно."
         roots = worker_funnels(s, worker.id, lock=True)
+        mode = policy(s, worker.id).mode
+        if not mode.funnels:
+            return "Подключение сейчас недоступно."
+        count = sum(bool(item.bot_id) for item in roots)
+        if mode.limit and count >= mode.limit and (add or not roots or not roots[0].bot_id and target_bot_id is None):
+            return f"Достигнут лимит подключённых ботов · {mode.limit}."
         funnel = roots[0] if roots else None
         if funnel and not funnel.enabled:
             return "Доступ к воронке закрыт."
@@ -250,6 +279,9 @@ def save_identity(tg_id, bot_id, username, ciphertext, expected_generation, *, t
             s.add(funnel)
             s.flush()
         old = live_bot(s, funnel)
+        if not old and mode.own and not funnel.target_offer_id and not funnel.manual_link_id:
+            # A new bot with an external option should wait for an explicit choice.
+            funnel.auto = False
         if old and old.bot_id != bot_id:
             stored_link_id = funnel.auto_link_id if funnel.auto else funnel.manual_link_id
             link = s.get(WorkerOfferLink, stored_link_id) if stored_link_id else None
@@ -337,6 +369,9 @@ def _check_funnel_route(s, worker, funnel, allocations):
     worker_id = worker.id
     identity = live_bot(s, funnel)
     if not available(s, funnel, identity) or funnel.paused:
+        return
+    if (funnel.config or {}).get(DESTINATION) or not policy(s, worker_id).mode.links:
+        funnel.route_status = "external" if destination(s, funnel)[1] else "inactive"
         return
     offer, link = route(s, funnel, allocations=allocations)
     current = "active" if link else ("link" if offer else "offer")
@@ -576,7 +611,8 @@ def cohort_metrics(s, worker_id, bot_ids, days):
     ).correlate(FunnelViewer)
     query = select(
         FunnelViewer.bot_id, func.count(), func.count(FunnelViewer.entered_at),
-        func.count(FunnelViewer.finished_at), func.count(case((exists(exposure), 1))),
+        func.count(FunnelViewer.finished_at), func.count(case((or_(exists(exposure),
+            FunnelViewer.config["_external_shown"].as_boolean().is_(True)), 1))),
         func.count(case((exists(exposure.where(FunnelExposure.confirmed_at.is_not(None))), 1))),
     ).join_from(FunnelViewer, FunnelBot, FunnelViewer.bot_id == FunnelBot.bot_id).where(
         FunnelViewer.bot_id.in_(bot_ids), FunnelViewer.test.is_(False),

@@ -14,6 +14,7 @@ from aiohttp import web
 
 from config import CFG
 from hub_features import worker_can_enter
+from platform_access import policy
 
 log = logging.getLogger(__name__)
 _http: aiohttp.ClientSession | None = None
@@ -49,8 +50,11 @@ def access_web_app(token: str, owner_ids: Collection[int]) -> web.Application:
     def lookup(tg_id: int) -> dict:
         with session() as s:
             worker = s.scalar(select(Worker).where(Worker.tg_id == tg_id))
+            claim = build_hub_access_claim(worker, tg_id=tg_id, owner_ids=owner_ids)
+            if worker and tg_id not in owner_ids and not policy(s, worker.id).mode.soft:
+                claim.update(allowed=False, soft_access=False)
             return {
-                **build_hub_access_claim(worker, tg_id=tg_id, owner_ids=owner_ids),
+                **claim,
                 **_member_profile(worker),
                 "soft_access_revision": int(worker.soft_access_revision) if worker else 0,
             }
@@ -68,7 +72,8 @@ def access_web_app(token: str, owner_ids: Collection[int]) -> web.Application:
                 Worker.soft_access.is_(True), Worker.is_approved.is_(True), Worker.is_blocked.is_(False),
                 Worker.tg_id.not_in(owner_ids),
             ).order_by(Worker.display_name, Worker.tg_id))
-            return [{"user_id": worker.tg_id, **_member_profile(worker)} for worker in rows]
+            return [{"user_id": worker.tg_id, **_member_profile(worker)} for worker in rows
+                    if policy(s, worker.id).mode.soft]
 
     async def members(request: web.Request) -> web.Response:
         require_auth(request)

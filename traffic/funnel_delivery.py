@@ -17,9 +17,10 @@ from sqlalchemy import exists, func, select, update
 from db import Worker, WorkerOfferLink, begin_sqlite_immediate, session
 from funnel_models import bot_funnel
 from funnel_models import (
-    Funnel, FunnelBot, FunnelBroadcast, FunnelBroadcastDelivery, FunnelExposure, FunnelMedia, FunnelOutbox, FunnelViewer,
+    FunnelBot, FunnelBroadcast, FunnelBroadcastDelivery, FunnelExposure, FunnelMedia, FunnelOutbox, FunnelViewer,
 )
-from funnel_service import available, route, utcnow, viewer_route
+from funnel_service import available, destination, route, utcnow, viewer_route
+from platform_access import DESTINATION, policy
 from traffic_link_policy import access, clean_text, is_allowed, known_urls
 from transition_posts import utf16_length
 
@@ -446,6 +447,9 @@ def _claim_broadcast(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
         job = s.get(FunnelBroadcast, bot_id, with_for_update=True)
         if not job or job.generation != generation or job.status != "queued":
             return None
+        if not policy(s, funnel.worker_id).mode.broadcast:
+            job.status = "cancelled"
+            return None
         run_id = job.run_id or 1
         now = utcnow()
         _expire_stale_broadcast_claims(s, bot_id, run_id, now, claim_ttl)
@@ -529,7 +533,7 @@ def _claim_broadcast(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
             content = delivery.remaining_text if resuming_chunks else (job.text or "")
             if worker and not access(s, worker.tg_id).existing_allowed:
                 content = _clean_funnel_text(content, known)
-            offer, link = route(s, funnel)
+            offer, link = destination(s, funnel)
             if offer and link:
                 content = render_offer(content, offer, link, "")
             else:
@@ -722,8 +726,12 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
         if not entry:
             return None
         viewer = s.get(FunnelViewer, (bot_id, entry.user_id, entry.test))
+        rights = policy(s, funnel.worker_id)
+        personal = (viewer.config or {}).get(DESTINATION) if viewer else None
         stale = (
             not viewer
+            or (personal and not rights.mode.own)
+            or (not personal and (not rights.mode.links or viewer.offer_id and not rights.accepts(viewer.offer_id)))
             or (viewer.switch_gate_pending and entry.screen_kind in {"stage", "final"})
             or (entry.screen_kind == "switch_gate" and not viewer.switch_gate_pending)
             or (entry.screen_kind == "intro" and (viewer.stage >= 0 or viewer.finished_at is not None))
@@ -794,6 +802,9 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
                 entry.media_sent = False
 
         if not permission.existing_allowed:
+            if personal:
+                from traffic_link_policy import reference_key
+                known.add(reference_key(personal))
             text = _clean_funnel_text(text, known)
             markup_json = _clean_markup_json(markup_json, known)
             if not text.strip():
@@ -841,6 +852,10 @@ def update_outbox_result(
             if status == "sent":
                 entry.sent_at = now
                 entry.retry_at = None
+                if not entry.test and entry.link_id is None and entry.screen_kind in {"intro", "final"}:
+                    viewer = s.get(FunnelViewer, (entry.bot_id, entry.user_id, False), with_for_update=True)
+                    if viewer and viewer.config.get(DESTINATION) and not viewer.config.get("_external_shown"):
+                        viewer.config = {**viewer.config, "_external_shown": True}
             elif status == "retry":
                 entry.retry_at = now + timedelta(seconds=max(retry_seconds, 1))
             else:

@@ -119,6 +119,10 @@ def _transition_status(worker_id, channel, routing, offers, *, enabled, open_cou
 
 
 def _funnel_status(s, funnel, identity, enabled, open_count, allocations, runtime):
+    from platform_access import DESTINATION, policy
+
+    access = policy(s, funnel.worker_id)
+    personal = (funnel.config or {}).get(DESTINATION)
     name = f"@{identity.username}" if identity else "Неизвестный бот"
     action = f"fb:home:b:{identity.bot_id}" if identity and enabled and funnel.enabled else ""
     auto = "Автозамена включена" if funnel.auto else "Ссылка назначается вручную"
@@ -126,6 +130,10 @@ def _funnel_status(s, funnel, identity, enabled, open_count, allocations, runtim
     previous_id = funnel.manual_link_id or funnel.auto_link_id
     previous = s.get(WorkerOfferLink, previous_id) if not offer and previous_id else None
     last_offer = s.get(Offer, previous.offer_id) if previous and previous.worker_id == funnel.worker_id else None
+    if last_offer and not access.accepts(last_offer.id):
+        last_offer = None
+    if personal:
+        auto = "Своя ссылка · без проверки подписки"
 
     def row(level, status, hint="", incident=""):
         return ToolStatus("funnel", name, level, status, action, _offer_label(offer or last_offer), auto, hint, incident)
@@ -146,6 +154,10 @@ def _funnel_status(s, funnel, identity, enabled, open_count, allocations, runtim
         return row("warning", "Нет сигнала от сервиса воронок", "Статус обновится после запуска сервиса.", "runner")
     if identity.status != "online":
         return row("wait", "Подключается")
+    if personal:
+        return row("ready", "Выдаёт свою ссылку") if access.mode.own else row("paused", "Выбери оффер")
+    if not access.mode.links:
+        return row("warning", "Укажи свою ссылку в карточке бота")
     if link:
         return row("ready", "Выдаёт ссылку")
     if offer:
@@ -207,11 +219,14 @@ def _reply_status(s, worker):
 
 def tool_statuses_tx(s, worker):
     """Resolve configured sources from the worker's own settings without creating rows."""
+    from platform_access import policy
+
     if not worker_enabled(worker):
         return []
     worker_id = worker.id
+    access = policy(s, worker_id)
     open_count = len(s.scalars(select(Offer.id).where(
-        Offer.is_open.is_(True), Offer.channel_id.is_not(None)).limit(2)).all())
+        Offer.is_open.is_(True), Offer.channel_id.is_not(None), access.condition(Offer.id)).limit(2)).all())
     channels = list(s.scalars(select(TransitionChannel).where(
         TransitionChannel.worker_id == worker_id).order_by(TransitionChannel.id)))
     routes = channel_routes(s, channels)
@@ -253,7 +268,9 @@ def tool_statuses_tx(s, worker):
             "funnel", "Воронки", "empty", "Бот не подключён" if funnels_enabled else "Доступ закрыт владельцем",
             "fb:home" if funnels_enabled else "",
         )]
-    return [*transitions, _reply_status(s, worker), *funnels]
+    return ((transitions if access.mode.transitions else []) +
+            ([_reply_status(s, worker)] if access.mode.replies else []) +
+            (funnels if access.mode.funnels else []))
 
 
 def tool_statuses(worker):

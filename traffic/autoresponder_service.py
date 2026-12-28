@@ -108,15 +108,16 @@ def traffers_autoresponder_enabled() -> bool:
 
 
 def traffer_autoresponder_feature_enabled_tx(s, tg_id: int | None) -> bool:
+    from platform_access import for_user_tx
+
     if tg_id is not None and is_owner(tg_id):
         return True
-    return traffers_autoresponder_enabled_tx(s)
+    return traffers_autoresponder_enabled_tx(s) and (tg_id is None or for_user_tx(s, tg_id).mode.replies)
 
 
 def traffer_autoresponder_feature_enabled(tg_id: int | None) -> bool:
-    if tg_id is not None and is_owner(tg_id):
-        return True
-    return traffers_autoresponder_enabled()
+    with session() as s:
+        return traffer_autoresponder_feature_enabled_tx(s, tg_id)
 
 
 class ReplyError(ValueError):
@@ -608,12 +609,14 @@ class Repository:
         from db import Lead, SubscriberParticipation
         from invite_link_rules import OFFER_TOTAL_LINKS_LIMIT
         from offer_tool_links import active_links, known_offer_link, valid_link
+        from platform_access import policy
 
         with session() as s:
             w = _worker(s, tg_id=tg_id, lock=False)
             profile = s.get(ReplyProfile, w.id)
             _, current, _ = known_offer_link(s, w.id, profile.button_url if profile else "")
-            offers = list(s.scalars(select(Offer).where(Offer.is_open.is_(True), Offer.channel_id.is_not(None))
+            offers = list(s.scalars(select(Offer).where(Offer.is_open.is_(True), Offer.channel_id.is_not(None),
+                                                       policy(s, w.id).condition(Offer.id))
                                     .order_by(Offer.id.desc())))
             selected = next((row for row in offers if row.id == offer_id), None)
             if offer_id is not None and not selected:
@@ -657,6 +660,7 @@ class Repository:
 
     def choose_link(self, tg_id, link_id):
         from offer_tool_links import valid_link
+        from platform_access import policy
 
         with session() as s, s.begin():
             w = _worker(s, tg_id=tg_id)
@@ -669,6 +673,7 @@ class Repository:
                     WorkerOfferLink.is_active.is_(True),
                     WorkerOfferLink.revoked_at.is_(None),
                     Offer.is_open.is_(True),
+                    policy(s, w.id).condition(Offer.id),
                 )
             )
             if not valid_link(link, w.id, s.get(Offer, link.offer_id) if link else None):
