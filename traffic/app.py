@@ -9871,6 +9871,8 @@ async def _deliver_worker_notification(
                     [("⚠ Проверить инструменты", "hub:workspace:problems:0")],
                 ])
             text = fit_telegram_text(raw_text)
+            if category_parts[0] == "daily" and not mode.soft:
+                text = "\n".join(line for line in text.splitlines() if "TikTok" not in line)
             if category_name == "access_approved" and not mode.soft:
                 text = APPROVED
                 if mode.funnels and not mode.offers:
@@ -12445,9 +12447,9 @@ async def on_start(m: Message, state: FSMContext):
                     f"□ Username: <code>{username_escaped}</code>"
                     f"{group_note}\n\n"
                     "<b>Выберите доступ</b>\n"
-                    "◈ Воронки · 2 бота, свои ссылки и рассылки.\n"
-                    "▣ Офферы · заработок, статистика и выплаты."
-                    + ("\n◇ Офферы + TikTok · дополнительно кабинет Soft." if _soft_section_enabled() else "")
+                    + ("◇ Полный доступ · TikTok и весь раздел заработка.\n" if _soft_section_enabled() else "")
+                    + "▣ Офферы и заработок · в том числе воронки, без TikTok.\n"
+                    "◈ Только боты-воронки · бесплатно, 2 бота, свои ссылки и рассылки."
                 )
                 approval_category = f"worker_approval:{w.tg_id}:{int(last.timestamp()) if last else 0}"
                 with session() as notice_session:
@@ -13056,7 +13058,7 @@ async def cmd_approve(m: Message):
                 from datetime import datetime, timezone
                 w_refreshed.is_approved = True
                 w_refreshed.is_blocked = False
-                _platform.assign_on_approval(s, w_refreshed, "combo" if grant_soft else "funnel" if len(parts) >= 3 and parts[2] == "funnel" else "offers")
+                _platform.assign_on_approval(s, w_refreshed, "full" if grant_soft else "funnel" if len(parts) >= 3 and parts[2] == "funnel" else "offers")
                 # Обычное одобрение всегда означает общую цену офферов.
                 _set_worker_request_rate_tx(s, w_refreshed, None)
                 if w_refreshed.approved_at is None:
@@ -13598,7 +13600,7 @@ async def cb_approve(c: CallbackQuery):
     grant_soft = str(c.data or "").startswith("approve_soft:")
     if not re.fullmatch(r"approve(?:_soft|_funnel)?:[1-9][0-9]{0,17}(?::approval:[a-z_]+:[0-9]+)?:e:(?:p|r|pending|rejected)", c.data):
         return await c.answer("Откройте заявку заново.", show_alert=True)
-    selected = "combo" if grant_soft else "funnel" if c.data.startswith("approve_funnel:") else "offers"
+    selected = "full" if grant_soft else "funnel" if c.data.startswith("approve_funnel:") else "offers"
     if grant_soft and not is_owner(c.from_user.id):
         return await c.answer(_platform.DENIED, show_alert=True)
     tg_id = parse_callback_int(c.data, 1)
@@ -22344,7 +22346,7 @@ async def adm_approval_worker_card(c: CallbackQuery):
         if status_key in {"pending", "rejected"}:
             lines.extend(["", "Выберите доступ. Воронки включают два бота, свои ссылки и рассылки."])
         else:
-            lines.append(f"\n*Режим:* {_md_escape(_platform.title(_platform.policy(s_db, worker.id).mode))}")
+            lines.append(f"\n*Режим:* {_md_escape(_platform.worker_title(_platform.policy(s_db, worker.id).mode, worker))}")
         text = "\n".join(lines)
         kb = InlineKeyboardBuilder()
         if status_key in {"pending", "rejected"}:
@@ -22353,7 +22355,7 @@ async def adm_approval_worker_card(c: CallbackQuery):
             for row in choice.inline_keyboard:
                 kb.row(*row)
         elif is_owner(c.from_user.id):
-            kb.row(InlineKeyboardButton(text="◈ Личный доступ", callback_data=f"pa:view:u{worker.id}"))
+            kb.row(InlineKeyboardButton(text="◈ Тип доступа", callback_data=f"pa:view:u{worker.id}"))
         kb.row(InlineKeyboardButton(text="← К списку", callback_data=f"adm_approvals:{filter_key}:{page}"))
 
         w = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
@@ -31847,6 +31849,7 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         if not w:
             return await c.answer("× Траффер не найден", show_alert=True)
 
+        worker_mode = _platform.policy(s, wid, tg_id=w.tg_id).mode
         autoresponder_access = s.get(ReplyWorkerAccess, wid)
         autoresponder_denied = bool(autoresponder_access and autoresponder_access.denied)
         traffers_ar_enabled = _autoresponder.traffers_autoresponder_enabled_tx(s)
@@ -32139,7 +32142,8 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         if HUB_FEATURES.teamleads and teamlead_is_active else ""
     )
 
-    worker_soft_access = bool(getattr(w, "soft_access", False))
+    type_label = _platform.worker_title(worker_mode, w)
+    worker_soft_access = worker_mode.soft and _worker_can_enter(w, "soft")
     soft_info = await _fetch_soft_member_summary(int(w.tg_id)) if _soft_section_enabled() else None
     soft_sub_label = (
         _md_escape(str(soft_info.get("subscription_label") or "нет данных"))
@@ -32158,7 +32162,7 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         else "—"
     )
     ar_card_status = (
-        "запрещён администратором"
+        "скрыт режимом" if not worker_mode.replies else "запрещён администратором"
         if autoresponder_denied
         else ("отключён для трафферов" if not traffers_ar_enabled else "разрешён")
     )
@@ -32170,7 +32174,8 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         f"Username: {username_text}\n"
         f"Внутренний ID: `{w.id}`\n"
         f"Статус: {status_approval}\n"
-        f"Доступ к TikTok: *{'выдан' if _worker_can_enter(w, 'soft') else 'закрыт'}*\n"
+        f"Тип доступа: *{type_label}*\n"
+        f"Доступ к TikTok: *{'выдан' if worker_soft_access else 'закрыт'}*\n"
         f"Подписка TikTok: *{soft_sub_label}*\n"
         f"Рабочий пул TikTok: *{soft_ws_label}*\n"
         + soft_activity
@@ -32205,6 +32210,10 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
     delegated_self_target = _teamlead_self_management_denied(c.from_user.id, w)
 
     kb = InlineKeyboardBuilder()
+    show_type = is_owner(c.from_user.id) and not is_owner(w.tg_id) and w.is_approved and not w.is_blocked
+    if show_type:
+        kb.button(text="◈ Тип доступа", callback_data=refresh_callback.replace("adm_w:", "pa:view:u", 1),
+                  style=INLINE_BUTTON_STYLE_PRIMARY)
     if not is_owner(w.tg_id) and (
         is_owner(c.from_user.id) or viewer_permissions & {"workers.limits", "workers.block", "links.manage"}
     ):
@@ -32297,7 +32306,7 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
             "₽ *Финансы*": "Финансы и выплаты",
         },
         actions={
-            "main": {"adm_worker_profile", "adm_wr", "adm_soft_profile"},
+            "main": {"adm_worker_profile", "adm_wr", "adm_soft_profile", "pa"},
             "Профиль и доступ": {"adm_transition"},
             "Ставки": {"adm_worker_rate", "adm_worker_rate_reset", "adm_worker_sub_rate", "adm_worker_sub_rate_reset"},
             "Уведомления": {"adm_wln"},
@@ -32307,7 +32316,7 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
     )
     summary = (
         f"<p><b>{html.escape(_get_worker_telegram_name(w))}</b><br>{html.escape(status_approval)}"
-        f" · Soft: {'выдан' if worker_soft_access else 'закрыт'}"
+        f"<br>Тип доступа · <b>{html.escape(type_label)}</b>"
         f" · Автоответчик {html.escape(ar_card_status)}<br>"
         f"За 24 часа: <b>{html.escape(leads_24h_text)}</b> · за 7 дней: <b>{html.escape(leads_7d_text)}</b>"
         + (f"<br>Баланс: <b>{html.escape(balance_grn)} руб.</b>" if can_view("finance.view") and balance_available else "")
@@ -32380,8 +32389,9 @@ async def adm_worker_access(c: CallbackQuery):
 
     if owner:
         denied = bool(reply and reply.denied)
-        rows.append([InlineKeyboardButton(text="◈ Личный доступ", callback_data=f"pa:view:u{worker_id}")])
-        lines.append("Режим · " + _platform.title(worker_mode))
+        if worker.is_approved and not worker.is_blocked:
+            add("◈ Тип доступа", f"pa:view:u{worker_id}", "primary")
+        lines.append("Тип доступа · " + _platform.worker_title(worker_mode, worker))
         lines.append("Офферы и доход · " + ("доступны" if worker_mode.offers else "скрыты режимом"))
         ar_status = (
             "запрещён"
@@ -32402,11 +32412,11 @@ async def adm_worker_access(c: CallbackQuery):
             soft_status = "доступ открыт" if _worker_can_enter(worker, "soft") else "доступ закрыт"
             lines.extend(("Кабинет TikTok · " + (soft_status if worker_mode.soft else "скрыт режимом"),
                           "Подписка TikTok · " + html.escape(str((soft or {}).get("subscription_label") or "данные недоступны"))))
-            if worker.soft_access or _worker_can_enter(worker, "traffic"):
+            if worker_mode.soft and (worker.soft_access or _worker_can_enter(worker, "traffic")):
                 add("⊘ Закрыть доступ к TikTok" if worker.soft_access else "✓ Выдать доступ к TikTok",
                     f"adm_soft_toggle:{worker_id}:{int(not worker.soft_access)}:{worker.soft_access_revision}:ar",
                     "danger" if worker.soft_access else "success")
-            if not worker.soft_access and _worker_can_enter(worker, "traffic"):
+            if worker_mode.soft and not worker.soft_access and _worker_can_enter(worker, "traffic"):
                 add("Доступ и подписка TikTok", f"adm_soft_bundle:{worker_id}:ar")
             if soft and soft.get("member_exists"):
                 add("◈ Подписка и лимиты заказов", f"adm_soft_controls:{worker_id}", "primary")
@@ -32518,6 +32528,8 @@ async def adm_worker_soft_toggle(c: CallbackQuery):
                 return await c.answer("× Доступ владельца не изменяется", show_alert=True)
             if int(worker.soft_access_revision) != revision:
                 return await c.answer("Доступ изменился. Открой карточку трафера заново.", show_alert=True)
+            if grant and not _platform.policy(s, worker_id, tg_id=worker.tg_id).mode.soft:
+                return await c.answer("Выбери «Полный доступ» в карточке траффера.", show_alert=True)
             if grant and not _worker_can_enter(worker, "traffic"):
                 return await c.answer("Сначала восстанови доступ траффера к офферам.", show_alert=True)
             if bool(worker.soft_access) == grant:
@@ -32606,7 +32618,7 @@ def _load_soft_bundle_confirmation(token: str, owner_id: int) -> tuple[int, dict
             return None
         context = json.loads(row.context_json)
         worker = db_session.get(Worker, int(row.subject_key))
-        if not _soft_bundle_worker_matches(worker, context):
+        if not _soft_bundle_worker_matches(worker, context) or not _platform.policy(db_session, worker.id).mode.soft:
             return None
         return int(row.subject_key), context
 
@@ -32614,7 +32626,7 @@ def _load_soft_bundle_confirmation(token: str, owner_id: int) -> tuple[int, dict
 def _commit_soft_bundle(worker_id: int, token: str, actor: User, context: dict, until: str) -> int | None:
     with session() as db_session, safe_begin(db_session):
         worker = db_session.scalar(select(Worker).where(Worker.id == worker_id).with_for_update())
-        if not _soft_bundle_worker_matches(worker, context):
+        if not _soft_bundle_worker_matches(worker, context) or not _platform.policy(db_session, worker.id).mode.soft:
             return None
         valid, _, _ = _validate_admin_action_confirmation_tx(
             db_session, token=token, action_kind=_SOFT_BUNDLE_ACTION, admin_tg_id=actor.id,
@@ -32646,7 +32658,9 @@ async def adm_soft_bundle_prompt(c: CallbackQuery):
     worker_id = parse_callback_int(c.data, 1)
     def read_worker():
         with session() as db_session:
-            return db_session.get(Worker, worker_id) if worker_id else None
+            if not worker_id or not _platform.policy(db_session, worker_id).mode.soft:
+                return None
+            return db_session.get(Worker, worker_id)
     worker = await asyncio.to_thread(read_worker)
     if not worker or not _worker_can_enter(worker, "traffic") or worker.soft_access or is_owner(worker.tg_id):
         return await c.answer("Обнови карточку траффера и проверь доступ.", show_alert=True)
@@ -42068,7 +42082,7 @@ async def _queue_hub_daily_summary(worker, category, local_time):
     if "total_earned_cents" in today:
         lines.append(f"Начислено сегодня · {approx}{_hub_money(today['total_earned_cents'])}"
                      + (" · по цене заказчика" if is_owner(worker.tg_id) else ""))
-    if _worker_can_enter(worker, "soft"):
+    if _worker_can_enter(worker, "soft") and (await asyncio.to_thread(_platform.for_user, worker.tg_id)).mode.soft:
         soft = await _fetch_soft_member_summary(worker.tg_id)
         if soft:
             lines.append(f"Заказов TikTok в работе · {soft.get('active_orders', 0)}")

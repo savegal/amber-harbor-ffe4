@@ -70,8 +70,6 @@ def personal_links(text):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines or len(text) > 3000:
         raise ValueError("Пришли ссылки одним сообщением до 3000 символов.")
-    if len(lines) > 21:
-        raise ValueError("Оставь основную ссылку и до 20 дополнительных кнопок.")
     url = personal_url(lines[0])
     if not url or "|" in lines[0]:
         raise ValueError("В первой строке нужна ссылка HTTPS, t.me или @имя.")
@@ -92,6 +90,12 @@ def personal_links(text):
         if address == url or any(item["url"] == address for item in extras):
             raise ValueError(f"Строка {index} · эта ссылка уже указана.")
         extras.append({"label": label, "url": address, "where": where})
+    # Leave room for the built-in URL and action buttons on each Telegram keyboard.
+    destinations = {item["where"] for item in extras} | {"старт", "финал"}
+    for where in destinations:
+        slots = {where, "оба"} if where in {"старт", "финал"} else {where}
+        if sum(item["where"] in slots for item in extras) > 98:
+            raise ValueError("Слишком много кнопок на одном экране. Распредели их по этапам.")
     return url, extras
 
 
@@ -747,7 +751,7 @@ def register(dp, is_owner):
         await c.answer()
         await c.message.answer(
             "<b>⧉ Мои ссылки</b>\n\nПервая строка — основная ссылка. Можно отправить только её. "
-            "Каждая следующая строка добавит кнопку, всего до 20 дополнительных.\n\n"
+            "Каждая следующая строка добавит кнопку.\n\n"
             "<code>https://t.me/channel\nНовости | @news_channel | старт\nЧат | t.me/chat_name | финал</code>"
             "\n\nМесто кнопки · старт, финал, оба или номер этапа. По умолчанию — старт и финал. "
             "Порядок строк задаёт порядок кнопок. После подтверждения весь список заменится для новых посетителей.",

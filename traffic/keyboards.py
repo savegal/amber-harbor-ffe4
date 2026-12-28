@@ -557,10 +557,10 @@ def kb_select_offers(
 def kb_approval(tg_id: int, *, show_soft: bool = True, origin: str = "", rejected: bool = False) -> InlineKeyboardMarkup:
     suffix = f"{tg_id}{origin}:e:{'r' if rejected else 'p'}"
     b = InlineKeyboardBuilder()
-    b.button(text="◈ Только боты-воронки", callback_data=f"approve_funnel:{suffix}", style="primary")
-    b.button(text="▣ Офферы и заработок", callback_data=f"approve:{suffix}")
     if show_soft:
-        b.button(text="▣ Офферы и заработок + TikTok Soft", callback_data=f"approve_soft:{suffix}")
+        b.button(text="◇ Полный доступ · TikTok + офферы", callback_data=f"approve_soft:{suffix}")
+    b.button(text="▣ Офферы и заработок", callback_data=f"approve:{suffix}")
+    b.button(text="◈ Только боты-воронки", callback_data=f"approve_funnel:{suffix}", style="primary")
     if origin:
         b.button(text="₽ Офферы с личной ставкой", callback_data=f"approve_rate:{suffix}")
     if not rejected:

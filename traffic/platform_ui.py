@@ -53,12 +53,14 @@ def _summary(mode):
     return "\n".join(lines)
 
 
-def _back(scope):
-    return [("‹ Назад", f"pa:view:{scope}")]
+def _back(scope, suffix=""):
+    return [("‹ Назад", f"pa:view:{scope}{suffix}")]
 
 
 def _apply(s, data, scope, op, value):
     key = scope[1:]
+    if scope != "all" and op == "toggle" and value != "broadcast":
+        raise ValueError("Выбери тип доступа в карточке траффера.")
     if op in {"preset", "toggle", "limit", "sources"}:
         mode = access.change(access.mode_for(data, scope), op, value)
         access.set_mode(data, scope, mode)
@@ -73,7 +75,7 @@ def modify(actor, scope, op, value, revision, *, commit=False):
     if actor.id not in CFG.ADMIN_IDS:
         raise ValueError("Доступ владельца.")
     with session() as s, s.begin():
-        change_soft = scope.startswith("u") and (op == "preset" or op == "toggle" and value == "soft")
+        change_soft = scope.startswith("u") and op == "preset"
         if commit:
             begin_sqlite_immediate(s)
             # Approval acquires locks in the same order.
@@ -90,7 +92,11 @@ def modify(actor, scope, op, value, revision, *, commit=False):
         name = _scope(s, data, scope)
         result = _apply(s, data, scope, op, value)
         if not commit:
-            note = "Доступ к кабинету TikTok также изменится." if change_soft else "Личные допуски TikTok сохранятся."
+            if change_soft:
+                return (f"<b>Изменить тип доступа?</b>\n{escape(name)}\n\n{result}\n\n"
+                        "Новый тип заменит личные настройки разделов и воронок. Подключённые боты, "
+                        "статистика, баланс и подписка сохранятся. Права обновятся при следующем действии.")
+            note = "Личные допуски TikTok сохранятся."
             return (f"<b>Применить изменения?</b>\n{escape(name)}\n\n{result}\n\n{note} "
                     "Лимит действует на новые подключения. Настройки отключённых ботов сохранятся.")
         if change_soft:
@@ -104,7 +110,7 @@ def modify(actor, scope, op, value, revision, *, commit=False):
         return scope
 
 
-def view(scope="all", section="view", page=0):
+def view(scope="all", section="view", page=0, *, suffix=""):
     with session() as s:
         data = access.load(s)
         name = _scope(s, data, scope)
@@ -114,7 +120,12 @@ def view(scope="all", section="view", page=0):
         rows = []
 
         def ask(op, value):
-            return f"pa:ask:{scope}:{op}:{value}:{rev}"
+            return f"pa:ask:{scope}:{op}:{value}:{rev}{suffix}"
+
+        worker = s.get(Worker, int(key)) if scope != "all" else None
+        if worker and (not worker.is_approved or worker.is_blocked):
+            return (f"<b>◈ Тип доступа</b>\n{escape(name)}\n\nСначала одобри заявку или сними блокировку.",
+                    keyboard([("‹ К карточке", f"adm_w:{key}{suffix}")]))
 
         text += _summary(mode)
         if section == "sources":
@@ -126,7 +137,7 @@ def view(scope="all", section="view", page=0):
                 ("both", "Свои и из офферов", mode.own and mode.links),
                 ("offers", "Только из офферов", mode.offer_only)):
                 rows.append([(("✓ " if active else "") + label, ask("sources", key_name))])
-            return text, keyboard(*rows, _back(scope))
+            return text, keyboard(*rows, _back(scope, suffix))
         if section == "personal" and scope == "all":
             ids = sorted(int(uid) for uid in data["personal"])
             page = min(page, max(0, (len(ids) - 1) // 8))
@@ -137,50 +148,60 @@ def view(scope="all", section="view", page=0):
                          if 0 <= i*8 < len(ids)])
             return text, keyboard(*rows, [("Трафферы", "adm_workers")], _back(scope))
         if section == "options":
-            text += "\n\n<b>Разделы</b> · выберите, что изменить."
-            for names in (("funnels", "offers"), ("soft",), ("replies", "transitions"),
-                          ("broadcast",)):
+            text += "\n\n<b>Настройки воронок</b>" if worker else "\n\n<b>Разделы</b> · выберите, что изменить."
+            flags = [("broadcast",)] if worker else [
+                ("funnels", "offers"), ("soft",), ("replies", "transitions"), ("broadcast",)]
+            for names in flags:
                 rows.append([(("✓ " if getattr(mode, flag) else "– ") + access.LABELS[flag], ask("toggle", flag))
                              for flag in names])
-            rows.append([(f"Лимит · {mode.limit or '∞'}", f"pa:limit:{scope}")])
-            return text, keyboard(*rows, _back(scope))
+            if worker:
+                rows.append([("Ссылки в воронке", f"pa:sources:{scope}{suffix}")])
+                if key in data["personal"]:
+                    rows.append([("Вернуть общие настройки", ask("reset", 0))])
+            rows.append([(f"Лимит · {mode.limit or '∞'}", f"pa:limit:{scope}{suffix}")])
+            return text, keyboard(*rows, _back(scope, suffix))
         if section == "limit":
             return text + "\n\nЛимит подключённых ботов. Существующие боты сохранятся.", keyboard(
                 [(str(i), ask("limit", i)) for i in (1, 2, 3, 5, 10)],
-                [("Без лимита", ask("limit", 0)), ("Своё число", f"pa:input:{scope}:limit:{rev}")], _back(scope))
+                [("Без лимита", ask("limit", 0)), ("Своё число", f"pa:input:{scope}:limit:{rev}{suffix}")], _back(scope, suffix))
 
-        if scope == "all":
-            text += ("\n\nНастройки действуют для всех без личных исключений. "
-                     "При одобрении выбери доступ. Если он отличается от общего, бот сохранит его как личный.")
+        if worker:
+            active = access.worker_type(mode, worker)
+            current = access.worker_title(mode, worker)
+            source = "личный" if key in data["personal"] else "общий"
+            text = (f"<b>◈ Тип доступа</b>\n{escape(name)}\n\n"
+                    f"Сейчас · <b>{current}</b> ({source})\n\n"
+                    "<b>Полный доступ</b> · TikTok и весь раздел заработка, включая воронки.\n"
+                    "<b>Офферы и заработок</b> · те же инструменты без TikTok.\n"
+                    "<b>Только боты-воронки</b> · бесплатно, до 2 ботов, свои ссылки и рассылки.")
+            if active and mode != access.PRESETS[active][1]:
+                text += "\n\nСейчас действуют отдельные настройки. Перед заменой проверь итоговые права."
         else:
-            text += "\n\nИсточник · " + ("личное исключение" if key in data["personal"] else "общие настройки")
-            text += "\nЛичное исключение сохраняет весь выбранный набор прав до сброса."
-        def preset(slug):
-            label, item = access.PRESETS[slug]
-            return ("✓ " + label if mode == item else label, ask("preset", slug))
-        rows.extend([[preset("funnel")], [preset("offers"), preset("combo")],
-                     [preset("partner"), preset("soft")], [preset("full")],
-                     [("≋ Разделы и лимиты", f"pa:options:{scope}")]])
-        rows.append([("Ссылки в воронке", f"pa:sources:{scope}")])
-        if scope == "all":
-            rows.extend([[("▤ Активность платформы", "pa:metrics:all")],
+            active = next((slug for slug, (_, item) in access.PRESETS.items() if mode == item), None)
+            text += ("\n\nОбщий режим действует для всех без личных исключений. "
+                     "Если при одобрении доступ отличается от общего, бот сохранит его как личный.")
+        for slug, (label, _) in access.PRESETS.items():
+            rows.append([(("✓ " if slug == active else "") + label, ask("type", slug))])
+        if worker:
+            rows.append([("⚙ Настройки воронок", f"pa:options:{scope}{suffix}")])
+            rows.append([("‹ К карточке", f"adm_w:{key}{suffix}")])
+        else:
+            rows.extend([[("≋ Разделы и лимиты", "pa:options:all")],
+                         [("Ссылки в воронке", "pa:sources:all")],
+                         [("▤ Активность платформы", "pa:metrics:all")],
                          [(f"Личные исключения · {len(data['personal'])}", "pa:personal:all")],
                          [("Трафферы", "adm_workers"), ("‹ Настройки", "hub:owner:settings")]])
-        else:
-            if key in data["personal"]:
-                rows.append([("Вернуть унаследованные права", ask("reset", 0))])
-            rows.append([("‹ Доступы и лимиты", f"adm_wr:{key}"), ("Режим платформы", "pa:view:all")])
         return text, keyboard(*rows)
 
 
 def register(dp, is_owner):
-    async def panel(event, scope, section="view", page=0, note=""):
+    async def panel(event, scope, section="view", page=0, note="", *, suffix=""):
         if section == "metrics" and scope == "all":
             from funnel_metrics import owner_summary
             text = await asyncio.to_thread(owner_summary)
             markup = keyboard([("↻ Обновить", "pa:metrics:all")], _back(scope))
         else:
-            text, markup = await asyncio.to_thread(view, scope, section, page)
+            text, markup = await asyncio.to_thread(view, scope, section, page, suffix=suffix)
         with session() as s:
             worker = s.scalar(select(Worker).where(Worker.tg_id == event.from_user.id))
         if hasattr(event, "data"):
@@ -195,7 +216,9 @@ def register(dp, is_owner):
         with session() as s:
             owner = s.scalar(select(Worker).where(Worker.tg_id == c.from_user.id))
         try:
-            _, section, scope, *args = c.data.split(":")
+            origin = re.search(r":(?:pg|team):[0-9]{1,7}$", c.data)
+            suffix = origin.group() if origin else ""
+            _, section, scope, *args = c.data.removesuffix(suffix).split(":")
             if section == "save":
                 saved = await state.get_data()
                 if not saved.get("platform_edit") or saved.get("platform_nonce") != scope:
@@ -210,23 +233,26 @@ def register(dp, is_owner):
                     raise ValueError("Откройте настройки заново.")
                 prompt = "Введите лимит от 1 до 100."
                 await state.set_state(PlatformInput.waiting)
-                await state.set_data({"platform_input": [scope, op, rev]})
+                await state.set_data({"platform_input": [scope, op, rev], "suffix": suffix})
                 await c.answer()
-                return await edit_panel(c.bot, owner, prompt, keyboard(_back(scope)), message=c.message)
+                return await edit_panel(c.bot, owner, prompt, keyboard(_back(scope, suffix)), message=c.message)
             if section in {"ask", "apply"}:
                 op, value, rev = args
-                result = await asyncio.to_thread(modify, c.from_user, scope, op, value, rev, commit=section == "apply")
+                if op == "preset":
+                    raise ValueError("Состав доступа изменился. Открой карточку заново.")
+                operation = "preset" if op == "type" else op
+                result = await asyncio.to_thread(modify, c.from_user, scope, operation, value, rev, commit=section == "apply")
                 if section == "ask":
                     await c.answer()
                     return await edit_panel(c.bot, owner, rich_article(result), keyboard(
-                        [("✓ Применить", f"pa:apply:{scope}:{op}:{value}:{rev}", "success")], _back(scope)),
+                        [("✓ Применить", f"pa:apply:{scope}:{op}:{value}:{rev}{suffix}", "success")], _back(scope, suffix)),
                         message=c.message, parse_mode="HTML")
                 section = {"toggle": "options", "limit": "options", "sources": "sources"}.get(op, "view")
                 scope, args = result, []
                 await c.answer("Настройки сохранены.")
             else:
                 await c.answer()
-            await panel(c, scope, section, int(args[0]) if args else 0)
+            await panel(c, scope, section, int(args[0]) if args else 0, suffix=suffix)
         except (ValueError, KeyError, IndexError) as exc:
             await c.answer(str(exc)[:170] or "Откройте настройки заново.", show_alert=True)
 
@@ -238,15 +264,16 @@ def register(dp, is_owner):
         if "platform_input" not in context:
             return await m.answer("Подтвердите изменения кнопкой или вернитесь назад.")
         scope, op, rev = context["platform_input"]
+        suffix = context.get("suffix", "")
         if op == "limit" and (m.text or "").strip() == "0":
-            return await m.answer("Введите число от 1 до 100. Для снятия лимита выберите «Без лимита».", reply_markup=keyboard(_back(scope)))
+            return await m.answer("Введите число от 1 до 100. Для снятия лимита выберите «Без лимита».", reply_markup=keyboard(_back(scope, suffix)))
         edit = [scope, op, (m.text or "").strip(), rev]
         try:
             text = await asyncio.to_thread(modify, m.from_user, *edit)
         except (ValueError, KeyError) as exc:
-            return await m.answer(str(exc), reply_markup=keyboard(_back(scope)))
+            return await m.answer(str(exc), reply_markup=keyboard(_back(scope, suffix)))
         nonce = secrets.token_hex(6)
         await state.set_data({"platform_edit": edit, "platform_nonce": nonce})
         await m.answer(text, parse_mode="HTML", reply_markup=keyboard(
-            [("✓ Применить", f"pa:save:{nonce}", "success")], _back(scope)))
+            [("✓ Применить", f"pa:save:{nonce}{suffix}", "success")], _back(scope, suffix)))
 

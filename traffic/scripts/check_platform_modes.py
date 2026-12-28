@@ -57,6 +57,8 @@ def check_upgrade():
     assert not access.resolve(settings, 42).mode.offers
     assert not access.resolve(settings, 43).can_open_offer(99)
     assert access.resolve(settings, 43).can_open_offer(100)
+    _, extras = hub.personal_links("\n".join(f"@channel_{i}" for i in range(25)))
+    assert len(extras) == 24
 
 
 def seed():
@@ -95,14 +97,16 @@ async def check_ui():
         responses.clear()
         await app.dp.feed_update(app.bot, Update.model_validate({"update_id": serial, **body}))
         assert responses, (data, text)
-        return responses[-1]
+        # Some handlers acknowledge the callback after rendering the keyboard.
+        return next((item for item in reversed(responses) if item != ("", [])), responses[-1])
 
     with (patch.object(app, "edit_panel", panel), patch.object(hub, "edit_panel", panel),
           patch.object(ui, "edit_panel", panel), patch.object(app.bot.session, "make_request", api),
           patch.object(app, "_leave_hub_soft", AsyncMock()), patch.object(app, "_get_bot_username", AsyncMock(return_value="hub_bot")),
-          patch.object(app, "_main_menu_photo_file_id", return_value=None)):
+          patch.object(app, "_main_menu_photo_file_id", return_value=None),
+          patch.object(app, "_fetch_soft_member_summary", AsyncMock(return_value=None))):
         _, keys = await event(9000, data="pa:view:all")
-        target = next(k for k in keys if ":preset:funnel:" in k)
+        target = next(k for k in keys if ":type:funnel:" in k)
         _, keys = await event(9000, data=target)
         apply = keys[0]
         assert access.for_user(USER) == access.DEFAULT
@@ -152,29 +156,70 @@ async def check_ui():
         assert "устарело" in text
         assert URL in hub.worker_card(USER, "home")[1]
         assert "Мой канал" in admin_action(BOT, 1, USER, ["preview", "intro"]).text
-        update("all", "preset", "offers")
-        _, keys = await event(USER, data="hub:main")
-        assert "hub:traffic" in keys and "fb:home" not in keys and "hub:soft" not in keys
-        for route in ("fb:home", "transition:menu:traffic", "hub:workspace", "wc:home", "pl:wallet", "ar:home"):
-            assert access.DENIED in (await event(USER, data=route))[0]
-        _, help_buttons = await event(USER, text="/help")
-        assert "help:links" in help_buttons and not any(
-            k.startswith(("ar:", "help:transition", "help:tiktok")) for k in help_buttons)
-        for route in ("help:transition", "help:tiktok"):
-            assert access.DENIED in (await event(USER, data=route))[0]
-        update("all", "preset", "soft")
-        with patch.object(app, "_soft_section_enabled", return_value=True):
-            _, keys = await event(USER, data="hub:main")
-            assert "hub:soft" in keys and "hub:traffic" not in keys and "fb:home" not in keys, keys
-            assert access.DENIED in (await event(USER, data="offers"))[0]
-        update("all", "preset", "funnel")
+        # One existing worker can move between all three types without reapproval.
+        _, keys = await event(OWNER.id, data=f"adm_w:{wid}:pg:7")
+        picker = f"pa:view:u{wid}:pg:7"
+        assert picker in keys, (keys, responses)
+        _, keys = await event(OWNER.id, data=picker)
+        with db.session() as s, s.begin():
+            history_ids = []
+            for category, content in (("soft_access:1:1", "Soft"), ("access_approved", "Доступ к TikTok"),
+                                      ("daily:1", "Заказов TikTok в работе · 1"), ("payment_paid:1", "Выплата")):
+                row = db.WorkerNotification(worker_id=wid, tg_id=USER, text=content, status="sent", category=category)
+                s.add(row)
+                s.flush()
+                history_ids.append(row.id)
+        for name in ("full", "offers", "funnel", "full", "funnel"):
+            choices = [k for k in keys if ":type:" in k]
+            assert [k.split(":")[4] for k in choices] == ["full", "offers", "funnel"], choices
+            assert f"adm_w:{wid}:pg:7" in keys
+            before = access.for_user(USER)
+            target = next(k for k in choices if f":type:{name}:" in k)
+            _, confirm_keys = await event(OWNER.id, data=target)
+            assert confirm_keys[1] == picker and access.for_user(USER) == before
+            confirm = confirm_keys[0]
+            assert access.DENIED in (await event(USER, data=confirm))[0]
+            assert access.for_user(USER) == before
+            _, keys = await event(OWNER.id, data=confirm)
+            mode = access.for_user(USER).mode
+            assert mode == access.PRESETS[name][1] and mode.funnels and mode.own and mode.broadcast
+            assert mode.limit == (2 if name == "funnel" else 0)
+            assert mode.offers == mode.links == mode.replies == mode.transitions == (name != "funnel")
+            assert mode.soft == (name == "full")
+            assert access.for_user(USER + 1).mode == access.PRESETS["funnel"][1]
+            assert "изменились" in (await event(OWNER.id, data=confirm))[0]
+            with db.session() as s:
+                w = s.get(db.Worker, wid)
+                assert w.is_approved and w.soft_access == mode.soft
+                assert s.get(Funnel, wid).config[access.DESTINATION] == URL
+            for index, notice_id in enumerate(history_ids):
+                visible = app._traffic_notices(USER, notice_id=notice_id)
+                assert bool(visible) == (mode.soft or index == 3 and mode.offers), (name, visible)
+            assert BOT in desired_bots()
+            _, home = await event(USER, data="hub:main")
+            assert ("hub:traffic" in home) == mode.offers, home
+            assert ("hub:soft" in home) == mode.soft, home
+            if mode.offers:
+                _, tools = await event(USER, data="hub:traffic")
+                assert {"fb:home", "my_stats", "hub:funds"} <= set(tools), tools
+            else:
+                assert "fb:home" in home
+                assert access.DENIED in (await event(USER, data="hub:traffic"))[0]
+            if not mode.soft:
+                for route in ("wc:home", "pl:wallet", "hub:n:soft:0", "hub:soft", "help:tiktok"):
+                    assert access.DENIED in (await event(USER, data=route))[0]
+                assert access.DENIED in (await event(USER, text="/tiktok"))[0]
+            if name == "offers":
+                _, help_buttons = await event(USER, text="/help")
+                assert "help:links" in help_buttons and "help:tiktok" not in help_buttons
+        update(f"u{wid}", "reset", 0)
         assert URL in hub.worker_card(USER, "home")[1]
         print("PASS: actual owner and worker dispatcher, stale controls, restricted routes and URL confirmation")
         _, keys = await event(OWNER.id, data="pa:view:all")
         assert not any(k.startswith(("pa:groups", "pa:invite")) for k in keys)
         assert "Активность" in (await event(OWNER.id, data="pa:metrics:all"))[0]
         update("all", "preset", "full")
-        for i, (slug, mode) in enumerate((("approve_funnel", "funnel"), ("approve", "offers"), ("approve_soft", "combo"))):
+        for i, (slug, mode) in enumerate((("approve_funnel", "funnel"), ("approve", "offers"), ("approve_soft", "full"))):
             uid = USER + 10 + i
             with patch.object(app, "_schedule_admin_notification_delivery"):
                 await event(uid, text="/start")
@@ -189,7 +234,7 @@ async def check_ui():
             with patch.object(app.bot, "send_message", AsyncMock()) as send, patch.object(app, "_soft_section_enabled", return_value=True):
                 assert notice and await app._deliver_admin_notification(notice)
                 buttons = routes(send.await_args.kwargs["reply_markup"])
-                assert buttons == [f"{action}:{uid}:e:p" for action in ("approve_funnel", "approve", "approve_soft", "reject")]
+                assert buttons == [f"{action}:{uid}:e:p" for action in ("approve_soft", "approve", "approve_funnel", "reject")]
             approve = f"{slug}:{uid}:e:p"
             await event(USER, data=approve)
             with db.session() as s:
@@ -199,15 +244,15 @@ async def check_ui():
                 await event(OWNER.id, data=approve)
                 assert first.await_count == 1, responses
                 initial = routes(first.await_args.args[4])
-                assert ("fb:home" in initial) == (mode == "funnel"), initial
-                assert ("hub:traffic" in initial) == (mode != "funnel"), initial
-                assert ("hub:soft" in initial) == (mode == "combo"), initial
+                assert "fb:home" in initial, initial
+                assert ("hub:funds" in initial) == (mode != "funnel"), initial
+                assert ("hub:soft" in initial) == (mode == "full"), initial
                 await event(OWNER.id, data=f"approve_soft:{uid}:e:p")
                 assert first.await_count == 1
             assert access.for_user(uid).mode == access.PRESETS[mode][1]
             with db.session() as s:
                 w = s.get(db.Worker, pending.id)
-                assert w.is_approved and w.soft_access == (mode == "combo")
+                assert w.is_approved and w.soft_access == (mode == "full")
         update("all", "preset", "funnel")
         print("PASS: three explicit approval paths, correct first menu, stale approvals and owner-only controls")
 
@@ -256,6 +301,8 @@ def check_external(wid):
     assert due_reminders(BOT, 1)[0][1] is None
     assert reminder_link_current(BOT, 1, None, guest)
     update("all", "preset", "offers")
+    assert reminder_link_current(BOT, 1, None, guest)
+    update("all", "toggle", "funnels")
     assert not reminder_link_current(BOT, 1, None, guest)
     update("all", "preset", "funnel")
     stage = viewer_action(BOT, 1, guest, 3, "next:0")
@@ -395,9 +442,17 @@ def check_scopes(wid, other_id, oid):
     assert save_identity(USER, BOT + 3, "no_more", "encrypted", 0, add=True)
     update(key, "limit", "1")
     assert BOT + 2 in desired_bots()
-    update(key, "preset", "soft")
-    assert BOT not in desired_bots() and admin_action(BOT, 1, USER, ["home"]).alert
+    try:
+        update(key, "preset", "soft")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Removed access type accepted")
     update(key, "reset", 0)
+    update("all", "preset", "offers")
+    update("all", "toggle", "funnels")
+    assert BOT not in desired_bots() and admin_action(BOT, 1, USER, ["home"]).alert
+    update("all", "preset", "funnel")
     assert BOT in desired_bots() and access.for_user(USER).mode.limit == 2
     with db.session() as s, s.begin():
         offer = s.get(db.Offer, oid)

@@ -150,11 +150,24 @@ def traffic_notice_category(category: str) -> str | None:
 
 def traffic_notices(tg_id: int, page: int = 0, *, notice_id: int | None = None,
                     offset: int | None = None, through_id: int | None = None) -> list[dict]:
+    from platform_access import for_user_tx
+
     with session() as db_session:
+        rights = for_user_tx(db_session, tg_id)
+        if rights.compact:
+            return []
         query = select(WorkerNotification).where(
             WorkerNotification.tg_id == tg_id, WorkerNotification.status != "superseded",
             WorkerNotification.category != "hub_home_fallback",
         )
+        if not rights.mode.soft:
+            # Restrict before pagination, including direct links to a single old notice.
+            category = WorkerNotification.category
+            query = query.where(
+                ~category.startswith("soft_", autoescape=True),
+                ~((category.in_(("access_approved", "access_unblocked")) | category.startswith("daily:"))
+                  & (WorkerNotification.text.contains("TikTok") | WorkerNotification.text.contains("Proxima Soft"))),
+            )
         if not HUB_FEATURES.lead_notifier_ui:
             query = query.where(~WorkerNotification.category.like("lead_notifier_mode:%"),
                                 ~WorkerNotification.category.like("notifier_bot_changed:%"))

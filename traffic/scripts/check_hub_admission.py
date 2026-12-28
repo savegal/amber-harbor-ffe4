@@ -126,7 +126,7 @@ def main() -> int:
         # Approval keyboard & handlers
         kb_btns = _buttons(keyboards.kb_approval(5001))
         assert ("▣ Офферы и заработок", "approve:5001:e:p") in kb_btns
-        assert ("▣ Офферы и заработок + TikTok Soft", "approve_soft:5001:e:p") in kb_btns
+        assert ("◇ Полный доступ · TikTok + офферы", "approve_soft:5001:e:p") in kb_btns
         assert ("◈ Только боты-воронки", "approve_funnel:5001:e:p") in kb_btns
 
         with db.session() as s, s.begin():
@@ -314,6 +314,9 @@ def main() -> int:
                 assert "Кабинет Alpha" in card_text
                 cbs = _buttons(card_kb)
                 assert ("⚙ Доступы и лимиты", f"adm_wr:{w2_id}") in cbs
+                assert ("◈ Тип доступа", f"pa:view:u{w2_id}") in cbs
+                assert "Тип доступа: *Полный доступ*" in card_text
+                assert "Тип доступа" in card_panel.rich_html
                 assert any(cb == f"adm_soft_profile:{w2_id}" for _t, cb in cbs)
                 access_request = SimpleNamespace(
                     data=f"adm_wr:{w2_id}:pg:7", from_user=owner_user,
@@ -321,6 +324,7 @@ def main() -> int:
                 )
                 await app.adm_worker_access(access_request)
                 buttons = _buttons(ep.await_args.args[3])
+                assert ("◈ Тип доступа", f"pa:view:u{w2_id}:pg:7") in buttons
                 revoke_data = next(cb for _, cb in buttons if cb.startswith(f"adm_soft_toggle:{w2_id}:0:"))
                 assert ("◈ Подписка и лимиты заказов", f"adm_soft_controls:{w2_id}:pg:7") in buttons
                 assert ("≋ Лимит ссылок", f"adm_link_perm_edit:{w2_id}:ar:pg:7") in buttons

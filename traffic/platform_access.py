@@ -31,17 +31,40 @@ class Mode:
 
     @property
     def compact(self):
-        return not (self.offers and self.soft and self.funnels and self.replies and self.transitions)
+        return not (self.offers and self.funnels and self.replies and self.transitions)
 
 
+# The two earnings plans share the entire Traffic workspace.
 PRESETS = {
-    "full": ("Полная панель", Mode(own=True, limit=2)),
-    "combo": ("Офферы + TikTok", Mode(True, True, False, False, False, False, False, False)),
-    "funnel": ("Только воронки", Mode(False, False, True, False, False, True, False, True, 2)),
-    "partner": ("Воронки + офферы", Mode(soft=False, replies=False, transitions=False, own=True, broadcast=True, limit=2)),
-    "offers": ("Только офферы", Mode(True, False, False, False, False, False, False, False)),
-    "soft": ("Только TikTok", Mode(False, True, False, False, False, False, False, False)),
+    "full": ("Полный доступ", Mode(own=True)),
+    "offers": ("Офферы и заработок", Mode(soft=False, own=True)),
+    "funnel": ("Только боты-воронки", Mode(
+        offers=False, soft=False, replies=False, transitions=False, own=True, links=False, limit=2,
+    )),
 }
+
+
+def worker_type(mode, worker):
+    """Classify actual section access, including the independent legacy Soft grant."""
+    if not worker or not worker.is_approved or worker.is_blocked:
+        return None
+    soft = mode.soft and worker.soft_access
+    if mode.offers and mode.funnels and mode.transitions and mode.replies:
+        return "full" if soft else "offers"
+    if mode.funnels and not (mode.offers or soft or mode.transitions or mode.replies):
+        return "funnel"
+    return None
+
+
+def worker_title(mode, worker):
+    if worker.is_blocked:
+        return "Заблокирован"
+    if not worker.is_approved:
+        return "Ждёт одобрения"
+    key = worker_type(mode, worker)
+    return PRESETS[key][0] if key else "Индивидуальные настройки"
+
+
 LABELS = {
     "funnels": "Боты-воронки", "offers": "Офферы и доход", "soft": "TikTok · Proxima Soft",
     "replies": "Автоответчик", "transitions": "Переходники", "own": "Своя ссылка",
@@ -210,6 +233,8 @@ def mode_for(data, scope):
 
 def change(mode, operation, value):
     if operation == "preset":
+        if value not in PRESETS:
+            raise ValueError("Откройте выбор доступа заново.")
         return PRESETS[value][1]
     if operation == "sources":
         if value not in {"free", "both", "offers"}:
@@ -247,7 +272,8 @@ def callback_allowed(route, access):
     if route in {"menu", "hub:main", "hub:main:notice", "profile", "hub:profile", "hub:back",
                  "hub:help", "hub:guide", "hub:personal"}:
         return True
-    if route.startswith(("wc:", "hub:soft", "help:tiktok")):
+    if route.startswith(("wc:", "hub:soft", "help:tiktok", "hub:start:soft", "hub:n:soft", "hub:n:read:soft",
+                         "hub:n:mix", "hub:n:toggle:orders", "hub:n:toggle:subscription")):
         return mode.soft
     if route.startswith("fb:"):
         offer = re.match(r"fb:(?:links|target|choose|breakoffer):(\d+)(?:$|:)", route)
