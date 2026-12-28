@@ -12381,6 +12381,7 @@ async def on_start(m: Message, state: FSMContext):
         if not CFG.ADMIN_IDS:
             return await m.answer("Анкета временно недоступна.")
         return await _open_traffic_inquiry(m, state, m.from_user.id)
+    auto_token = None
     try:
         from db import async_get_or_create_worker
         w = await async_get_or_create_worker(m.from_user.id, m.from_user.username, m.from_user.full_name)
@@ -12409,6 +12410,15 @@ async def on_start(m: Message, state: FSMContext):
         if w.is_blocked:
             return await m.answer(ACCESS_DENIED)
         
+        if (not w.is_approved and getattr(getattr(m, "chat", None), "type", None) == "private"
+                and not getattr(m.from_user, "is_bot", False)):
+            w, granted = await asyncio.to_thread(_platform.auto_admit, w.id, m.from_user.id)
+            if not w:
+                return await m.answer(ACCESS_DENIED)
+            if granted is not None:
+                # The middleware read the previous rights before the first /start.
+                auto_token = _platform.current.set(granted)
+
         if not w.is_approved:
             # КРИТИЧНО: Отправляем уведомление администраторам о новом запросе доступа
             # Логируем для отладки проблем с доставкой
@@ -12502,6 +12512,9 @@ async def on_start(m: Message, state: FSMContext):
             await m.answer("× Не удалось открыть бот. Попробуй позже или нажми /start ещё раз.")
         except Exception:
             pass  # Если не вдалося отправить - просто логируем
+    finally:
+        if auto_token is not None:
+            _platform.current.reset(auto_token)
 
 
 _platform_ui.register(dp, lambda tg_id: is_owner(tg_id))
@@ -20805,6 +20818,7 @@ async def _hub_owner_view(group: str, uid: int) -> tuple[str, InlineKeyboardMark
         [("▣ Офферы", "hub:owner:offers"), ("◎ Пользователи", "hub:owner:people")],
         [("₽ Финансы", "hub:owner:finance"), ("▤ Аналитика", "hub:owner:analytics")],
         [("▸ Рассылки", "adm_broadcast"), ("⚙ Настройки", "hub:owner:settings")],
+        [(await asyncio.to_thread(_platform_ui.auto_button), "pa:auto:all")],
         [("◈ Режим платформы", "pa:view:all")],
         [("✓ Состояние системы", "hub:owner:system")],
         [("↻ Обновить", "hub:owner"), ("⌂ Главная", "hub:main")],

@@ -52,6 +52,11 @@ def check_upgrade():
     old = {"rev": 1, "members": {"42": "9"}, "groups": {"9": {
         "mode": {"offers": False, "soft": False}, "offers": [99], "token": "discard-me"}}}
     settings = access.decode(json.dumps(old))
+    assert access.auto_mode(settings) == "off"
+    assert access.auto_mode({"auto": "typo"}) == "off"
+    with patch.dict(os.environ, PROXIMA_HUB_TRAFFIC_ONLY="1"):
+        assert access.auto_mode({"auto": "full"}) == "off"
+        assert "full" not in access.auto_choices()
     assert not {"groups", "members", "catalog"}.intersection(settings)
     assert "discard-me" not in json.dumps(settings)
     assert not access.resolve(settings, 42).mode.offers
@@ -78,7 +83,7 @@ async def check_ui():
     responses = []
 
     async def panel(bot, worker, text, markup, **kwargs):
-        assert worker.tg_id in {USER, OWNER.id}
+        assert worker.tg_id in {USER, OWNER.id} or 9200 <= worker.tg_id < 9210
         responses.append((str(text), routes(markup)))
 
     async def api(bot, method, timeout=None):
@@ -255,6 +260,85 @@ async def check_ui():
                 assert w.is_approved and w.soft_access == (mode == "full")
         update("all", "preset", "funnel")
         print("PASS: three explicit approval paths, correct first menu, stale approvals and owner-only controls")
+
+        update("all", "preset", "full")
+        with patch("hub_bridge.fetch_soft_owner_summary", AsyncMock(return_value=None)):
+            _, keys = await event(OWNER.id, text="/admin")
+            assert "pa:auto:all" in keys, keys
+        assert "выкл." in ui.auto_button()
+        with db.session() as s, s.begin():
+            s.add_all([db.Worker(tg_id=9204, is_blocked=True, is_approved=False),
+                       db.Worker(tg_id=9205, rejected_at=datetime.now(timezone.utc), is_approved=False)])
+        with patch.object(app, "_schedule_admin_notification_delivery") as scheduled:
+            await event(9206, text="/start")
+            scheduled.assert_called_once()
+        for i, slug in enumerate(("funnel", "offers", "full", "off")):
+            uid = 9200 + i
+            _, keys = await event(OWNER.id, data="pa:auto:all")
+            target = next(key for key in keys if f":auto:{slug}:" in key)
+            _, keys = await event(OWNER.id, data=target)
+            confirm = keys[0]
+            assert keys[1] == "pa:auto:all"
+            await event(USER, data=confirm)
+            with db.session() as s:
+                assert access.auto_mode(access.load(s)) != slug
+            if slug == "off":
+                # A registration between preview and confirmation must not prevent closing.
+                await event(9207, text="/start")
+            await event(OWNER.id, data=confirm)
+            assert "изменились" in (await event(OWNER.id, data=confirm))[0]
+            with db.session() as s:
+                assert access.auto_mode(access.load(s)) == slug
+            with patch.object(app, "_schedule_admin_notification_delivery") as scheduled:
+                text, menu = await event(uid, text="/start")
+                if slug == "off":
+                    scheduled.assert_called_once()
+                    assert text == app.PENDING
+                else:
+                    scheduled.assert_not_called()
+            with db.session() as s:
+                worker = s.scalar(select(db.Worker).where(db.Worker.tg_id == uid))
+                assert worker and worker.is_approved == (slug != "off")
+                assert bool(worker.approved_at) == worker.is_approved
+                if slug == "off":
+                    break
+                assert worker.soft_access == (slug == "full")
+                assert not s.scalar(select(db.AdminNotification.id).where(
+                    db.AdminNotification.category.like(f"worker_approval:{uid}:%")))
+            mode = access.for_user(uid).mode
+            assert mode == access.PRESETS[slug][1]
+            assert ("hub:traffic" in menu) == mode.offers and ("hub:soft" in menu) == mode.soft, (text, menu)
+            if slug == "funnel":
+                assert "fb:home" in menu and "TikTok" not in text and "оффер" not in text.lower()
+                assert "fb:home" in (await event(9206, text="/start"))[1]
+                with db.session() as s, s.begin():
+                    notice = s.scalar(select(db.AdminNotification.id).where(
+                        db.AdminNotification.category == "worker_approval:9206:0"))
+                    entrants = [db.Worker(tg_id=uid) for uid in (9208, 9209)]
+                    s.add_all(entrants)
+                    revision = access.load(s)["rev"]
+                with patch.object(app.bot, "send_message", AsyncMock()) as send:
+                    assert notice and not await app._deliver_admin_notification(notice)
+                    send.assert_not_called()
+                # Concurrent starts must neither grant twice nor lose a different user's grant.
+                results = await asyncio.gather(*(asyncio.to_thread(access.auto_admit, w.id, w.tg_id)
+                                                 for w in entrants * 2))
+                assert all(w.is_approved and rights.mode == mode for w, rights in results)
+                with db.session() as s:
+                    assert access.load(s)["rev"] == revision + len(entrants)
+                    assert all(access.policy(s, w.id).mode == mode for w in entrants)
+                assert access.DENIED in (await event(uid, data="hub:traffic"))[0]
+                assert access.DENIED in (await event(uid, text="/tiktok"))[0]
+            assert "fb:home" in (await event(9200, text="/start"))[1]
+            assert access.for_user(9200).mode == access.PRESETS["funnel"][1]
+            with patch.object(app, "_schedule_admin_notification_delivery"):
+                for refused in (9204, 9205):
+                    await event(refused, text="/start")
+                    with db.session() as s:
+                        assert not s.scalar(select(db.Worker.is_approved).where(db.Worker.tg_id == refused))
+        assert access.for_user(9200).mode == access.PRESETS["funnel"][1]
+        update("all", "preset", "funnel")
+        print("PASS: automatic entry, first menu, manual fallback, pending, stale and blocked starts")
 
 
 def check_external(wid):

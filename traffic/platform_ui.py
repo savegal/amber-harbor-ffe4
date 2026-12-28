@@ -57,8 +57,23 @@ def _back(scope, suffix=""):
     return [("‹ Назад", f"pa:view:{scope}{suffix}")]
 
 
+def auto_button(data=None):
+    if data is None:
+        with session() as s:
+            data = access.load(s)
+    name = access.auto_mode(data)
+    status = {"off": "выкл.", "funnel": "воронки", "offers": "офферы", "full": "полный"}[name]
+    return f"⚡ Автовыдача доступа · {status}"
+
+
 def _apply(s, data, scope, op, value):
     key = scope[1:]
+    if op == "auto" and scope == "all" and value in access.auto_choices():
+        data["auto"] = value
+        data["auto_rev"] += 1
+        if value == "off":
+            return "Новые заявки снова будут приходить на ручное одобрение."
+        return "Новые трафферы и те, кто ждёт одобрения, получат доступ по /start без заявки.\n\n" + _summary(access.PRESETS[value][1])
     if scope != "all" and op == "toggle" and value != "broadcast":
         raise ValueError("Выбери тип доступа в карточке траффера.")
     if op in {"preset", "toggle", "limit", "sources"}:
@@ -87,11 +102,16 @@ def modify(actor, scope, op, value, revision, *, commit=False):
                     raise ValueError("Сначала одобрите заявку или снимите блокировку.")
         row = access.lock_settings(s) if commit else s.scalar(select(Setting).where(Setting.key == access.KEY))
         data = access.decode(row.value if row else None)
-        if data["rev"] != int(revision):
+        # New admissions must not invalidate the owner's button to turn enrollment off.
+        if data["auto_rev" if op == "auto" else "rev"] != int(revision):
             raise ValueError("Настройки изменились. Откройте раздел заново.")
         name = _scope(s, data, scope)
         result = _apply(s, data, scope, op, value)
         if not commit:
+            if op == "auto":
+                question = "Выключить автовыдачу?" if value == "off" else "Включить автовыдачу?"
+                return (f"<b>⚡ {question}</b>\n\n{result}\n\n"
+                        "Права действующих пользователей и блокировки сохранятся.")
             if change_soft:
                 return (f"<b>Изменить тип доступа?</b>\n{escape(name)}\n\n{result}\n\n"
                         "Новый тип заменит личные настройки разделов и воронок. Подключённые боты, "
@@ -121,6 +141,18 @@ def view(scope="all", section="view", page=0, *, suffix=""):
 
         def ask(op, value):
             return f"pa:ask:{scope}:{op}:{value}:{rev}{suffix}"
+
+        if section == "auto" and scope == "all":
+            active = access.auto_mode(data)
+            choices = access.auto_choices()
+            rev = data["auto_rev"]
+            text = (f"<b>⚡ Автовыдача доступа</b>\nСейчас · <b>{choices[active]}</b>\n\n"
+                    "Выбери доступ для всех, кто нажмёт «Старт» в личном чате. "
+                    "Ожидающим одобрения достаточно повторить /start.\n\n"
+                    "Режим действует до отключения. Уже выданные права и блокировки сохраняются.")
+            for slug, label in choices.items():
+                rows.append([(("✓ " if slug == active else "") + label, ask("auto", slug))])
+            return text, keyboard(*rows, [("‹ Панель владельца", "hub:owner")])
 
         worker = s.get(Worker, int(key)) if scope != "all" else None
         if worker and (not worker.is_approved or worker.is_blocked):
@@ -186,7 +218,8 @@ def view(scope="all", section="view", page=0, *, suffix=""):
             rows.append([("⚙ Настройки воронок", f"pa:options:{scope}{suffix}")])
             rows.append([("‹ К карточке", f"adm_w:{key}{suffix}")])
         else:
-            rows.extend([[("≋ Разделы и лимиты", "pa:options:all")],
+            rows.extend([[(auto_button(data), "pa:auto:all")],
+                         [("≋ Разделы и лимиты", "pa:options:all")],
                          [("Ссылки в воронке", "pa:sources:all")],
                          [("▤ Активность платформы", "pa:metrics:all")],
                          [(f"Личные исключения · {len(data['personal'])}", "pa:personal:all")],
@@ -245,9 +278,10 @@ def register(dp, is_owner):
                 if section == "ask":
                     await c.answer()
                     return await edit_panel(c.bot, owner, rich_article(result), keyboard(
-                        [("✓ Применить", f"pa:apply:{scope}:{op}:{value}:{rev}{suffix}", "success")], _back(scope, suffix)),
+                        [("✓ Применить", f"pa:apply:{scope}:{op}:{value}:{rev}{suffix}", "success")],
+                        [("‹ Назад", "pa:auto:all")] if op == "auto" else _back(scope, suffix)),
                         message=c.message, parse_mode="HTML")
-                section = {"toggle": "options", "limit": "options", "sources": "sources"}.get(op, "view")
+                section = {"auto": "auto", "toggle": "options", "limit": "options", "sources": "sources"}.get(op, "view")
                 scope, args = result, []
                 await c.answer("Настройки сохранены.")
             else:
