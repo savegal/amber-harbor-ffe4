@@ -125,9 +125,9 @@ def main() -> int:
 
         # Approval keyboard & handlers
         kb_btns = _buttons(keyboards.kb_approval(5001))
-        assert ("✓ Одобрить", "approve:5001:e:p") in kb_btns
-        assert ("✓ Одобрить с доступом к Soft", "approve_soft:5001:e:p") in kb_btns
-        assert ("₽ Задать ставку и одобрить", "approve_rate:5001:e:p") in kb_btns
+        assert ("▣ Офферы и заработок", "approve:5001:e:p") in kb_btns
+        assert ("▣ Офферы и заработок + TikTok Soft", "approve_soft:5001:e:p") in kb_btns
+        assert ("◈ Только боты-воронки", "approve_funnel:5001:e:p") in kb_btns
 
         with db.session() as s, s.begin():
             s.add_all([
@@ -165,7 +165,7 @@ def main() -> int:
                     assert notification.tg_id == 9001 and notification.status == "retry"
                     notification.next_attempt_at = None
                 await app._retry_queued_admin_notifications()
-                assert ("₽ Задать ставку и одобрить", "approve_rate:5004:e:p") in _buttons(
+                assert ("◈ Только боты-воронки", "approve_funnel:5004:e:p") in _buttons(
                     admin_send.await_args.kwargs["reply_markup"])
                 assert app._load_hub_worker(5004).approval_notified_at is not None
 

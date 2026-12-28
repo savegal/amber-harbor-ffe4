@@ -211,6 +211,11 @@ class NotificationOutbox:
                 if user_row and user_row["blocked"]:
                     self.finish(row, "superseded")
                     return
+                if self.app.cfg.hub_mode and uid != self.app.cfg.owner_id:
+                    visibility = await self.app.hub_get(f"notification-policy/{uid}")
+                    if visibility.get("soft_visible") is not True:
+                        self.finish(row, "superseded")
+                        return
             elif self.app.cfg.hub_mode and not await self.app.hub_entitled(uid):
                 self.finish(row, "superseded")
                 return

@@ -215,3 +215,26 @@ def cancel_reminders_on_access_loss(_mapper, connection, worker):
             connection.execute(update(FunnelOutbox).where(
                 FunnelOutbox.bot_id.in_(bots), FunnelOutbox.status.in_(("pending", "claimed", "retry")),
             ).values(status="superseded", retry_at=None))
+
+
+class FunnelEvent(Base):
+    """Telegram events not derivable from a viewer's current progress."""
+    __tablename__ = "funnel_events"
+    bot_id: Mapped[int] = mapped_column(ForeignKey("funnel_bots.bot_id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20), primary_key=True)
+    sequence: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    slot: Mapped[int] = mapped_column(Integer, primary_key=True, default=0)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    label: Mapped[str | None] = mapped_column(String(80))
+    url: Mapped[str | None] = mapped_column(Text)
+    __table_args__ = (Index("idx_funnel_events_period", "bot_id", "kind", "at"),)
+
+
+class FunnelContact(Base):
+    __tablename__ = "funnel_contacts"
+    bot_id: Mapped[int] = mapped_column(ForeignKey("funnel_bots.bot_id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    blocked: Mapped[bool] = mapped_column(Boolean)
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    update_id: Mapped[int] = mapped_column(BigInteger)

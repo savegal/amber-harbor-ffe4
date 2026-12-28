@@ -13,7 +13,7 @@ from db import Setting, Worker, session
 
 KEY = "hub_platform_access_v1"
 DESTINATION = "_primary_url"
-DENIED = "Раздел недоступен. Откройте главное меню командой /menu."
+DENIED = "Пока недоступно."
 
 
 @dataclass(frozen=True)
@@ -27,16 +27,18 @@ class Mode:
     links: bool = True
     broadcast: bool = True
     limit: int = 0
+    offer_only: bool = False
 
     @property
     def compact(self):
-        return not (self.offers and self.funnels and self.replies and self.transitions)
+        return not (self.offers and self.soft and self.funnels and self.replies and self.transitions)
 
 
 PRESETS = {
-    "full": ("Полная панель", Mode(own=True)),
-    "funnel": ("Только воронки", Mode(False, False, True, False, False, True, False, False, 1)),
-    "partner": ("Воронки + офферы", Mode(soft=False, replies=False, transitions=False, own=True, broadcast=False, limit=1)),
+    "full": ("Полная панель", Mode(own=True, limit=2)),
+    "combo": ("Офферы + TikTok", Mode(True, True, False, False, False, False, False, False)),
+    "funnel": ("Только воронки", Mode(False, False, True, False, False, True, False, True, 2)),
+    "partner": ("Воронки + офферы", Mode(soft=False, replies=False, transitions=False, own=True, broadcast=True, limit=2)),
     "offers": ("Только офферы", Mode(True, False, False, False, False, False, False, False)),
     "soft": ("Только TikTok", Mode(False, True, False, False, False, False, False, False)),
 }
@@ -56,19 +58,16 @@ def title(mode):
 @dataclass(frozen=True)
 class Access:
     mode: Mode = Mode()
-    # An assigned team with private offers works only with that catalogue.
-    allowed: frozenset[int] | None = None
+    # Legacy restrictions remain private when upgrading an existing database.
     hidden: frozenset[int] = frozenset()
 
     def accepts(self, offer_id):
-        return offer_id in self.allowed if self.allowed is not None else offer_id not in self.hidden
+        return offer_id not in self.hidden
 
     def can_open_offer(self, offer_id):
         return self.mode.offers and self.accepts(offer_id)
 
     def condition(self, column):
-        if self.allowed is not None:
-            return column.in_(self.allowed)
         return column.not_in(self.hidden) if self.hidden else True
 
     @property
@@ -81,7 +80,22 @@ current = ContextVar("hub_platform_access", default=DEFAULT)
 
 
 def empty():
-    return {"rev": 0, "global": {}, "groups": {}, "members": {}, "personal": {}, "next": 1}
+    return {"rev": 0, "global": {}, "personal": {}}
+
+
+def decode(raw):
+    data = {**empty(), **(json.loads(raw) if raw else {})}
+    # One-way upgrade. Remove invitations and memberships, keep the panel mode only.
+    # Formerly private projects must never silently become public.
+    old = data.pop("groups", {})
+    members = data.pop("members", {})
+    data.pop("next", None)
+    if old:
+        data["hidden"] = sorted({oid for g in old.values() for oid in g["offers"]})
+        for uid, key in members.items():
+            if key in old:
+                data["personal"].setdefault(uid, old[key]["mode"])
+    return data
 
 
 def load(s):
@@ -90,19 +104,15 @@ def load(s):
     if cached and cached[0] is s.get_transaction() and cached[0] is not None:
         return cached[1]
     raw = s.scalar(select(Setting.value).where(Setting.key == KEY))
-    data = json.loads(raw) if raw else empty()
+    data = decode(raw)
     s.info[KEY] = (s.get_transaction(), data)
     return data
 
 
 def resolve(data, worker_id):
     key = str(worker_id)
-    team = data["members"].get(key)
-    group = data["groups"].get(team, {})
-    values = data["personal"].get(key, group.get("mode", data["global"]))
-    scoped = frozenset(group.get("offers", []))
-    hidden = frozenset(oid for item in data["groups"].values() for oid in item["offers"])
-    return Access(Mode(**values), scoped or None, hidden - scoped)
+    values = data["personal"].get(key, data["global"])
+    return Access(Mode(**values), frozenset(data.get("hidden", ())))
 
 
 def policy(s, worker_id, *, tg_id=None):
@@ -119,48 +129,62 @@ def policy(s, worker_id, *, tg_id=None):
     return resolve(data, worker_id)
 
 
-def groups():
-    with session() as s:
-        return {key: item["name"] for key, item in load(s)["groups"].items()}
+def lock_settings(s):
+    if s.get_bind().dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+        s.execute(insert(Setting).values(key=KEY, value=json.dumps(empty()))
+                  .on_conflict_do_nothing(index_elements=[Setting.key]))
+    return s.scalar(select(Setting).where(Setting.key == KEY).with_for_update())
 
 
-def invite_group(data, code):
-    if not re.fullmatch(r"[0-9a-f]{20}", code):
-        return None
-    return next((key for key, group in data["groups"].items() if group.get("invite") == code), None)
-
-
-def approve_invite(s, worker_id, code):
-    """Only the owner's approval changes membership, in the approval transaction."""
-    row = s.scalar(select(Setting).where(Setting.key == KEY).with_for_update())
-    data = json.loads(row.value) if row else empty()
-    group = invite_group(data, code)
-    key = str(worker_id)
-    if not group or key in data["members"] or key in data["personal"]:
-        return None
-    data["members"][key] = group
-    _save_locked(s, row, data)
-    return data["groups"][group]["name"]
-
-
-def _save_locked(s, row, data):
+def save(s, row, data):
     data["rev"] += 1
+    if not row:
+        row = Setting(key=KEY)
+        s.add(row)
     row.value = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     s.flush()
     s.info.pop(KEY, None)
 
 
-def bind_new_offer(s, group_id, offer_id):
-    """Bind before scheduling any automation, in the same transaction as the new offer."""
-    row = s.scalar(select(Setting).where(Setting.key == KEY).with_for_update())
-    data = json.loads(row.value) if row else empty()
-    group = data["groups"].get(group_id)
-    if group is None:
-        return False
-    group["offers"].append(offer_id)
-    group["mode"]["links"] = True
-    _save_locked(s, row, data)
-    return True
+def assign_on_approval(s, worker, name):
+    """Persist the chosen scope and the underlying Soft grant atomically."""
+    row = lock_settings(s)
+    data = decode(row.value if row else None)
+    mode = PRESETS[name][1]
+    if mode == mode_for(data, "all"):
+        data["personal"].pop(str(worker.id), None)
+    else:
+        set_mode(data, f"u{worker.id}", mode)
+    worker.soft_access = mode.soft
+    worker.last_section = "traffic"
+    save(s, row, data)
+
+
+def notice_allowed(rights, category):
+    """Check both the enqueue and delivery paths, including jobs from older releases."""
+    mode = rights.mode
+    name, _, rest = category.partition(":")
+    if name.startswith("access_"):
+        return True
+    if name.startswith("funnel_"):
+        if not mode.funnels:
+            return False
+        if name in {"funnel_link_required", "funnel_offer_changed"} and not mode.links:
+            return False
+        return name != "funnel_offer_changed" or (rest.isdecimal() and rights.accepts(int(rest)))
+    if name.startswith("soft_") or name == "hub_home_fallback":
+        return mode.soft
+    if name.startswith("transition_"):
+        return mode.transitions
+    if name.startswith(("reply_", "autoresponder_")):
+        return mode.replies
+    if name in {"daily", "traffic_tools_status"}:
+        return not mode.compact
+    if name in {"offer_stopped", "offer_announcement"}:
+        oid = rest.partition(":")[0]
+        return oid.isdecimal() and rights.can_open_offer(int(oid))
+    return mode.offers
 
 
 def for_user_tx(s, tg_id):
@@ -181,14 +205,16 @@ def for_user(tg_id):
 def mode_for(data, scope):
     if scope == "all":
         return Mode(**data["global"])
-    if scope.startswith("g"):
-        return Mode(**data["groups"][scope[1:]]["mode"])
     return resolve(data, scope[1:]).mode
 
 
 def change(mode, operation, value):
     if operation == "preset":
         return PRESETS[value][1]
+    if operation == "sources":
+        if value not in {"free", "both", "offers"}:
+            raise ValueError("Выберите источник ссылок.")
+        return replace(mode, own=value != "offers", links=value != "free", offer_only=value == "offers")
     if operation == "limit":
         if not re.fullmatch(r"(?:0|[1-9][0-9]?|100)", value):
             raise ValueError("Введите целое число от 1 до 100 или выберите «Без лимита».")
@@ -196,6 +222,10 @@ def change(mode, operation, value):
     if operation != "toggle" or value not in LABELS:
         raise ValueError("Неизвестная настройка.")
     updated = replace(mode, **{value: not getattr(mode, value)})
+    if value in {"own", "links"}:
+        updated = replace(updated, offer_only=updated.links and not updated.own)
+    if value == "funnels" and updated.funnels and not (updated.links or updated.own):
+        updated = replace(updated, own=True, limit=2, broadcast=True)
     if updated.funnels and not (updated.links or updated.own):
         raise ValueError("Сначала включите другой источник ссылок.")
     if not any((updated.offers, updated.soft, updated.funnels, updated.transitions, updated.replies)):
@@ -206,8 +236,6 @@ def change(mode, operation, value):
 def set_mode(data, scope, mode):
     if scope == "all":
         data["global"] = asdict(mode)
-    elif scope.startswith("g"):
-        data["groups"][scope[1:]]["mode"] = asdict(mode)
     else:
         data["personal"][scope[1:]] = asdict(mode)
 

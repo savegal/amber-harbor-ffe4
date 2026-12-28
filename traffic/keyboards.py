@@ -554,16 +554,20 @@ def kb_select_offers(
     b.row(InlineKeyboardButton(text=BTN_MAIN_MENU, callback_data="menu"))
     return b.as_markup()
 
-def kb_approval(tg_id: int, *, show_soft: bool = True) -> InlineKeyboardMarkup:
-    """Клавиатура для одобрения/отклонения траффера."""
+def kb_approval(tg_id: int, *, show_soft: bool = True, origin: str = "", rejected: bool = False) -> InlineKeyboardMarkup:
+    suffix = f"{tg_id}{origin}:e:{'r' if rejected else 'p'}"
     b = InlineKeyboardBuilder()
-    b.button(text="✓ Одобрить", callback_data=f"approve:{tg_id}:e:p")
+    b.button(text="◈ Только боты-воронки", callback_data=f"approve_funnel:{suffix}", style="primary")
+    b.button(text="▣ Офферы и заработок", callback_data=f"approve:{suffix}")
     if show_soft:
-        b.button(text="✓ Одобрить с доступом к Soft", callback_data=f"approve_soft:{tg_id}:e:p")
-    b.button(text="₽ Задать ставку и одобрить", callback_data=f"approve_rate:{tg_id}:e:p")
-    b.button(text="× Отклонить", callback_data=f"reject:{tg_id}:e:p")
-    b.adjust(*((1, 1, 2) if show_soft else (1, 2)))
+        b.button(text="▣ Офферы и заработок + TikTok Soft", callback_data=f"approve_soft:{suffix}")
+    if origin:
+        b.button(text="₽ Офферы с личной ставкой", callback_data=f"approve_rate:{suffix}")
+    if not rejected:
+        b.button(text="× Отклонить", callback_data=f"reject:{suffix}", style="danger")
+    b.adjust(1)
     return b.as_markup()
+
 
 def kb_preview_actions(*, cancel_callback: str = "menu", preview_id: str | None = None) -> InlineKeyboardMarkup:
     """Клавиатура для предпросмотра чека на оплату."""

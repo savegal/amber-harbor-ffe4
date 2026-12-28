@@ -1186,6 +1186,8 @@ def test_owner_audit_unverified_bind_external_refund_and_hub_outbox():
         db_hub.register(U1)
         async def deny_hub(_uid): return False
         ws.hub_entitled = deny_hub  # Subscription expired in Hub
+        from unittest.mock import AsyncMock
+        ws.hub_get = AsyncMock(return_value={"soft_visible": True})
         ws.notification_outbox.enqueue('pl:test_credit:1', U1, 'orders', 'Credit', text='Баланс пополнен')
         row = dict(db_hub.conn.execute("SELECT * FROM hub_notifications WHERE event_key='pl:test_credit:1'").fetchone())
         tg_sent = []
@@ -1195,6 +1197,12 @@ def test_owner_audit_unverified_bind_external_refund_and_hub_outbox():
         ws.tg.call = fake_outbox_call
         await ws.notification_outbox.deliver(row)
         assert len(tg_sent) == 1  # Delivered to expired-access user!
+        ws.hub_get.return_value = {"soft_visible": False}
+        ws.notification_outbox.enqueue('pl:hidden:1', U1, 'orders', 'Credit', text='Баланс пополнен')
+        hidden = dict(db_hub.conn.execute("SELECT * FROM hub_notifications WHERE event_key='pl:hidden:1'").fetchone())
+        await ws.notification_outbox.deliver(hidden)
+        assert len(tg_sent) == 1
+        assert db_hub.conn.execute("SELECT status FROM hub_notifications WHERE event_key='pl:hidden:1'").fetchone()[0] == 'superseded'
         # Blocked user's outbox item is superseded
         db_hub.block(U1)
         ws.notification_outbox.enqueue('pl:test_credit:2', U1, 'orders', 'Credit', text='Баланс пополнен')

@@ -36,6 +36,7 @@ from funnel_dialog import (
     Screen, _clip, admin_action, admin_prompt, display_text, due_reminders, duplicate_notice,
     record_exposure, reminder_result, send_screen, viewer_action,
 )
+from funnel_dialog import RESTRICTED as FUNNEL_RESTRICTED
 from funnel_editor import content_warning, default_words, replace_words, style_post
 from funnel_hub_ui import mutate_worker, owner_mutate, register, worker_card
 from funnel_models import (
@@ -291,7 +292,7 @@ async def click_funnel_admin(bot_id, worker_id):
         copied = {b.copy_text.text for row in api.panel.reply_markup.inline_keyboard for b in row if b.copy_text}
         assert {"{offer_link}", "{offer_action}", "{tasks_hint}", "{tasks_button}"} <= copied
         yield event(text="example.org", entities=[{"type": "bold", "offset": 0, "length": 3}])
-        assert RESTRICTED in api.panel.text
+        assert FUNNEL_RESTRICTED in api.panel.text and "TikTok" not in api.panel.text
         yield event(text="  🎁 Заголовок\nТекст <b>&</b> {offer_link}  ",
                     entities=[{"type": "bold", "offset": 5, "length": 9}])
         assert config()["intro"] == "🎁 **Заголовок**\nТекст <b>&</b> {offer_link}", config()["intro"]
@@ -393,7 +394,7 @@ async def click_funnel_admin(bot_id, worker_id):
         yield from edit_posts()
         yield event(prefix="fa:intro")
         yield event(text="Приветствие https://unknown.example.org")
-        assert "Без активной подписки" in api.panel.text
+        assert FUNNEL_RESTRICTED in api.panel.text and "TikTok" not in api.panel.text
         yield event(text="Приветствие без ссылки")
         assert "Сохранено" in api.panel.text
         yield event(prefix="fa:intro")

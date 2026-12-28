@@ -21,7 +21,8 @@ from funnel_models import (
 )
 from funnel_service import available, destination, route, utcnow, viewer_route
 from platform_access import DESTINATION, policy
-from traffic_link_policy import access, clean_text, is_allowed, known_urls
+from funnel_metrics import reachable, record_buttons
+from traffic_link_policy import funnel_permission, clean_text, is_allowed, funnel_known as known_urls
 from transition_posts import utf16_length
 
 
@@ -454,7 +455,8 @@ def _claim_broadcast(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
         now = utcnow()
         _expire_stale_broadcast_claims(s, bot_id, run_id, now, claim_ttl)
         worker = s.get(Worker, funnel.worker_id)
-        known = known_urls(s, worker.id) if worker else set()
+        restricted = worker and not funnel_permission(s, worker).existing_allowed
+        known = known_urls(s, worker.id) if restricted else set()
 
         for _ in range(50):
             retry_delivery = s.scalar(
@@ -472,7 +474,9 @@ def _claim_broadcast(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
             if retry_delivery is not None:
                 user_id = retry_delivery.user_id
                 viewer = s.get(FunnelViewer, (bot_id, user_id, False))
-                if not viewer or viewer.started_at > job.started_at:
+                if not viewer or viewer.started_at > job.started_at or not s.scalar(
+                        select(FunnelViewer.user_id).where(FunnelViewer.bot_id == bot_id, FunnelViewer.user_id == user_id,
+                                                           FunnelViewer.test.is_(False), reachable())):
                     retry_delivery.status = "skipped"
                     retry_delivery.retry_at = None
                     retry_delivery.last_error = "ineligible_viewer"
@@ -493,7 +497,7 @@ def _claim_broadcast(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
                     .where(
                         FunnelViewer.bot_id == bot_id,
                         FunnelViewer.test.is_(False),
-                        FunnelViewer.started_at <= job.started_at,
+                        FunnelViewer.started_at <= job.started_at, reachable(),
                         ~delivered_exists,
                     )
                     .order_by(FunnelViewer.user_id)
@@ -531,7 +535,7 @@ def _claim_broadcast(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
 
             resuming_chunks = delivery.remaining_text is not None
             content = delivery.remaining_text if resuming_chunks else (job.text or "")
-            if worker and not access(s, worker.tg_id).existing_allowed:
+            if restricted:
                 content = _clean_funnel_text(content, known)
             offer, link = destination(s, funnel)
             if offer and link:
@@ -601,7 +605,7 @@ def _broadcast_result(
                     select(exists(select(FunnelViewer.user_id).where(
                         FunnelViewer.bot_id == bot_id,
                         FunnelViewer.test.is_(False),
-                        FunnelViewer.started_at <= job.started_at,
+                        FunnelViewer.started_at <= job.started_at, reachable(),
                         ~exists(select(FunnelBroadcastDelivery.user_id).where(
                             FunnelBroadcastDelivery.bot_id == bot_id,
                             FunnelBroadcastDelivery.run_id == run_id,
@@ -745,7 +749,7 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
             return None
 
         worker = s.get(Worker, funnel.worker_id)
-        permission = access(s, worker.tg_id)
+        permission = funnel_permission(s, worker)
         known = known_urls(s, worker.id) if not permission.existing_allowed else set()
         cfg = _viewer_config(s, funnel, viewer, permission, known if not permission.existing_allowed else None)
 
@@ -853,6 +857,8 @@ def update_outbox_result(
             entry.last_error = str(error or "")[:160]
             entry.updated_at = now
             if status == "sent":
+                if entry.sent_at is None:
+                    record_buttons(s, entry, now)
                 entry.sent_at = now
                 entry.retry_at = None
                 if not entry.test and entry.link_id is None and entry.screen_kind in {"intro", "final"}:

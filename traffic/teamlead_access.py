@@ -336,6 +336,7 @@ _CALLBACK_PERMISSION_BY_HEAD: dict[str, str] = {
     "ca": "channel_admins.view",
     "approve": "workers.moderate",
     "approve_soft": "workers.moderate",
+    "approve_funnel": "workers.moderate",
     "approve_rate": "workers.moderate",
     "approve_rate_cancel": "workers.moderate",
     "deny": "workers.moderate",

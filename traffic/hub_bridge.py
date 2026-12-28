@@ -85,7 +85,11 @@ def access_web_app(token: str, owner_ids: Collection[int]) -> web.Application:
         if not raw_id.isascii() or not raw_id.isdigit() or len(raw_id) > 19 or not 0 < int(raw_id) < 2**63:
             raise web.HTTPBadRequest()
         from hub_notifications import policy_for
-        return web.json_response(await asyncio.to_thread(policy_for, int(raw_id)))
+
+        uid = int(raw_id)
+        result = await asyncio.to_thread(policy_for, uid)
+        result["soft_visible"] = (await asyncio.to_thread(lookup, uid))["allowed"]
+        return web.json_response(result)
 
     async def navigation_delivery(request: web.Request) -> web.Response:
         require_auth(request)

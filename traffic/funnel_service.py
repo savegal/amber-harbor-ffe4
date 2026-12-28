@@ -111,6 +111,13 @@ def default_config():
     }
 
 
+def builder_config():
+    cfg = default_config()
+    cfg["stages"] = [{"text": "Ознакомься с материалами и нажми «Готово».", "photos": 0, "phrases": []}]
+    cfg["start_delay"] = cfg["screenshots_delay"] = 0
+    return cfg
+
+
 def utcnow():
     return datetime.now(timezone.utc)
 
@@ -250,6 +257,7 @@ def save_identity(tg_id, bot_id, username, ciphertext, expected_generation, *, t
         mode = policy(s, worker.id).mode
         if not mode.funnels:
             return "Подключение сейчас недоступно."
+        fresh = builder_config if mode.own and not mode.links else default_config
         count = sum(bool(item.bot_id) for item in roots)
         if mode.limit and count >= mode.limit and (add or not roots or not roots[0].bot_id and target_bot_id is None):
             return f"Достигнут лимит подключённых ботов · {mode.limit}."
@@ -263,7 +271,7 @@ def save_identity(tg_id, bot_id, username, ciphertext, expected_generation, *, t
         if add and roots:
             if any(item.bot_id == bot_id for item in roots):
                 return "Бот уже подключён. Для обновления токена откройте его карточку."
-            funnel = ExtraFunnel(worker_id=worker.id, config=default_config(), generation=0)
+            funnel = ExtraFunnel(worker_id=worker.id, config=fresh(), generation=0)
         if (funnel.generation if funnel else 0) != expected_generation:
             return "Карточка изменилась. Откройте её заново."
         if int(read_control_tx(s).get("bot_id") or 0) == bot_id:
@@ -275,7 +283,7 @@ def save_identity(tg_id, bot_id, username, ciphertext, expected_generation, *, t
         if add and roots:
             s.add(funnel)
         if not funnel:
-            funnel = Funnel(worker_id=worker.id, config=default_config())
+            funnel = Funnel(worker_id=worker.id, config=fresh())
             s.add(funnel)
             s.flush()
         old = live_bot(s, funnel)

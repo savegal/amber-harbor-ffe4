@@ -388,7 +388,7 @@ class _AccessGuardMiddleware(_BaseMiddleware):
                 except Exception:
                     logging.exception("[greeting] External access lookup failed")
 
-        # Only access lookup failures are fail-open. Business-handler
+        # Fail closed on missing permissions. Business-handler
         # exceptions must propagate to Aiogram's error pipeline and must never
         # cause the same side effects to run a second time.
         worker = data.get("worker")
@@ -407,8 +407,8 @@ class _AccessGuardMiddleware(_BaseMiddleware):
                 )
                 data["worker"] = worker
         except Exception:
-            logging.exception("Access guard lookup failed; allowing the update to continue")
-            return await handler(event, data)
+            logging.exception("Access guard lookup failed")
+            return await event.answer(_platform.DENIED)
 
         if worker and getattr(worker, "is_blocked", False):
             if isinstance(event, CallbackQuery):
@@ -424,6 +424,17 @@ class _AccessGuardMiddleware(_BaseMiddleware):
             # Returning without calling the downstream handler is the native
             # middleware cancellation mechanism and avoids a false ErrorEvent.
             return None
+        if not worker or not getattr(worker, "is_approved", False):
+            # Only registration and the public customer inquiry predate approval.
+            if isinstance(event, CallbackQuery):
+                if not (event.data or "").startswith("traffic_inquiry:"):
+                    return await event.answer(_platform.DENIED, show_alert=True)
+            elif isinstance(event, Message):
+                command = (event.text or "").strip().split(maxsplit=1)
+                command = command[0].split("@", 1)[0].lower() if command else ""
+                if (command not in {"/start", "/register", "/menu", "/cancel", "/help"}
+                        and not str(data.get("raw_state") or "").startswith("TrafficInquiry:")):
+                    return await event.answer(_platform.DENIED)
         return await handler(event, data)
 
 
@@ -1152,7 +1163,7 @@ async def _dispatch_hub_private(handler, event, data, chat_id):
         access = await asyncio.to_thread(_platform.for_user, actor.from_user.id)
     except (SQLAlchemyError, ValueError, TypeError, KeyError):
         logging.exception("Failed to load platform permissions")
-        return await actor.answer("Не удалось проверить доступ. Попробуйте ещё раз.")
+        return await actor.answer(_platform.DENIED)
     token = _platform.current.set(access)
     try:
         if access != _platform.DEFAULT:
@@ -1164,16 +1175,22 @@ async def _dispatch_hub_private(handler, event, data, chat_id):
                 data["raw_state"] = None
             if event.callback_query:
                 route = str(actor.data or "")
+                if (route.startswith(("pa:", "afb:", "hub:owner", "ov:")) or
+                        (route.startswith(("adm_", "approve:", "approve_", "reject:")) or route == "admin")
+                        and not is_admin(actor.from_user.id)):
+                    return await actor.answer(_platform.DENIED, show_alert=True)
                 allowed = (_platform.callback_allowed(route, access) or
                            (access.mode.soft and _is_soft_callback_data(route)))
                 if not allowed or (_is_soft_callback_data(route) and not access.mode.soft):
                     return await actor.answer(_platform.DENIED, show_alert=True)
-                if access.compact and route in {"profile", "hub:profile", "hub:help"}:
+                if access.compact and (route in {"profile", "hub:profile"} or route == "hub:help" and not access.mode.offers):
                     route = "hub:guide" if route == "hub:help" else "hub:personal"
                     event = event.model_copy(update={"callback_query": actor.model_copy(update={"data": route})})
             else:
                 text = (actor.text or "").strip()
                 command = text.split(maxsplit=1)[0].split("@")[0].lower() if text.startswith("/") else ""
+                if command in {"/admin", "/approve"} and not is_admin(actor.from_user.id):
+                    return await actor.answer(_platform.DENIED)
                 if expired and not command and text not in _HUB_MAIN_MENU_ALIASES:
                     if active == _funnel_ui.FunnelToken.waiting.state:
                         with suppress(TelegramAPIError):
@@ -1182,6 +1199,9 @@ async def _dispatch_hub_private(handler, event, data, chat_id):
                 if not access.mode.soft and (_is_soft_command(text) or command == "/tiktok" or text in _HUB_SWITCH_TO_SOFT_TEXTS):
                     return await actor.answer(_platform.DENIED)
                 if not access.mode.offers:
+                    if command == "/cancel" and state:
+                        await state.clear()
+                        return await cmd_menu(actor, state, new_message=True)
                     if (text in _HUB_SWITCH_TO_TRAFFIC_TEXTS or
                             command and command not in {"/start", "/register", "/menu", "/cancel", "/help", "/tiktok"}
                             and not _is_soft_command(text)):
@@ -1530,6 +1550,7 @@ async def _prepare_broadcast_audience(segment: str) -> dict:
             candidates = s.scalars(q).all()
         else:
             candidates = s.scalars(base_q).all()
+        candidates = [w for w in candidates if _platform.policy(s, w.id, tg_id=w.tg_id).mode.offers]
 
     deliverable_workers = [w for w in candidates if _worker_started_current_bot(w, current_bot_username)]
     return {
@@ -6925,7 +6946,7 @@ _HUB_SOFT_EXACT_CALLBACKS = frozenset({
     "clear_search", "export", "export_menu", "noop",
 })
 _HUB_SOFT_PREFIX_CALLBACKS = (
-    "ws:", "wc:", "entry:", "wiz:", "new:", "task:", "acc:", "pp:", "px:",
+    "ws:", "wc:", "pl:", "entry:", "wiz:", "new:", "task:", "acc:", "pp:", "px:",
     "flash:", "adm:", "acctimp:", "owner_show:", "local_orders:", "tr:",
     "tpl:", "img:", "images:", "promo:", "mo:", "wt:", "bill:", "pay:",
     "defaults:", "analysis:", "order_materials:", "materials_text:",
@@ -6985,7 +7006,7 @@ def _load_hub_worker(tg_id: int) -> Worker | None:
 
 
 async def _route_hub_input(update: types.Update, state: FSMContext | None) -> bool:
-    if not _soft_section_enabled():
+    if not _soft_section_enabled() or not _platform.current.get().mode.soft:
         return False
     event = update.message or update.callback_query
     if event is None or event.from_user is None:
@@ -8211,10 +8232,9 @@ async def _configure_main_bot_commands(bot_obj: Bot) -> None:
     commands = [
         BotCommand(command="start", description="Открыть Proxima Hub"),
         BotCommand(command="menu", description="Главное меню"),
-        BotCommand(command="offers", description="Офферы и доход"),
         BotCommand(command="cancel", description="Отменить текущий ввод"),
     ]
-    # The personal button and keyboard reflect each user's TikTok access.
+    # Shared commands are visible even before approval. Personal tools live in the keyboard.
     for scope in (BotCommandScopeDefault(), BotCommandScopeAllPrivateChats()):
         try:
             await bot_obj.set_my_commands(commands, scope=scope)
@@ -9195,6 +9215,8 @@ def _queue_worker_notification_tx(
     if not worker:
         logging.warning("Cannot queue %s notification: worker %s was not found", category, worker_id)
         return None
+    if not _platform.notice_allowed(_platform.policy(s, worker.id, tg_id=worker.tg_id), category):
+        return None
     notification = WorkerNotification(
         worker_id=int(worker.id),
         tg_id=int(worker.tg_id),
@@ -9393,18 +9415,7 @@ async def _deliver_worker_notification(
             category_name = str(notification.category or "")
             permissions = _platform.policy(s, notification.worker_id)
             mode = permissions.mode
-            if ((category_parts[0] in {"offer_announcement", "offer_stopped"} and
-                 (not mode.offers or len(category_parts) < 2 or not category_parts[1].isdecimal()
-                  or not permissions.accepts(int(category_parts[1]))))
-                    or (category_parts[0] in {"funnel_link_required", "funnel_offer_changed"} and not mode.links)
-                    or (category_parts[0] == "funnel_offer_changed" and
-                        (len(category_parts) != 2 or not category_parts[1].isdecimal()
-                         or not permissions.accepts(int(category_parts[1]))))
-                    or (category_name == _HUB_HOME_FALLBACK_CATEGORY and not mode.soft)
-                    or (category_name.startswith("soft_") and not mode.soft)
-                    or (category_name.startswith("transition_") and not mode.transitions)
-                    or (category_name.startswith("funnel_") and not mode.funnels)
-                    or (category_name.startswith("daily:") and permissions.compact)):
+            if not _platform.notice_allowed(permissions, category_name):
                 notification.status = "superseded"
                 s.commit()
                 return False
@@ -10127,6 +10138,8 @@ def _platform_home(worker, has_soft, page="main"):
         replies = mode.replies and _autoresponder.traffer_autoresponder_feature_enabled_tx(database, worker.tg_id)
         transitions = mode.transitions and _transition_automation_enabled_tx(database)
         lines = ["<b>◈ Proxima Hub</b>", ""]
+        if funnels and not mode.offers:
+            lines.extend(("Конструктор Telegram-воронок", ""))
         if page == "personal":
             lines = ["<b>◎ Профиль</b>", "", html.escape(worker.display_name or "Траффер"),
                      f"Telegram ID · <code>{worker.tg_id}</code>"]
@@ -10138,11 +10151,11 @@ def _platform_home(worker, has_soft, page="main"):
             lines = ["<b>◈ Как подключить воронку</b>", "",
                      "1. Создай отдельного бота в @BotFather командой /newbot.",
                      "2. Нажми «Подключить бота» и пришли токен в личный чат Proxima Hub.",
-                     "3. Выбери ссылку в карточке бота.",
+                     "3. В карточке укажи основную ссылку. Дополнительные кнопки можно добавить с новых строк." if mode.own else "3. Выбери доступную ссылку в карточке.",
                      "4. Открой /admin в своём боте. Замени тексты и пройди воронку в предпросмотре.",
                      "5. Отправь посетителям ссылку «Для трафика» из карточки."]
             if mode.own:
-                lines += ["", "Своя ссылка · видны запуски, показы ссылки и ход заданий. Без проверки подписки и начислений."]
+                lines += ["", "Свои ссылки · видны запуски, показы и прохождение этапов."]
             if mode.links:
                 lines += ["", "Оффер · Hub учитывает заявки или подписчиков по условиям проекта. Показ ссылки сам по себе не оплачивается."]
             rows.append([("◈ Мои боты-воронки" if connected else "+ Подключить бота", "fb:home", "primary")])
@@ -10157,7 +10170,7 @@ def _platform_home(worker, has_soft, page="main"):
                 else:
                     lines.append("Подключи Telegram-бота и настрой задания для посетителей.")
                     if mode.own:
-                        lines.append("Своя ссылка доступна без подписки TikTok.")
+                        lines.append("Добавь свои ссылки, тексты и кнопки.")
                 rows.append([("◈ Мои боты-воронки" if connected else "+ Подключить бота", "fb:home", "primary")])
                 if connected and (not mode.limit or len(connected) < mode.limit):
                     rows.append([("+ Подключить ещё бота", "fb:add")])
@@ -11546,7 +11559,6 @@ async def _deliver_admin_notification(notification_id: int) -> bool:
                     s.commit()
                     return False
             approval_worker_id = None
-            invite_code = ""
             if category.startswith("worker_approval:"):
                 worker_tg_id = int(category.split(":")[1])
                 worker = s.scalar(select(Worker).where(Worker.tg_id == worker_tg_id))
@@ -11556,11 +11568,9 @@ async def _deliver_admin_notification(notification_id: int) -> bool:
                     return False
                 approval_worker_id = worker.id
                 if ":team:" in category:
-                    invite_code = category.split(":team:", 1)[1]
-                    if not _platform.invite_group(_platform.load(s), invite_code):
-                        notification.status = "superseded"
-                        s.commit()
-                        return False
+                    notification.status = "superseded"
+                    s.commit()
+                    return False
 
         failure_kind = "retry"
         retry_at = None
@@ -11582,11 +11592,6 @@ async def _deliver_admin_notification(notification_id: int) -> bool:
                 await send_group_notice(bot, tg_id, text, parse_mode=parse_mode, reply_markup=markup)
             elif approval_worker_id is not None:
                 approval_markup = kb_approval(worker_tg_id, show_soft=_soft_section_enabled())
-                if invite_code:
-                    approval_markup = _platform_ui.keyboard(
-                        [("✓ Одобрить в группу", f"approve:{worker_tg_id}:e:p:team:{invite_code}")],
-                        [("× Отклонить", f"reject:{worker_tg_id}:e:p")],
-                    )
                 await bot.send_message(tg_id, traffic_notice(text), parse_mode=parse_mode,
                                        reply_markup=approval_markup,
                                        disable_web_page_preview=True)
@@ -12375,20 +12380,6 @@ async def on_start(m: Message, state: FSMContext):
             return await m.answer("Анкета временно недоступна.")
         return await _open_traffic_inquiry(m, state, m.from_user.id)
     try:
-        invite_code = ""
-        invite_name = ""
-        if len(start_args) == 2 and start_args[1].startswith("team_"):
-            if m.chat.type != "private":
-                return
-            invite_code = start_args[1][5:]
-            with session() as database:
-                platform = _platform.load(database)
-                team = _platform.invite_group(platform, invite_code)
-                if team:
-                    invite_name = platform["groups"][team]["name"]
-            if not team:
-                return await m.answer("Ссылка больше не действует. Попроси новую у руководителя команды.")
-
         from db import async_get_or_create_worker
         w = await async_get_or_create_worker(m.from_user.id, m.from_user.username, m.from_user.full_name)
 
@@ -12430,20 +12421,13 @@ async def on_start(m: Message, state: FSMContext):
                         now_utc = datetime.now(timezone.utc)
                         last = _utc_aware_datetime(w_db.approval_notified_at)
                         if last and (now_utc - last) < timedelta(hours=APPROVAL_NOTIFY_COOLDOWN_HOURS):
-                            # A pending generic request cannot approve a team membership.
-                            # Deliver the first request for this invite, then keep the cooldown.
-                            notify_allowed = bool(invite_code) and not s_check.scalar(
-                                select(AdminNotification.id).where(
-                                    AdminNotification.category.like(f"worker_approval:{w.tg_id}:%:team:{invite_code}"),
-                                    AdminNotification.sent_at >= now_utc - timedelta(hours=APPROVAL_NOTIFY_COOLDOWN_HOURS),
-                                ).limit(1)
-                            )
+                            notify_allowed = False
             except Exception as e:
                 logging.error(f"[on_start] Failed to update approval_notified_at for worker {w.tg_id}: {e}", exc_info=True)
 
             if not notify_allowed:
                 logging.info(f"[on_start] Skipping admin notification for worker {w.tg_id} due to cooldown")
-                return await m.answer(PENDING, reply_markup=None if invite_code else _traffic_inquiry_start_markup())
+                return await m.answer(PENDING)
             
             # КРИТИЧНО: Используем HTML вместо Markdown для безопасности (избегаем помилок парсинга)
             import html
@@ -12460,20 +12444,12 @@ async def on_start(m: Message, state: FSMContext):
                     f"# ID: <code>{m.from_user.id}</code>\n"
                     f"□ Username: <code>{username_escaped}</code>"
                     f"{group_note}\n\n"
-                    "ⓘ <b>Что делают кнопки</b>\n"
-                    f"<b>«Одобрить»</b> — {html.escape(APPROVAL_ACTION_APPROVE)}\n\n"
-                    "<b>«Одобрить с доступом к Soft»</b> — сразу открывает также раздел TikTok · Proxima Soft.\n\n"
-                    f"<b>«Задать ставку и одобрить»</b> — {html.escape(APPROVAL_ACTION_RATE)}\n\n"
-                    f"<b>«Отклонить»</b> — {html.escape(APPROVAL_ACTION_REJECT)}"
+                    "<b>Выберите доступ</b>\n"
+                    "◈ Воронки · 2 бота, свои ссылки и рассылки.\n"
+                    "▣ Офферы · заработок, статистика и выплаты."
+                    + ("\n◇ Офферы + TikTok · дополнительно кабинет Soft." if _soft_section_enabled() else "")
                 )
                 approval_category = f"worker_approval:{w.tg_id}:{int(last.timestamp()) if last else 0}"
-                if invite_code:
-                    approval_category += f":team:{invite_code}"
-                    approval_text = (
-                        f"+ <b>Заявка в группу · {html.escape(invite_name)}</b>\n\n"
-                        f"◎ {mention}\nTelegram ID · <code>{w.tg_id}</code>\nUsername · {username_escaped}\n\n"
-                        "Проверьте, что человек из команды. После одобрения он получит текущие права группы."
-                    )
                 with session() as notice_session:
                     with safe_begin(notice_session):
                         notification_ids = _queue_admin_notifications_tx(
@@ -12486,10 +12462,14 @@ async def on_start(m: Message, state: FSMContext):
                 # КРИТИЧНО: Логируем ошибку, но не падаем - трафферу все равно показываем PENDING
                 logging.error(f"[on_start] Failed to send admin notification for worker {w.tg_id}: {e}", exc_info=True)
             
-            return await m.answer(PENDING, reply_markup=None if invite_code else _traffic_inquiry_start_markup())
+            return await m.answer(PENDING)
 
         await _install_hub_keyboard(w.tg_id, _worker_can_enter(w, "soft"))
-        if len(start_args) == 2 and start_args[1] == "stats" and _platform.current.get().mode.offers:
+        rights = _platform.current.get().mode
+        if (start_args[1:] in (["stats"], ["buy_traffic"]) and not rights.offers
+                or start_args[1:] == ["funnel"] and not rights.funnels):
+            return await m.answer(_platform.DENIED)
+        if len(start_args) == 2 and start_args[1] == "stats" and rights.offers:
             await _leave_hub_soft(w.tg_id, w)
             await asyncio.to_thread(_set_worker_last_section_sync, w.tg_id, "traffic")
             return await cmd_stats(m, state)
@@ -12522,7 +12502,7 @@ async def on_start(m: Message, state: FSMContext):
             pass  # Если не вдалося отправить - просто логируем
 
 
-_platform_ui.register(dp, lambda tg_id: is_owner(tg_id), lambda: _get_bot_username())
+_platform_ui.register(dp, lambda tg_id: is_owner(tg_id))
 _funnel_ui.register(dp, lambda tg_id: is_owner(tg_id))
 
 
@@ -13042,19 +13022,21 @@ async def cmd_stats(m: Message, state: FSMContext):
 
 @dp.message(Command("approve"))
 async def cmd_approve(m: Message):
-    """Команда /approve <tg_id> [soft] - одобряет траффера (только для администраторов)."""
+    """Одобрение заявки с явным режимом доступа."""
     if not is_admin(m.from_user.id):
         return await m.answer("× Только для администраторов")
     
     parts = m.text.split()
     if len(parts) < 2:
-        return await m.answer("× Использование: /approve <telegram_id> [soft]\n\nПример: /approve 123456789")
+        return await m.answer("× Использование: /approve <telegram_id> [offers|soft|funnel]\n\nПример: /approve 123456789")
     
     try:
         tg_id = int(parts[1])
     except ValueError:
         return await m.answer("× Неправильный формат ID. Используй число.\n\nПример: /approve 123456789")
-    grant_soft = len(parts) >= 3 and parts[2].strip().lower() in {"soft", "+soft"}
+    if len(parts) > 3 or len(parts) == 3 and parts[2] not in {"soft", "+soft", "offers", "funnel"}:
+        return await m.answer("Используй /approve ID offers, /approve ID soft или /approve ID funnel.")
+    grant_soft = len(parts) >= 3 and parts[2] in {"soft", "+soft"}
     if grant_soft and not is_owner(m.from_user.id):
         return await m.answer("× Выдавать доступ к Soft может только владелец.")
     
@@ -13074,7 +13056,7 @@ async def cmd_approve(m: Message):
                 from datetime import datetime, timezone
                 w_refreshed.is_approved = True
                 w_refreshed.is_blocked = False
-                w_refreshed.soft_access = bool(grant_soft)
+                _platform.assign_on_approval(s, w_refreshed, "combo" if grant_soft else "funnel" if len(parts) >= 3 and parts[2] == "funnel" else "offers")
                 # Обычное одобрение всегда означает общую цену офферов.
                 _set_worker_request_rate_tx(s, w_refreshed, None)
                 if w_refreshed.approved_at is None:
@@ -13153,7 +13135,7 @@ async def _show_help_post(bot_obj, worker, topic, *, message=None):
     for key, label in (("start", "Начало работы"), ("links", "Офферы и ссылки"), ("stats", "Статистика"), ("payments", "Выплаты")):
         if key != topic:
             kb.button(text=label, callback_data=f"help:{key}")
-    if _autoresponder.traffer_autoresponder_feature_enabled(worker.tg_id):
+    if _platform.current.get().mode.replies and _autoresponder.traffer_autoresponder_feature_enabled(worker.tg_id):
         kb.button(text="Автоответчик", callback_data="ar:help")
     kb.button(text="‹ К помощи", callback_data="hub:help")
     kb.adjust(1)
@@ -13481,7 +13463,7 @@ def _hub_help_keyboard(worker: Worker) -> InlineKeyboardMarkup:
     if _worker_can_enter(worker, "soft"):
         rows.insert(0, [("🎬 Как оформить заказ TikTok", "help:tiktok")])
     rows.append([("⌂ Главная", "hub:main")])
-    return _hub_notice_keyboard(rows)
+    return _platform.filter_markup(_hub_notice_keyboard(rows), _platform.current.get())
 
 
 @dp.callback_query(F.data == "hub:help")
@@ -13610,16 +13592,15 @@ def _approval_expected_state(callback_data: str | None) -> str | None:
     )
 
 
-@dp.callback_query(F.data.startswith("approve:") | F.data.startswith("approve_soft:"))
+@dp.callback_query(F.data.startswith(("approve:", "approve_soft:", "approve_funnel:")))
 async def cb_approve(c: CallbackQuery):
     if not is_admin(c.from_user.id): return await c.answer("× Только для администраторов", show_alert=True)
     grant_soft = str(c.data or "").startswith("approve_soft:")
-    team_approval = ":team:" in c.data
-    if team_approval and (not is_owner(c.from_user.id) or not c.message or c.message.chat.type != "private"
-                          or not re.fullmatch(r"approve:[0-9]{1,18}:e:p:team:[a-f0-9]{20}", c.data)):
-        return await c.answer("Откройте заявку в личном чате владельца.", show_alert=True)
+    if not re.fullmatch(r"approve(?:_soft|_funnel)?:[1-9][0-9]{0,17}(?::approval:[a-z_]+:[0-9]+)?:e:(?:p|r|pending|rejected)", c.data):
+        return await c.answer("Откройте заявку заново.", show_alert=True)
+    selected = "combo" if grant_soft else "funnel" if c.data.startswith("approve_funnel:") else "offers"
     if grant_soft and not is_owner(c.from_user.id):
-        return await c.answer("× Выдавать доступ к Soft может только владелец.", show_alert=True)
+        return await c.answer(_platform.DENIED, show_alert=True)
     tg_id = parse_callback_int(c.data, 1)
     if tg_id is None:
         return await c.answer("× Ошибка: неправильный формат данных", show_alert=True)
@@ -13641,8 +13622,7 @@ async def cb_approve(c: CallbackQuery):
         try:
             with session() as s:
                 with safe_begin(s):
-                    if team_approval:
-                        begin_sqlite_immediate(s)
+                    begin_sqlite_immediate(s)
                     # Перечитываем траффера из БД для проверки статуса (защита от race condition)
                     w_refreshed = s.scalar(select(Worker).where(Worker.tg_id==tg_id))
                     if not w_refreshed:
@@ -13692,15 +13672,10 @@ async def cb_approve(c: CallbackQuery):
                         await c.answer("× Траффер уже одобрен", show_alert=True)
                         return
                     
-                    team_name = None
-                    if team_approval:
-                        team_name = _platform.approve_invite(s, w_refreshed.id, c.data.rsplit(":", 1)[1])
-                        if not team_name:
-                            return await c.answer("Приглашение или права изменились. Проверьте карточку траффера.", show_alert=True)
                     # Изменяем статус траффера
                     w_refreshed.is_approved = True
                     w_refreshed.is_blocked = False
-                    w_refreshed.soft_access = bool(grant_soft)
+                    _platform.assign_on_approval(s, w_refreshed, selected)
                     # Кнопка «Одобрить» всегда выбирает общую цену оффера.
                     _set_worker_request_rate_tx(s, w_refreshed, None)
                     # КРИТИЧНО: Используем datetime.now(timezone.utc) для получения правильного UTC времени
@@ -13734,7 +13709,7 @@ async def cb_approve(c: CallbackQuery):
                             "status": "Одобрено",
                             "price": "Базовая ставка оффера",
                             "soft_access": "Выдан" if grant_soft else "Только Traffic",
-                            **({"group": team_name} if team_name else {}),
+                            "mode": _platform.PRESETS[selected][0],
                         },
                     )
                     # Транзакция закоммитится автоматически при выходе из with s.begin()
@@ -13779,7 +13754,7 @@ async def cb_approve(c: CallbackQuery):
                                 bot,
                                 c.message.chat.id,
                                 c.message.message_id,
-                                c.message.text + "\n\n✓ Одобрено",
+                                html.escape(c.message.text) + "\n\n✓ Одобрено · " + _platform.PRESETS[selected][0],
                                 reply_markup=None,
                                 parse_mode="HTML"
                             )
@@ -13887,6 +13862,7 @@ async def cb_approve_with_rate(c: CallbackQuery, state: FSMContext):
     kb.adjust(1)
     await c.message.edit_text(
         "₽ *Цена за заявку при одобрении*\n\n"
+        f"Кнопка «Офферы с личной ставкой» {APPROVAL_ACTION_RATE}\n\n"
         f"Траффер: *{worker_name}*\n\n"
         "Введи цену за заявку, например `12` или `12.50`.\n"
         "После ввода траффер будет одобрен. Все его учтённые заявки в открытых офферах "
@@ -13960,7 +13936,12 @@ async def approve_with_rate_save(m: Message, state: FSMContext):
             if _worker_approval_state(worker) != expected_state:
                 await state.clear()
                 return await m.answer("! Статус траффера уже изменён. Цена осталась без изменений.")
+            _lock_worker_open_request_rates_tx(s, worker, refresh_access=True)
+            if _worker_approval_state(worker) != expected_state:
+                await state.clear()
+                return await m.answer("Статус уже изменился.")
             rate_result = _set_worker_request_rate_tx(s, worker, int(rate_cents))
+            _platform.assign_on_approval(s, worker, "offers")
             worker.is_approved = True
             worker.is_blocked = False
             if worker.approved_at is None:
@@ -22345,7 +22326,7 @@ async def adm_approval_worker_card(c: CallbackQuery):
             "",
             f"*Telegram-имя:* {_md_escape(_get_worker_telegram_name(worker).strip())}",
             f"*Статус:* {_adm_approval_status_label(worker)}",
-            f"*Доступ к TikTok:* {'✓ выдан' if bool(getattr(worker, 'soft_access', False)) else '○ только Traffic'}",
+            f"*Доступ к TikTok:* {'✓ выдан' if bool(getattr(worker, 'soft_access', False)) else '○ закрыт'}",
             f"*Telegram ID:* `{worker.tg_id}`",
             f"*Username:* {'@' + _md_escape(username_raw) if username_raw else '—'}",
         ]
@@ -22360,56 +22341,19 @@ async def adm_approval_worker_card(c: CallbackQuery):
         else:
             lines.append(f"• Отказ: {_md_escape(_adm_approval_fmt_dt(rejected_at))}")
 
-        if status_key == "pending":
-            lines.extend([
-                "",
-                "ⓘ *Что делают кнопки*",
-                f"*«Одобрить»* — {APPROVAL_ACTION_APPROVE}",
-                "",
-                "*«Одобрить с доступом к Soft»* — сразу открывает также раздел TikTok · Proxima Soft.",
-                "",
-                f"*«Задать ставку и одобрить»* — {APPROVAL_ACTION_RATE}",
-                "",
-                f"*«Отклонить»* — {APPROVAL_ACTION_REJECT}",
-            ])
-
+        if status_key in {"pending", "rejected"}:
+            lines.extend(["", "Выберите доступ. Воронки включают два бота, свои ссылки и рассылки."])
+        else:
+            lines.append(f"\n*Режим:* {_md_escape(_platform.title(_platform.policy(s_db, worker.id).mode))}")
         text = "\n".join(lines)
-
         kb = InlineKeyboardBuilder()
-        if status_key == "pending":
-            kb.row(
-                InlineKeyboardButton(
-                    text="✓ Одобрить",
-                    callback_data=f"approve:{worker.tg_id}:approval:{filter_key}:{page}:e:p",
-                ),
-                InlineKeyboardButton(
-                    text="₽ Задать ставку и одобрить",
-                    callback_data=f"approve_rate:{worker.tg_id}:approval:{filter_key}:{page}:e:p",
-                ),
-            )
-            if _soft_section_enabled():
-                kb.row(InlineKeyboardButton(text="✓ Одобрить с доступом к Soft",
-                    callback_data=f"approve_soft:{worker.tg_id}:approval:{filter_key}:{page}:e:p"))
-            kb.row(
-                InlineKeyboardButton(
-                    text="× Отклонить",
-                    callback_data=f"reject:{worker.tg_id}:approval:{filter_key}:{page}:e:p",
-                ),
-            )
-        elif status_key == "rejected":
-            kb.row(
-                InlineKeyboardButton(
-                    text="✓ Одобрить",
-                    callback_data=f"approve:{worker.tg_id}:approval:{filter_key}:{page}:e:r",
-                ),
-                InlineKeyboardButton(
-                    text="₽ Задать ставку и одобрить",
-                    callback_data=f"approve_rate:{worker.tg_id}:approval:{filter_key}:{page}:e:r",
-                ),
-            )
-            if _soft_section_enabled():
-                kb.row(InlineKeyboardButton(text="✓ Одобрить с доступом к Soft",
-                    callback_data=f"approve_soft:{worker.tg_id}:approval:{filter_key}:{page}:e:r"))
+        if status_key in {"pending", "rejected"}:
+            choice = kb_approval(worker.tg_id, show_soft=_soft_section_enabled(),
+                                 origin=f":approval:{filter_key}:{page}", rejected=status_key == "rejected")
+            for row in choice.inline_keyboard:
+                kb.row(*row)
+        elif is_owner(c.from_user.id):
+            kb.row(InlineKeyboardButton(text="◈ Личный доступ", callback_data=f"pa:view:u{worker.id}"))
         kb.row(InlineKeyboardButton(text="← К списку", callback_data=f"adm_approvals:{filter_key}:{page}"))
 
         w = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
@@ -25474,10 +25418,6 @@ def _offer_copy_source(*, owner_view: bool, source_id: int | None = None) -> dic
         }
         if owner_view:
             draft["customer_price"] = str(Decimal(offer.customer_rate_cents) / 100)
-            for key, group in _platform.load(s)["groups"].items():
-                if offer.id in group["offers"]:
-                    draft["platform_group"] = key
-                    break
         return draft
 
 
@@ -26195,23 +26135,12 @@ async def _show_offer_preview(
             "владельца. До подтверждения он не запустится.\n"
         )
 
-    groups = await asyncio.to_thread(_platform.groups) if owner_view else {}
-    group_id = data.get("platform_group")
-    if owner_view and (groups or group_id):
-        if group_id:
-            group_name = _md_escape(groups.get(group_id, "группа удалена, выбери заново"))
-            text += (f"\n◎ Доступ · только группа *{group_name}*.\n"
-                     "Для группы включатся ссылки офферов. В каталоге останутся только закреплённые проекты.\n")
-        else:
-            text += "\n◎ Доступ · общий каталог.\n"
     text += f"\n▤ *Описание*\n{desc if desc else 'Не указано.'}"
     
     kb = InlineKeyboardBuilder()
     preview_id = secrets.token_hex(8)
     await state.update_data(offer_preview_id=preview_id)
     kb.button(text="Создать оффер", callback_data=f"adm_offer_confirm_create:{preview_id}", style="success")
-    if owner_view and (groups or group_id):
-        kb.button(text="◎ Выбрать доступ", callback_data=f"adm_offer_group:{preview_id}:list:0")
     if copy_id:
         kb.button(text="↻ Изменить канал", callback_data=f"adm_create_offer_copy_channel:{preview_id}")
     kb.button(text="≋ Изменить описание", callback_data="adm_offer_edit")
@@ -26228,32 +26157,6 @@ async def _show_offer_preview(
             text += "\n\n! Предпросмотр изображения недоступен. Можно заменить его перед созданием."
 
     await message_obj.answer(text, reply_markup=kb.as_markup(), parse_mode="Markdown", disable_web_page_preview=True)
-
-
-@dp.callback_query(F.data.regexp(r"^adm_offer_group:[a-f0-9]{16}:(?:list|set):[0-9]{1,10}$"))
-async def choose_offer_group(c: CallbackQuery, state: FSMContext):
-    if not is_owner(c.from_user.id) or not c.message or c.message.chat.type != "private":
-        return await c.answer("Доступ владельца.", show_alert=True)
-    _, preview, action, value = c.data.split(":")
-    data = await state.get_data()
-    if preview != data.get("offer_preview_id") or await state.get_state() != CreateOffer.preview.state:
-        return await c.answer("Предпросмотр устарел.", show_alert=True)
-    groups = await asyncio.to_thread(_platform.groups)
-    if action == "set":
-        if value != "0" and value not in groups:
-            return await c.answer("Группа удалена. Выбери другую.", show_alert=True)
-        await state.update_data(platform_group=None if value == "0" else value)
-        await c.answer()
-        return await _show_offer_preview(c.message, state, viewer_tg_id=c.from_user.id, private_chat=True)
-    page = min(int(value), max(0, (len(groups) - 1) // 8))
-    prefix = f"adm_offer_group:{preview}"
-    rows = [[("Общий каталог", f"{prefix}:set:0")]]
-    rows.extend([("Только · " + name, f"{prefix}:set:{key}")] for key, name in list(groups.items())[page*8:page*8+8])
-    rows.append([(title, f"{prefix}:list:{index}") for title, index in (("‹ Ранее", page-1), ("Далее ›", page+1))
-                 if 0 <= index * 8 < len(groups)])
-    await c.answer()
-    await c.message.answer("Кому будет доступен оффер? Выбор появится в предпросмотре.",
-                           reply_markup=_platform_ui.keyboard(*rows))
 
 
 @dp.callback_query(F.data.regexp(r"^adm_create_offer_copy_channel:[a-f0-9]{16}$"))
@@ -26987,10 +26890,6 @@ async def adm_offer_confirm_create(c: CallbackQuery, state: FSMContext):
                     s.add(ofr)
                     try:
                         s.flush()
-                        if group_id := data.get("platform_group"):
-                            if not is_owner(c.from_user.id) or not _platform.bind_new_offer(s, group_id, ofr.id):
-                                s.rollback()
-                                return await c.answer("Группа недоступна. Выбери доступ заново.", show_alert=True)
                         try:
                             with s.begin_nested():
                                 _channel_admins.register_offer_channel_tx(s, validated_channel_id, chat_title)
@@ -27069,7 +26968,6 @@ async def adm_offer_confirm_create(c: CallbackQuery, state: FSMContext):
                                 "price": f"{fmt_price(price_from_cents(int(draft_rate_cents)))} руб.",
                                 "billing_basis": draft_billing_basis,
                                 "join_mode": _join_mode_for_basis(draft_billing_basis),
-                                "group": data.get("platform_group") or "Общий каталог",
                             },
                         )
                         s.commit()
@@ -32482,7 +32380,7 @@ async def adm_worker_access(c: CallbackQuery):
 
     if owner:
         denied = bool(reply and reply.denied)
-        rows.append([InlineKeyboardButton(text="◈ Режим и группа", callback_data=f"pa:view:u{worker_id}")])
+        rows.append([InlineKeyboardButton(text="◈ Личный доступ", callback_data=f"pa:view:u{worker_id}")])
         lines.append("Режим · " + _platform.title(worker_mode))
         lines.append("Офферы и доход · " + ("доступны" if worker_mode.offers else "скрыты режимом"))
         ar_status = (
@@ -38664,7 +38562,7 @@ async def adm_broadcast(c: CallbackQuery, state: FSMContext):
     kb.adjust(1, 1, 1, 1)
     await c.message.edit_text(
         "▸ *Рассылка трафферам*\n\n"
-        "Здесь можно отправить одно сообщение выбранной группе одобренных трафферов.\n"
+        "Сообщение получат только одобренные трафферы с доступом к офферам.\n"
         "Выбери аудиторию и отправь текст. Перед запуском бот покажет число получателей и попросит подтвердить рассылку.",
         reply_markup=kb.as_markup(),
         parse_mode="Markdown",
@@ -38969,6 +38867,13 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
         else None
     )
 
+    def can_receive(worker):
+        with session() as s:
+            current = s.get(Worker, worker.id)
+            return (current and current.tg_id == worker.tg_id and current.is_approved and not current.is_blocked
+                    and _platform.policy(s, current.id, tg_id=current.tg_id).mode.offers)
+
+    skipped_access = 0
     for idx, w in enumerate(workers, start=1):
         # A long broadcast must not keep using delegated authority after the
         # owner revokes it. Recheck in small batches without adding one DB
@@ -38982,6 +38887,9 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
             break
         processed = idx
         try:
+            if not can_receive(w):
+                skipped_access += 1
+                continue
             await bot.send_message(w.tg_id, broadcast_text, parse_mode=None)
             sent += 1
             _mark_broadcast_success(w.id)
@@ -38994,6 +38902,9 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
             )
             await asyncio.sleep(wait_time)
             try:
+                if not can_receive(w):
+                    skipped_access += 1
+                    continue
                 await bot.send_message(w.tg_id, broadcast_text, parse_mode=None)
                 sent += 1
                 _mark_broadcast_success(w.id)
@@ -39045,6 +38956,8 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
         f"→ Успешно отправлено: {fmt_count(sent)}\n"
         f"» Пропущено до /start: {fmt_count(skipped_not_started)}"
     )
+    if skipped_access:
+        final_text += f"\n» Изменили доступ: {fmt_count(skipped_access)}"
     if failed > 0:
         final_text += f"\n× Не доставлено: {fmt_count(failed)}"
         details = []

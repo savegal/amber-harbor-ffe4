@@ -87,18 +87,14 @@ def main() -> int:
     assert ("←", "test:0") not in first_page
     assert ("→", "test:2") not in last_page
 
-    # Approval copy and labels stay identical between notification and card flows.
-    assert ("₽ Задать ставку и одобрить", "approve_rate:123:e:p") in _buttons(kb_approval(123))
-    assert APPROVAL_ACTION_APPROVE and APPROVAL_ACTION_RATE and APPROVAL_ACTION_REJECT
-    start_source = inspect.getsource(app.on_start)
-    moderation_source = inspect.getsource(app.adm_approval_worker_card)
-    for constant_name in (
-        "APPROVAL_ACTION_APPROVE",
-        "APPROVAL_ACTION_RATE",
-        "APPROVAL_ACTION_REJECT",
-    ):
-        assert constant_name in start_source
-        assert constant_name in moderation_source
+    # The direct request and moderation card share the same three explicit choices.
+    direct = _buttons(kb_approval(123))
+    card = _buttons(kb_approval(123, origin=":approval:pending:0"))
+    for slug in ("approve_funnel", "approve", "approve_soft", "reject"):
+        assert any(data == f"{slug}:123:e:p" for _, data in direct)
+        assert any(data == f"{slug}:123:approval:pending:0:e:p" for _, data in card)
+    assert ("₽ Офферы с личной ставкой", "approve_rate:123:approval:pending:0:e:p") in card
+    assert all("approve_soft:" not in str(data) for _, data in _buttons(kb_approval(123, show_soft=False)))
 
     # Both the button and documented dash shortcut really create an empty description.
     assert "Пропустить" in ASK_OFFER_DESC and "«-»" in ASK_OFFER_DESC

@@ -91,6 +91,8 @@ def set_preference(tg_id: int, key: str, value) -> dict:
 
 
 def daily_candidates(category: str) -> list:
+    from platform_access import policy
+
     # Join on the exact textual key. A malformed suffix must never be cast
     # to bigint or prevent other recipients from receiving their summaries.
     query = (select(Worker, Setting.value)
@@ -102,7 +104,7 @@ def daily_candidates(category: str) -> list:
     with session() as s:
         result = []
         for worker, raw in s.execute(query):
-            if parse_preferences(raw)["daily"]:
+            if parse_preferences(raw)["daily"] and not policy(s, worker.id, tg_id=worker.tg_id).compact:
                 result.append(worker)
                 if len(result) == 20:
                     break

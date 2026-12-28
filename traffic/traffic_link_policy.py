@@ -107,7 +107,7 @@ def message_link_targets(message):
             yield f"tg://user?id={entity.user.id}"
 
 
-def known_urls(s, worker_id):
+def known_urls(s, worker_id, *, offers_only=False):
     from offer_tool_links import valid_link
     from platform_access import policy
 
@@ -118,6 +118,8 @@ def known_urls(s, worker_id):
         WorkerOfferLink.revoked_at.is_(None),
     ))
     known = {reference_key(link.invite_link) for link, offer in rows if valid_link(link, worker_id, offer)}
+    if offers_only:
+        return known
     from funnel_models import FunnelBot, worker_funnels
     for funnel in worker_funnels(s, worker_id):
         bot = s.get(FunnelBot, funnel.bot_id) if funnel.bot_id else None
@@ -167,6 +169,39 @@ def allows_input(s, worker, texts=(), urls=(), *, previous_texts=(), previous_ur
     if permission.grace:
         known.update(reference_key(value) for value in previous_urls)
         known.update(reference_key(value) for text in previous_texts for _, _, value in reference_spans(text))
+    return all(is_allowed(value, known) for value in refs)
+
+
+def funnel_permission(s, worker):
+    from platform_access import policy
+
+    mode = policy(s, worker.id, tg_id=worker.tg_id).mode
+    if not mode.funnels or mode.offer_only:
+        return LinkAccess(False, False, True)
+    if mode.own:
+        return LinkAccess(True, False, True)
+    # Installs with no configured link rule keep their previous behaviour.
+    return access(s, worker.tg_id)
+
+
+def funnel_known(s, worker_id):
+    from platform_access import policy
+
+    return known_urls(s, worker_id, offers_only=policy(s, worker_id).mode.offer_only)
+
+
+def funnel_allows(s, worker, texts=(), urls=(), **previous):
+    from platform_access import policy
+
+    mode = policy(s, worker.id, tg_id=worker.tg_id).mode
+    if not mode.funnels:
+        return False
+    if mode.own:
+        return True
+    if not mode.offer_only:
+        return allows_input(s, worker, texts, urls, **previous)
+    known = funnel_known(s, worker.id)
+    refs = [*urls, *(value for text in texts for _, _, value in reference_spans(text))]
     return all(is_allowed(value, known) for value in refs)
 
 
@@ -403,7 +438,10 @@ def clean_saved_settings(after_id=0, limit=50):
             if worker is None:
                 continue
             from funnel_models import worker_funnels
-            funnels = worker_funnels(s, worker_id, lock=True)
+            from platform_access import policy
+            mode = policy(s, worker_id, tg_id=tg_id).mode
+            # The subscription cleaner must never rewrite builder-owned templates.
+            funnels = [] if not mode.funnels or mode.own or mode.offer_only else worker_funnels(s, worker_id, lock=True)
             template = s.get(FunnelTemplate, worker_id, with_for_update=True)
             known = known_urls(s, worker_id)
             for funnel in funnels:

@@ -23,6 +23,7 @@ from funnel_dialog import (
 )
 from funnel_editor import telegram_post
 from funnel_models import ExtraFunnel, bot_funnel
+from funnel_metrics import membership
 from funnel_models import Funnel, FunnelBot, FunnelOutbox, FunnelViewer
 from funnel_delivery import (
     deliver_broadcast, deliver_outbox, download_attachment, download_phrases, send_payload, update_outbox_result,
@@ -153,6 +154,13 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
         screen.markup.inline_keyboard.append(row)
 
     async def handle(bot, update):
+        member = getattr(update, "my_chat_member", None)
+        if member:
+            old, new = member.old_chat_member.status, member.new_chat_member.status
+            if (member.chat.type == "private" and member.chat.id != owner_id
+                    and (old == "kicked") != (new == "kicked")):
+                await db(membership, bot_id, generation, member.chat.id, update.update_id, member.date, new == "kicked")
+            return
         query = update.callback_query
         message = update.message or (query.message if query else None)
         if not message or message.chat.type != "private":
@@ -168,7 +176,9 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
         if data.startswith("fa:") or (not query and (command == "/admin" or command == "/start" and payload == "admin")):
             if uid != owner_id:
                 if query:
-                    await bot.answer_callback_query(query.id, "Действие недоступно.", show_alert=True)
+                    await bot.answer_callback_query(query.id, "Пока недоступно.", show_alert=True)
+                else:
+                    await bot.send_message(uid, "Пока недоступно.")
                 return
             args = data.split(":")[1:] if query else ["home"]
             version = None
@@ -345,12 +355,13 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
                     configured = True
                 poll_timeout = await db(next_poll_timeout, bot_id, generation)
                 updates = await bot.get_updates(offset=offset, timeout=poll_timeout, request_timeout=poll_timeout + 8,
-                                                allowed_updates=["message", "callback_query"])
+                                                allowed_updates=["message", "callback_query", "my_chat_member"])
                 await db(change_status, bot_id, generation, "online")
                 groups = {}
                 for update in updates:
                     message = update.message or (update.callback_query.message if update.callback_query else None)
-                    groups.setdefault(message.chat.id if message else 0, []).append(update)
+                    origin = message or getattr(update, "my_chat_member", None)
+                    groups.setdefault(origin.chat.id if origin else 0, []).append(update)
                 concurrency = asyncio.Semaphore(12)
 
                 async def handle_group(items):
@@ -532,6 +543,8 @@ def missing_schema_items(target_engine=None) -> list[str]:
         funnel_models.FunnelBot.__tablename__,
         funnel_models.FunnelViewer.__tablename__,
         funnel_models.FunnelExposure.__tablename__,
+        funnel_models.FunnelContact.__tablename__,
+        funnel_models.FunnelEvent.__tablename__,
         funnel_models.FunnelMedia.__tablename__,
         funnel_models.FunnelBroadcast.__tablename__,
         funnel_models.FunnelBroadcastDelivery.__tablename__,
