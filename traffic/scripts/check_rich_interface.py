@@ -271,6 +271,13 @@ async def checks():
         parsed = CheckedRich(worker_html)
         access_route = f"adm_wr:{wid}:pg:3"
         assert access_route in parsed.callbacks
+        picker = f"pa:view:u{wid}:pg:3"
+        assert picker not in parsed.callbacks
+        first = worker_call.reply_markup.inline_keyboard[0]
+        assert [(b.text, b.callback_data) for b in first] == [("◈ Тип доступа", picker)]
+        await fixture.feed(bot, 999, picker)
+        choices = callbacks(rich_calls(api)[-1].reply_markup)
+        assert {k.split(":")[4] for k in choices if ":type:" in k} == {"full", "offers", "funnel"}
         assert all(not data.startswith("adm_war:") for data in parsed.callbacks)
         assert all(not data.startswith("adm_war:") for data in callbacks(worker_call.reply_markup))
         assert "adm_workers:page:3" in callbacks(worker_call.reply_markup)

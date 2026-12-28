@@ -666,7 +666,7 @@ def owner_view(action):
                   for item in connected[:8] if not identity and live_bot(s, item)],
                 ((("⊘ Закрыть доступ" if enabled else "✓ Разрешить доступ"), f"afb:access:{worker.id}:{int(not enabled)}{suffix}"),),
                 (("Отвязать бота", f"afb:unlink:{worker.id}{suffix}"),) if identity else (),
-                (("◈ Личный доступ", f"pa:view:u{worker.id}"),),
+                (("◈ Тип доступа", f"pa:view:u{worker.id}", "primary"),) if worker.tg_id not in CFG.ADMIN_IDS else (),
                 (("‹ Доступы и лимиты", f"adm_wr:{worker.id}"), ("Реестр ботов", "afb:home")),
             )
         page = int(value or 0)

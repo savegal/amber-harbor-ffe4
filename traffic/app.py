@@ -12517,7 +12517,8 @@ async def on_start(m: Message, state: FSMContext):
             _platform.current.reset(auto_token)
 
 
-_platform_ui.register(dp, lambda tg_id: is_owner(tg_id))
+_platform_ui.register(dp, lambda tg_id: is_owner(tg_id),
+                      lambda owner, state: _enter_owner_workspace(owner, state))
 _funnel_ui.register(dp, lambda tg_id: is_owner(tg_id))
 
 
@@ -22368,8 +22369,8 @@ async def adm_approval_worker_card(c: CallbackQuery):
                                  origin=f":approval:{filter_key}:{page}", rejected=status_key == "rejected")
             for row in choice.inline_keyboard:
                 kb.row(*row)
-        elif is_owner(c.from_user.id):
-            kb.row(InlineKeyboardButton(text="◈ Тип доступа", callback_data=f"pa:view:u{worker.id}"))
+        elif is_owner(c.from_user.id) and not is_owner(worker.tg_id):
+            kb.row(_platform_ui.type_button(worker.id))
         kb.row(InlineKeyboardButton(text="← К списку", callback_data=f"adm_approvals:{filter_key}:{page}"))
 
         w = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
@@ -31527,6 +31528,7 @@ async def adm_workers_page(c: CallbackQuery):
     
     with session() as s:
         workers = s.scalars(select(Worker)).all()
+        platform = _platform.load(s) if is_owner(c.from_user.id) else None
         # В закрытых офферах окончательное количество заявок хранится отдельно.
         # Поэтому сортировка по простому COUNT(Lead) расходилась с карточкой
         # траффера. Здесь используем тот же эффективный ledger, что и в ней.
@@ -31559,7 +31561,14 @@ async def adm_workers_page(c: CallbackQuery):
         if len(name) > 22:
             name = name[:21] + "…"
         leads_count = int(leads_by_worker.get(int(w.id), 0) or 0)
-        return _telegram_button_text(f"{status} {name} · {fmt_count(leads_count)} заявок")
+        badge = ""
+        if platform and w.is_approved and not w.is_blocked:
+            if is_owner(w.tg_id):
+                badge = " · Владелец"
+            else:
+                kind = _platform.worker_type(_platform.resolve(platform, w.id).mode, w)
+                badge = " · " + {"full": "Полный", "offers": "Офферы", "funnel": "Воронки"}.get(kind, "Свой")
+        return _telegram_button_text(f"{status} {name}{badge} · {fmt_count(leads_count)} заявок")
     
     def callback_data(w):
         return _worker_card_callback(w.id, page)
@@ -31585,7 +31594,7 @@ async def adm_workers_page(c: CallbackQuery):
     pending_count = sum(1 for worker in workers if not worker.is_approved and not worker.is_blocked)
     blocked_count = sum(1 for worker in workers if worker.is_blocked)
     card_hint = (
-        "В карточке можно управлять доступом, ставкой, балансом, выплатами, реквизитами и ссылками."
+        "Для смены доступа выбери траффера и нажми «◈ Тип доступа» под карточкой."
         if is_owner(c.from_user.id)
         else "В карточке отображаются только данные и действия, разрешённые владельцем для твоей роли."
     )
@@ -31593,7 +31602,7 @@ async def adm_workers_page(c: CallbackQuery):
         "◎ *Трафферы*\n\n"
         f"Всего: *{fmt_count(len(workers))}* · ✓ одобрено: *{fmt_count(approved_count)}* · "
         f"◌ ожидают: *{fmt_count(pending_count)}* · ⊘ заблокировано: *{fmt_count(blocked_count)}*\n"
-        "На кнопках — учтённые заявки с учётом пересечений и закрытых проектов.\n"
+        "Количество заявок учитывает пересечения и закрытые проекты.\n"
         f"{card_hint}\n"
         f"\n▤ Страница *{fmt_count(page + 1)} из {fmt_count(total_pages)}*\n"
         + ("∅ Трафферов пока нет." if not workers else "Выбери траффера:"),
@@ -32156,7 +32165,7 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         if HUB_FEATURES.teamleads and teamlead_is_active else ""
     )
 
-    type_label = _platform.worker_title(worker_mode, w)
+    type_label = "Владелец" if is_owner(w.tg_id) else _platform.worker_title(worker_mode, w)
     worker_soft_access = worker_mode.soft and _worker_can_enter(w, "soft")
     soft_info = await _fetch_soft_member_summary(int(w.tg_id)) if _soft_section_enabled() else None
     soft_sub_label = (
@@ -32224,10 +32233,6 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
     delegated_self_target = _teamlead_self_management_denied(c.from_user.id, w)
 
     kb = InlineKeyboardBuilder()
-    show_type = is_owner(c.from_user.id) and not is_owner(w.tg_id) and w.is_approved and not w.is_blocked
-    if show_type:
-        kb.button(text="◈ Тип доступа", callback_data=refresh_callback.replace("adm_w:", "pa:view:u", 1),
-                  style=INLINE_BUTTON_STYLE_PRIMARY)
     if not is_owner(w.tg_id) and (
         is_owner(c.from_user.id) or viewer_permissions & {"workers.limits", "workers.block", "links.manage"}
     ):
@@ -32308,6 +32313,10 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
     kb.adjust(2, 2, 2, 1, 1, 1, 1, 1)
 
     markup = kb.as_markup()
+    # Keep this action in the first keyboard row for both rich and plain cards.
+    if is_owner(c.from_user.id) and not is_owner(w.tg_id):
+        suffix = refresh_callback.removeprefix(f"adm_w:{wid}")
+        markup.inline_keyboard.insert(0, [_platform_ui.type_button(wid, suffix)])
     panel = markdown_card(
         text, markup,
         sections={
@@ -32320,7 +32329,7 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
             "₽ *Финансы*": "Финансы и выплаты",
         },
         actions={
-            "main": {"adm_worker_profile", "adm_wr", "adm_soft_profile", "pa"},
+            "main": {"adm_worker_profile", "adm_wr", "adm_soft_profile"},
             "Профиль и доступ": {"adm_transition"},
             "Ставки": {"adm_worker_rate", "adm_worker_rate_reset", "adm_worker_sub_rate", "adm_worker_sub_rate_reset"},
             "Уведомления": {"adm_wln"},
@@ -32403,8 +32412,7 @@ async def adm_worker_access(c: CallbackQuery):
 
     if owner:
         denied = bool(reply and reply.denied)
-        if worker.is_approved and not worker.is_blocked:
-            add("◈ Тип доступа", f"pa:view:u{worker_id}", "primary")
+        rows.append([_platform_ui.type_button(worker_id, suffix)])
         lines.append("Тип доступа · " + _platform.worker_title(worker_mode, worker))
         lines.append("Офферы и доход · " + ("доступны" if worker_mode.offers else "скрыты режимом"))
         ar_status = (
@@ -34798,6 +34806,8 @@ async def adm_worker_profile(c: CallbackQuery):
         )
         
         kb = InlineKeyboardBuilder()
+        if is_owner(c.from_user.id) and not is_owner(w.tg_id):
+            kb.row(_platform_ui.type_button(w.id, _append_source_page("", _extract_source_page(c.data))))
         if _worker_has_public_contact_link(w):
             kb.button(text="· Открыть аккаунт", url=_build_worker_contact_url(w))
         else:
@@ -34871,6 +34881,8 @@ async def adm_worker_profile_by_tg(c: CallbackQuery):
         )
         
         kb = InlineKeyboardBuilder()
+        if is_owner(c.from_user.id) and not is_owner(w.tg_id):
+            kb.row(_platform_ui.type_button(w.id, _append_source_page("", _extract_source_page(c.data))))
         if _worker_has_public_contact_link(w):
             kb.button(text="· Открыть аккаунт", url=_build_worker_contact_url(w))
         else:

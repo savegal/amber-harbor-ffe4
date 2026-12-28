@@ -14,6 +14,7 @@ from autoresponder_presentation import rich_article
 from admin_audit import add_admin_audit_tx
 from config import CFG
 from db import Setting, Worker, begin_sqlite_immediate, session
+from keyboards import kb_approval
 from utils import edit_panel
 
 
@@ -26,6 +27,10 @@ def keyboard(*rows):
         [InlineKeyboardButton(text=label, callback_data=route, style=style[0] if style else None)
          for label, route, *style in row] for row in rows if row
     ])
+
+
+def type_button(worker_id, suffix=""):
+    return InlineKeyboardButton(text="◈ Тип доступа", callback_data=f"pa:view:u{worker_id}{suffix}", style="primary")
 
 
 def _scope(s, data, scope):
@@ -155,9 +160,18 @@ def view(scope="all", section="view", page=0, *, suffix=""):
             return text, keyboard(*rows, [("‹ Панель владельца", "hub:owner")])
 
         worker = s.get(Worker, int(key)) if scope != "all" else None
-        if worker and (not worker.is_approved or worker.is_blocked):
-            return (f"<b>◈ Тип доступа</b>\n{escape(name)}\n\nСначала одобри заявку или сними блокировку.",
-                    keyboard([("‹ К карточке", f"adm_w:{key}{suffix}")]))
+        if worker:
+            back = ([("‹ К профилю TikTok", f"adm_soft_profile:{key}")] if suffix == ":soft"
+                    else [("‹ К карточке", f"adm_w:{key}{suffix}")])
+            heading = f"<b>◈ Тип доступа</b>\n{escape(name)}\n\n"
+            if worker.is_blocked:
+                action = (("Доступы и лимиты", f"adm_wr:{key}") if worker.is_approved else
+                          ("К отклонённой заявке", f"adm_approval_worker:{worker.tg_id}:rejected:0"))
+                return heading + "Доступ закрыт. Сначала проверь блокировку или отказ.", keyboard([action], back)
+            if not worker.is_approved:
+                approval = kb_approval(worker.tg_id, show_soft="full" in access.auto_choices())
+                approval.inline_keyboard.extend(keyboard(back).inline_keyboard)
+                return heading + "Заявка ждёт решения. Выбери тип доступа для одобрения.", approval
 
         text += _summary(mode)
         if section == "sources":
@@ -216,7 +230,7 @@ def view(scope="all", section="view", page=0, *, suffix=""):
             rows.append([(("✓ " if slug == active else "") + label, ask("type", slug))])
         if worker:
             rows.append([("⚙ Настройки воронок", f"pa:options:{scope}{suffix}")])
-            rows.append([("‹ К карточке", f"adm_w:{key}{suffix}")])
+            rows.append(back)
         else:
             rows.extend([[(auto_button(data), "pa:auto:all")],
                          [("≋ Разделы и лимиты", "pa:options:all")],
@@ -227,7 +241,7 @@ def view(scope="all", section="view", page=0, *, suffix=""):
         return text, keyboard(*rows)
 
 
-def register(dp, is_owner):
+def register(dp, is_owner, enter_owner_workspace):
     async def panel(event, scope, section="view", page=0, note="", *, suffix=""):
         if section == "metrics" and scope == "all":
             from funnel_metrics import owner_summary
@@ -242,6 +256,7 @@ def register(dp, is_owner):
         else:
             await event.answer(note + text, reply_markup=markup, parse_mode="HTML")
 
+    @dp.callback_query(F.data.startswith("hub:worker-type:"))
     @dp.callback_query(F.data.startswith("pa:"))
     async def action(c, state):
         if not is_owner(c.from_user.id) or not c.message or c.message.chat.type != "private":
@@ -249,7 +264,21 @@ def register(dp, is_owner):
         with session() as s:
             owner = s.scalar(select(Worker).where(Worker.tg_id == c.from_user.id))
         try:
-            origin = re.search(r":(?:pg|team):[0-9]{1,7}$", c.data)
+            if c.data.startswith("hub:worker-type:"):
+                # Soft identifies members by Telegram ID. Hub uses a separate worker primary key.
+                raw = c.data.removeprefix("hub:worker-type:")
+                if not owner or not re.fullmatch(r"[1-9][0-9]{0,18}", raw) or int(raw) > 2**63 - 1:
+                    raise ValueError("Открой карточку траффера заново.")
+                with session() as s:
+                    worker_id = s.scalar(select(Worker.id).where(Worker.tg_id == int(raw)))
+                if not worker_id:
+                    raise ValueError("Траффер ещё не зарегистрирован в Hub. Попроси его нажать /start.")
+                if int(raw) in CFG.ADMIN_IDS:
+                    raise ValueError("Доступ владельца менять нельзя.")
+                await c.answer()
+                await enter_owner_workspace(owner, state)
+                return await panel(c, f"u{worker_id}", suffix=":soft")
+            origin = re.search(r":(?:(?:pg|team):[0-9]{1,7}|soft)$", c.data)
             suffix = origin.group() if origin else ""
             _, section, scope, *args = c.data.removesuffix(suffix).split(":")
             if section == "save":

@@ -162,9 +162,28 @@ async def check_ui():
         assert URL in hub.worker_card(USER, "home")[1]
         assert "Мой канал" in admin_action(BOT, 1, USER, ["preview", "intro"]).text
         # One existing worker can move between all three types without reapproval.
+        _, keys = await event(OWNER.id, data="hub:owner:people")
+        people_route = next(k for k in keys if k.endswith(":adm_workers"))
+        text, keys = await event(OWNER.id, data=people_route)
+        assert "Тип доступа" in text and f"adm_w:{wid}:pg:0" in keys, (text, keys)
+        _, keys = await event(OWNER.id, data=f"adm_w:{wid}:pg:0")
+        assert keys[0] == f"pa:view:u{wid}:pg:0"
+        for profile in (f"adm_worker_profile:{wid}:pg:7", f"adm_worker_profile_by_tg:{USER}"):
+            _, keys = await event(OWNER.id, data=profile)
+            assert keys[0].startswith(f"pa:view:u{wid}"), keys
+        assert access.DENIED in (await event(USER, data=f"hub:worker-type:{USER}"))[0]
+        assert "нельзя" in (await event(OWNER.id, data=f"hub:worker-type:{OWNER.id}"))[0]
+        assert "не зарегистрирован" in (await event(OWNER.id, data="hub:worker-type:9900000000"))[0]
+        text, keys = await event(OWNER.id, data=f"hub:worker-type:{USER}")
+        assert str(USER) in text and f"adm_soft_profile:{wid}" in keys, (text, keys)
+        assert [k.split(":")[4] for k in keys if ":type:" in k] == ["full", "offers", "funnel"]
+        _, soft_confirm = await event(OWNER.id, data=next(k for k in keys if ":type:funnel:" in k))
+        assert soft_confirm[1] == f"pa:view:u{wid}:soft"
+        _, soft_keys = await event(OWNER.id, data=soft_confirm[0])
+        assert f"adm_soft_profile:{wid}" in soft_keys and access.for_user(USER).mode.limit == 2
         _, keys = await event(OWNER.id, data=f"adm_w:{wid}:pg:7")
         picker = f"pa:view:u{wid}:pg:7"
-        assert picker in keys, (keys, responses)
+        assert keys[0] == picker, (keys, responses)
         _, keys = await event(OWNER.id, data=picker)
         with db.session() as s, s.begin():
             history_ids = []
@@ -233,6 +252,10 @@ async def check_ui():
                 assert not pending.is_approved
                 notice = s.scalar(select(db.AdminNotification.id).where(
                     db.AdminNotification.category == f"worker_approval:{uid}:0"))
+            _, card_keys = await event(OWNER.id, data=f"adm_w:{pending.id}")
+            assert card_keys[0] == f"pa:view:u{pending.id}"
+            _, pending_keys = await event(OWNER.id, data=card_keys[0])
+            assert pending_keys[:3] == [f"{action}:{uid}:e:p" for action in ("approve_soft", "approve", "approve_funnel")]
             for callback in ("fb:home", "offer_take:1", "pa:view:all"):
                 result, _ = await event(uid, data=callback)
                 assert access.DENIED in result, (uid, callback, result)
@@ -272,6 +295,9 @@ async def check_ui():
         with patch.object(app, "_schedule_admin_notification_delivery") as scheduled:
             await event(9206, text="/start")
             scheduled.assert_called_once()
+        _, blocked = await event(OWNER.id, data="hub:worker-type:9204")
+        assert not any(":type:" in k or k.startswith("approve") for k in blocked)
+        assert "adm_approval_worker:9204:rejected:0" in blocked
         for i, slug in enumerate(("funnel", "offers", "full", "off")):
             uid = 9200 + i
             _, keys = await event(OWNER.id, data="pa:auto:all")

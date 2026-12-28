@@ -274,6 +274,9 @@ def test_hub_http_auth_single_poller_replay_and_sensitive_input_redaction(tmp_pa
                     json={'action': 'open_member_profile', 'owner_tg_id': OWNER, 'target_tg_id': MEMBER},
                 ) as r:
                     assert r.status == 200
+                first = transport.calls[-1][1]['reply_markup']['inline_keyboard'][0]
+                assert [(b['text'], b['callback_data']) for b in first] == [
+                    ('◈ Тип доступа', f'hub:worker-type:{MEMBER}')]
                 async with http.post(
                     f'{base}/internal/hub/action',
                     headers={'X-Hub-Token': TOKEN},

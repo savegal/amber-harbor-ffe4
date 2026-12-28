@@ -755,6 +755,8 @@ class AdminPanelMixin:
             self._pool_credit_row(target),
             [('Расход и лимит трафика','traffic:member:'+tid,None)],
         ]
+        if self.cfg.hub_mode and not is_owner:
+            main.insert(0, [('◈ Тип доступа', 'hub:worker-type:'+tid, 'primary')])
         if not is_owner and hasattr(self,'proxy_import_policy'):
             main.append([('Личные прокси и импорт','ws:proxy-policy:'+tid,None)])
         pool_rows=[
