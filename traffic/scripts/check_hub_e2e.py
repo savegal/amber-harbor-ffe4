@@ -27,7 +27,7 @@ TRAFFIC_ROOT = Path(__file__).resolve().parents[1]
 HUB_ROOT = TRAFFIC_ROOT.parent
 SOFT_ROOT = HUB_ROOT / "soft"
 VENV_PYTHON = Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python")
-SOFT_PYTHON = Path(os.environ.get("HUB_SOFT_PYTHON") or SOFT_ROOT / ".venv" / VENV_PYTHON).resolve()
+SOFT_PYTHON = Path(os.environ.get("HUB_SOFT_PYTHON") or SOFT_ROOT / ".venv" / VENV_PYTHON).absolute()  # Preserve the venv symlink on Linux.
 if str(TRAFFIC_ROOT) not in sys.path:
     sys.path.insert(0, str(TRAFFIC_ROOT))
 

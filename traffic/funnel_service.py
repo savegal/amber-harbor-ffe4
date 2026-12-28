@@ -386,7 +386,7 @@ def _check_funnel_route(s, worker, funnel, allocations):
             funnel.manual_link_id = None
         if previous_link and previous_link.offer_id != offer.id:
             s.add(WorkerNotification(
-                worker_id=worker.id, tg_id=worker.tg_id, category="funnel_offer_changed",
+                worker_id=worker.id, tg_id=worker.tg_id, category=f"funnel_offer_changed:{offer.id}",
                 text=f"Ссылка воронки @{identity.username} обновлена. Текущий оффер: {offer.title}",
             ))
     if funnel.restored_link_id:
@@ -571,6 +571,7 @@ class FunnelCohort:
     finished: int = 0
     shown: int = 0
     confirmed: int = 0
+    external: int = 0
 
     def share(self, count):
         return f"{count * 100 / self.starts:.1f}%".replace(".", ",") if self.starts else "—"
@@ -614,6 +615,7 @@ def cohort_metrics(s, worker_id, bot_ids, days):
         func.count(FunnelViewer.finished_at), func.count(case((or_(exists(exposure),
             FunnelViewer.config["_external_shown"].as_boolean().is_(True)), 1))),
         func.count(case((exists(exposure.where(FunnelExposure.confirmed_at.is_not(None))), 1))),
+        func.count(FunnelViewer.config[DESTINATION].as_string()),
     ).join_from(FunnelViewer, FunnelBot, FunnelViewer.bot_id == FunnelBot.bot_id).where(
         FunnelViewer.bot_id.in_(bot_ids), FunnelViewer.test.is_(False),
         FunnelViewer.started_at >= since,
@@ -685,7 +687,7 @@ def report_offers(s, worker_id, page=0, *, offer_id=None, bot_id=None):
         WorkerOfferLink, WorkerOfferLink.id == FunnelExposure.link_id,
     ).where(FunnelBot.worker_id == worker_id, FunnelBot.bot_id == bot_id if bot_id is not None else True, WorkerOfferLink.worker_id == worker_id,
             WorkerOfferLink.offer_id == Offer.id).correlate(Offer)
-    query = select(Offer).where(exists(exposure))
+    query = select(Offer).where(exists(exposure), policy(s, worker_id).condition(Offer.id))
     if offer_id is not None:
         return list(s.scalars(query.where(Offer.id == offer_id)))
     return list(s.scalars(query.order_by(Offer.id.desc()).offset(page * 8).limit(9)))

@@ -770,12 +770,13 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
             if link.id != link_id:
                 transit = transition_url(cfg)
                 if entry.screen_kind == "switch_gate":
-                    rebuilt = switch_gate_screen(offer, link)
+                    rebuilt = switch_gate_screen(offer, link, cfg)
                 elif entry.screen_kind == "final":
                     rebuilt = offer_screen(
                         render_offer(cfg["final"], offer, link, transit),
                         offer,
                         link,
+                        cfg=cfg,
                         custom_url=cfg.get("custom_url", ""),
                         media_id=cfg.get("media", {}).get("final"),
                     )
@@ -785,9 +786,11 @@ def _claim_outbox(bot_id, generation, *, claim_ttl=CLAIMED_TTL):
                         extra.append(((cfg["intro_button"], f"fv:next:{link.id}"),))
                     prefix = "Предпросмотр\n\n" if viewer.test else ""
                     rebuilt = offer_screen(
-                        prefix + render_offer(cfg["intro"], offer, link, transit, tasks=bool(cfg.get("stages"))),
+                        prefix + render_offer(cfg["intro"], offer, link, transit, tasks=bool(cfg.get("stages")),
+                                              tasks_button=cfg["intro_button"]),
                         offer,
                         link,
+                        cfg=cfg,
                         extra=extra,
                         check=not cfg.get("stages"),
                         custom_url=cfg.get("custom_url", ""),

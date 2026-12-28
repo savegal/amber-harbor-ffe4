@@ -47,7 +47,8 @@ def check_query_budget(engine, Session, worker, offer_id):
         try:
             assert app._worker_links_landing(worker.id, None, 0)[0] == offer_id
             entry_queries = len(statements)
-            assert entry_queries == 1, entry_queries
+            # One policy snapshot and one scoped lookup, regardless of archive size.
+            assert entry_queries == 2 and "settings" in statements[0].lower(), statements
             payload = app._render_offer_links(None, worker, offer_id,
                                               offer_page=app._LINKS_FROM_MAIN, force_refresh=True)
             assert "Ссылки и заявки" in payload["text"]

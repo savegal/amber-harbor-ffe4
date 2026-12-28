@@ -2,6 +2,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import os
+import re
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -24,7 +25,7 @@ import funnel_hub_ui as hub
 from funnel_dialog import admin_action, admin_prompt, due_reminders, viewer_action
 from funnel_delivery import _claim_outbox, update_outbox_result
 from funnel_models import Funnel, FunnelViewer, FunnelTemplate, FunnelExposure
-from funnel_runner import desired_bots
+from funnel_runner import desired_bots, reminder_link_current
 from funnel_service import cohort_metrics, save_identity, route, default_config, settings
 from offer_tool_links import active_slots, channel_routes, transition_offer
 
@@ -120,6 +121,10 @@ async def check_ui():
         text, keys = await event(USER, data="profile")
         assert "Профиль" in text and "hub:funds" not in keys
         assert save_identity(USER, BOT, "test_external", "encrypted", 0) is None
+        preview = admin_action(BOT, 1, USER, ["preview"])
+        assert not {"fa:preview:success", "fa:preview:reminder"}.intersection(routes(preview.markup))
+        intro = admin_action(BOT, 1, USER, ["preview", "intro"]).text
+        assert "своя ссылка" in intro and "Подать заявку" not in intro
         assert save_identity(USER, BOT + 1, "second", "encrypted", 0, add=True)
         _, keys = await event(USER, data="fb:home")
         assert f"fb:own:b:{BOT}" in keys and "fb:add" not in keys and not any("offers" in k for k in keys), keys
@@ -169,6 +174,62 @@ async def check_ui():
             assert not access.for_user(USER).accepts(new_id)
         print("PASS: owner group creation, audience preview and actual private offer creation")
 
+        # A regular approval would open the complete panel here. The invite
+        # must bind the group before the very first panel and announcement.
+        update("all", "preset", "full")
+        _, keys = await event(OWNER.id, data="pa:invite:g1")
+        _, keys = await event(OWNER.id, data=next(k for k in keys if ":invite:new:" in k))
+        text, keys = await event(OWNER.id, data=keys[0])
+        code = re.search(r"https://t.me/hub_bot\?start=team_([a-f0-9]{20})", text)[1]
+        uid = USER + 10
+        with patch.object(app, "_schedule_admin_notification_delivery"):
+            await event(uid, text="/start")
+            with db.session() as s:
+                generic = s.scalar(select(db.AdminNotification.id).where(
+                    db.AdminNotification.category == f"worker_approval:{uid}:0"))
+            with patch.object(app.bot, "send_message", AsyncMock()):
+                assert generic and await app._deliver_admin_notification(generic)
+            await event(uid, text=f"/start team_{code}")
+        with db.session() as s:
+            pending = s.scalar(select(db.Worker).where(db.Worker.tg_id == uid))
+            assert not pending.is_approved and not access.policy(s, pending.id).accepts(new_id)
+            notice = s.scalar(select(db.AdminNotification.id).where(
+                db.AdminNotification.category.like(f"worker_approval:{uid}:%:team:{code}")))
+        with patch.object(app.bot, "send_message", AsyncMock()) as send:
+            assert notice and await app._deliver_admin_notification(notice)
+            approve = routes(send.await_args.kwargs["reply_markup"])[0]
+        assert approve == f"approve:{uid}:e:p:team:{code}"
+        with patch.object(app, "_schedule_admin_notification_delivery") as duplicate:
+            await event(uid, text=f"/start team_{code}")
+            duplicate.assert_not_called()
+        await event(USER, data=approve)
+        with db.session() as s:
+            assert not s.get(db.Worker, pending.id).is_approved
+        with (patch.object(app, "reset_panel", AsyncMock()) as first,
+              patch.object(app, "_safe_edit", AsyncMock())):
+            await event(OWNER.id, data=approve)
+            assert first.await_count == 1, responses
+            initial = routes(first.await_args.args[4])
+            assert "fb:home" in initial and not {"hub:traffic", "hub:soft", "offers"}.intersection(initial)
+            assert first.await_args.kwargs["parse_mode"] == "HTML"
+        assert access.current.get() == access.DEFAULT
+        assert access.for_user(uid).allowed == {new_id}
+        assert access.for_user(uid).mode.links and not access.for_user(uid).mode.offers
+        with db.session() as s:
+            member = s.get(db.Worker, pending.id)
+            assert member.is_approved and not member.soft_access
+            copy = app._offer_copy_source(owner_view=True, source_id=new_id)
+            assert copy["platform_group"] == "1"
+        update("g1", "invite", "new")
+        assert "не действует" in (await event(uid + 1, text=f"/start team_{code}"))[0]
+        await event(OWNER.id, data=f"approve:{uid + 1}:e:p:team:{code}")
+        with db.session() as s:
+            stale = s.scalar(select(db.Worker).where(db.Worker.tg_id == uid + 1))
+            assert not stale or not stale.is_approved
+        update("g1", "invite", "off")
+        update("all", "preset", "funnel")
+        print("PASS: invitation, owner approval, first panel, isolated copy and revoked link")
+
 
 def check_external(wid):
     assert BOT in desired_bots()
@@ -190,6 +251,7 @@ def check_external(wid):
         assert access.DESTINATION not in s.get(FunnelTemplate, wid).config
     guest = 303
     screen = viewer_action(BOT, 1, guest, 1, "start", outbox=True)
+    assert "видео" not in screen.text and "подайте заявку" not in screen.text.lower()
     assert URL in screen.text and screen.invitation is None and routes(screen.markup) == ["fv:next:0"]
     with db.session() as s:
         assert cohort_metrics(s, wid, [BOT], 7)[BOT].shown == 0
@@ -206,13 +268,19 @@ def check_external(wid):
         assert row.offer_id is None and row.assigned_link_id is None
         row.reminder_at = datetime.now(timezone.utc) - timedelta(seconds=1)
     assert due_reminders(BOT, 1)[0][1] is None
+    assert reminder_link_current(BOT, 1, None, guest)
+    update("all", "preset", "offers")
+    assert not reminder_link_current(BOT, 1, None, guest)
+    update("all", "preset", "funnel")
     assert routes(viewer_action(BOT, 1, guest, 3, "next:0").markup) == ["fv:done:0:3"]
     last = viewer_action(BOT, 1, guest, 4, "done:0:3")
     assert "Проверка" not in last.text and "добавит" not in last.text
     assert not routes(last.markup) and last.markup.inline_keyboard[0][0].url == URL
     with db.session() as s:
         data = cohort_metrics(s, wid, [BOT], 7)[BOT]
-        assert data.starts == data.entered == data.finished == data.shown == 1 and data.confirmed == 0
+        assert data.starts == data.entered == data.finished == data.shown == data.external == 1 and data.confirmed == 0
+        assert "Финал" in hub.owner_view("analytics:7:0")[0]
+        assert "Заявки" not in hub.owner_view(f"worker:{wid}:{BOT}")[0]
         assert not s.scalar(select(FunnelExposure))
         assert s.get(FunnelViewer, (BOT, guest, False)).reminder_at is None
     expected = hub.personal_target(USER, BOT)
@@ -226,6 +294,56 @@ def check_external(wid):
     with db.session() as s:
         assert s.get(Funnel, wid).config == {**default_config(), access.DESTINATION: URL + "2"}
     print("PASS: external delivery retry, reminders, completion, exposures, frozen URL and templates")
+
+
+def check_link_retries():
+    from funnel_models import FunnelOutbox
+    from traffic_link_policy import fallback_offer_url
+
+    uid, bid, guest = USER + 20, BOT + 20, 312
+    with db.session() as s, s.begin():
+        worker = db.Worker(tg_id=uid, display_name="Retry", is_approved=True)
+        offer = db.Offer(title="Перенос", channel_id=-128800, description="", is_open=True)
+        s.add_all([worker, offer])
+        s.flush()
+        wid, oid = worker.id, offer.id
+        links = [db.WorkerOfferLink(worker_id=wid, offer_id=oid, invite_link=f"https://t.me/+Rotate{i}",
+                                   invite_code=f"Rotate{i}", link_name=f"Rotate{i}") for i in range(3)]
+        s.add_all(links)
+        s.flush()
+        ids = [link.id for link in links]
+    assert save_identity(uid, bid, "retry_bot", "encrypted", 0) is None
+    for url in ("https://t.me/+Rotate0", "https://telegram.me/joinchat/Rotate0", "https://t.me/%2BRotate0/?single"):
+        assert hub.personal_target(uid, bid, expected=hub.personal_target(uid, bid), url=url) == "offer"
+    with db.session() as s, s.begin():
+        funnel = s.get(Funnel, wid)
+        funnel.config = {**default_config(), "offer_button": "Мой канал", "intro_button": "Мои задания",
+                         "stages": [{"text": "Далее", "photos": 0, "phrases": []}]}
+    assert hub.mutate_worker(uid, f"use:{ids[0]}")
+    for index, kind in enumerate(("next", "resume")):
+        if index:
+            with db.session() as s, s.begin():
+                viewer = s.get(FunnelViewer, (bid, guest, False))
+                viewer.stage, viewer.switch_gate_pending = 0, True
+        item = viewer_action(bid, 1, guest, index + 1, "start", outbox=True)
+        assert item.invitation[0] == ids[index]
+        update_outbox_result(item.outbox_id, status="retry")
+        with db.session() as s, s.begin():
+            s.get(FunnelOutbox, item.outbox_id).retry_at = None
+            s.get(db.WorkerOfferLink, ids[index]).is_active = False
+        assert hub.mutate_worker(uid, f"use:{ids[index + 1]}")
+        rebuilt = _claim_outbox(bid, 1)[-1]
+        button = rebuilt.markup.inline_keyboard[0][0]
+        assert button.url == f"https://t.me/+Rotate{index + 1}" and button.text == "Мой канал"
+        assert f"fv:{kind}:{ids[index + 1]}" in routes(rebuilt.markup)
+        update_outbox_result(item.outbox_id, status="sent")
+    with db.session() as s:
+        assert fallback_offer_url(s, wid, "transition") == "https://t.me/+Rotate2"
+    update("g1", "offer", oid)
+    with db.session() as s:
+        assert not fallback_offer_url(s, wid, "transition", "https://t.me/+Rotate2")
+        assert not reminder_link_current(bid, 1, ids[2], guest)
+    print("PASS: rotated links, button labels, known aliases and private fallback")
 
 
 def check_scopes(wid, other_id, oid):
@@ -289,6 +407,26 @@ def check_offer_launch(group, wid, other_id, oid):
                                   current_offer_id=oid, current_source_url="", snapshot_json="{}")
         assert transition_offer(s, channel).id == public.id
         assert channel_routes(s, [channel])[channel.id][0].id == public.id
+    update(group, "preset", "partner")
+    rights = access.for_user(USER)
+    assert rights.mode.own and rights.mode.links and rights.mode.offers and not rights.mode.broadcast
+    assert rights.mode.limit == 1 and not rights.mode.soft
+    with db.session() as s, s.begin():
+        closed = db.Offer(title="Архив команды", channel_id=-124411, is_open=False, description="")
+        s.add(closed)
+        s.flush()
+        assert access.bind_new_offer(s, group[1:], closed.id)
+        closed_id = closed.id
+    with db.session() as s:
+        for uid, expected in ((USER, True), (USER + 1, False)):
+            viewer = access.for_user(uid)
+            token = access.current.set(viewer)
+            try:
+                assert (closed_id in [o.id for o in app._worker_history_closed_offers_tx(s)]) == expected
+                for route in ("fb:links", "fb:breakoffer", "payout:offer", "hist_offer"):
+                    assert access.callback_allowed(f"{route}:{closed_id}:0:0", viewer) == expected
+            finally:
+                access.current.reset(token)
     update(group, "toggle", "own")
     try:
         update(group, "toggle", "links")
@@ -308,6 +446,7 @@ if __name__ == "__main__":
         asyncio.run(check_ui())
         check_external(worker)
         check_scopes(worker, other, offer)
+        check_link_retries()
     finally:
         db.engine.dispose()
         scratch.cleanup()

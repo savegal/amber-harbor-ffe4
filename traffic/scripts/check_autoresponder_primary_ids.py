@@ -92,6 +92,8 @@ def check(url: str) -> None:
             rights=dict(can_reply=True, can_read_messages=True))
         repo.observe_connection(event, 100)
         repo.confirm(primary, ticket, event.id)
+        from traffic_link_policy import store_subscriptions
+        store_subscriptions({str(primary): int(service.now().timestamp()) + 3600})
         repo.change(primary, "button_url", "https://t.me/+TestBigint")
         repo.change(primary, "enabled", True)
         assert repo.snapshot(primary)["active_account_id"] == SMALL_ACCOUNT

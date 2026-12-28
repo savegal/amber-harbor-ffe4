@@ -208,6 +208,10 @@ async def checks():
     assert stat("post", e["post"])["metrics"] == before
     print("PASS global unique audience; stopped offers retain conversion", flush=True)
 
+    # Closed offers cannot be sent. Restore the active source for delivery tests.
+    with db.session() as s, s.begin():
+        s.get(db.Offer, oid).is_open = True
+
     # Network-unknown and untracked public URLs must not inflate denominator.
     api.fail_next = "network"
     unknown = await send(A, 71006)

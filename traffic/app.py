@@ -6493,10 +6493,11 @@ def _render_offer_links(
             quick_rate = _worker_offer_display_rate_cents(worker, ofr, owner_view=owner_view)
         show_closed_links, show_other_offers = False, False
         if offer_page == _LINKS_FROM_MAIN and not archive_view:
+            visible = _platform.policy(sess, worker.id).condition(Offer.id)
             show_closed_links, show_other_offers = sess.execute(select(
-                select(Offer.id).where(Offer.is_open.is_(False),
+                select(Offer.id).where(Offer.is_open.is_(False), visible,
                                        _worker_link_history_exists(worker.id, Offer.id)).exists(),
-                select(Offer.id).where(Offer.is_open.is_(True), Offer.id != offer_id).exists(),
+                select(Offer.id).where(Offer.is_open.is_(True), Offer.id != offer_id, visible).exists(),
             )).one()
         if snapshot is None:
             links_query = select(WorkerOfferLink).where(
@@ -7182,7 +7183,8 @@ def _hub_panel_id(worker: Worker | None, target: CallbackQuery | Message) -> int
 
 async def _install_hub_keyboard(tg_id: int, has_soft: bool, *, force: bool = False) -> None:
     key = f"hub_keyboard:{tg_id}"
-    version = f"3:{int(has_soft)}:{int(_platform.current.get().mode.offers)}"
+    mode = _platform.current.get().mode
+    version = f"4:{int(has_soft and mode.soft)}:{int(mode.offers)}:{int(mode.compact)}"
     if not force and await asyncio.to_thread(get_setting, key, "") == version:
         return
     try:
@@ -8094,15 +8096,20 @@ async def _edit_main_menu_panel(worker: Worker, *, message=None, new_message: bo
 
 
 async def _reset_main_menu_panel(chat_id: int, worker: Worker) -> None:
-    menu_text, menu_kb = _main_menu_view(worker)
-    await reset_panel(
-        bot,
-        int(chat_id),
-        worker,
-        menu_text,
-        menu_kb,
-        photo=_interface_image_photo_file_id("offers"),
-    )
+    # This runs inside the approver's update. Render with the recipient's rights.
+    rights = await asyncio.to_thread(_platform.for_user, worker.tg_id)
+    token = _platform.current.set(rights)
+    try:
+        if rights.compact:
+            menu_text, menu_kb = await asyncio.to_thread(_platform_home, worker, _worker_can_enter(worker, "soft"))
+            await reset_panel(bot, int(chat_id), worker, menu_text, menu_kb,
+                              parse_mode="HTML", photo=_main_menu_photo_file_id())
+        else:
+            menu_text, menu_kb = _main_menu_view(worker)
+            await reset_panel(bot, int(chat_id), worker, menu_text, menu_kb,
+                              photo=_interface_image_photo_file_id("offers"))
+    finally:
+        _platform.current.reset(token)
 
 
 async def _answer_main_menu(
@@ -9386,10 +9393,14 @@ async def _deliver_worker_notification(
             category_name = str(notification.category or "")
             permissions = _platform.policy(s, notification.worker_id)
             mode = permissions.mode
-            if ((category_parts[0] == "offer_announcement" and
+            if ((category_parts[0] in {"offer_announcement", "offer_stopped"} and
                  (not mode.offers or len(category_parts) < 2 or not category_parts[1].isdecimal()
                   or not permissions.accepts(int(category_parts[1]))))
                     or (category_parts[0] in {"funnel_link_required", "funnel_offer_changed"} and not mode.links)
+                    or (category_parts[0] == "funnel_offer_changed" and
+                        (len(category_parts) != 2 or not category_parts[1].isdecimal()
+                         or not permissions.accepts(int(category_parts[1]))))
+                    or (category_name == _HUB_HOME_FALLBACK_CATEGORY and not mode.soft)
                     or (category_name.startswith("soft_") and not mode.soft)
                     or (category_name.startswith("transition_") and not mode.transitions)
                     or (category_name.startswith("funnel_") and not mode.funnels)
@@ -9851,6 +9862,8 @@ async def _deliver_worker_notification(
             text = fit_telegram_text(raw_text)
             if category_name == "access_approved" and not mode.soft:
                 text = APPROVED
+                if mode.funnels and not mode.offers:
+                    text = "✓ Доступ к Proxima Hub открыт. Нажми «Подключить бота» на главной или отправь /start."
             if category_name != _HUB_HOME_FALLBACK_CATEGORY and mode.offers:
                 text = traffic_notice(text)
             parse_mode = notification.parse_mode
@@ -10101,6 +10114,7 @@ def _hub_main_menu_panel(
 
 
 def _platform_home(worker, has_soft, page="main"):
+    from autoresponder_presentation import rich_article
     from funnel_models import worker_funnels
     from funnel_service import cohort_metrics
 
@@ -10122,13 +10136,16 @@ def _platform_home(worker, has_soft, page="main"):
                 lines.append("TikTok · " + ("доступ открыт" if has_soft else "требуется доступ"))
         elif page == "guide" and funnels:
             lines = ["<b>◈ Как подключить воронку</b>", "",
-                     "1. Создайте бота через @BotFather с отдельного технического аккаунта.",
-                     "2. Откройте «Боты-воронки» и передайте токен в личном чате.",
-                     "3. Выберите ссылку в карточке бота.",
-                     "4. В своём боте откройте /admin, замените комментарии и проверьте предпросмотр."]
+                     "1. Создай отдельного бота в @BotFather командой /newbot.",
+                     "2. Нажми «Подключить бота» и пришли токен в личный чат Proxima Hub.",
+                     "3. Выбери ссылку в карточке бота.",
+                     "4. Открой /admin в своём боте. Замени тексты и пройди воронку в предпросмотре.",
+                     "5. Отправь посетителям ссылку «Для трафика» из карточки."]
             if mode.own:
-                lines += ["", "Для своей ссылки доступны запуски и прохождение заданий. Проверка подписок и выплаты отключены."]
-            rows.append([("◈ Боты-воронки", "fb:home")])
+                lines += ["", "Своя ссылка · видны запуски, показы ссылки и ход заданий. Без проверки подписки и начислений."]
+            if mode.links:
+                lines += ["", "Оффер · Hub учитывает заявки или подписчиков по условиям проекта. Показ ссылки сам по себе не оплачивается."]
+            rows.append([("◈ Мои боты-воронки" if connected else "+ Подключить бота", "fb:home", "primary")])
         else:
             if funnels:
                 counts = cohort_metrics(database, worker.id, connected, 1)
@@ -10138,8 +10155,10 @@ def _platform_home(worker, has_soft, page="main"):
                                   f"Новые запуски · {sum(c.starts for c in counts.values())}",
                                   f"Из них завершили задания · {sum(c.finished for c in counts.values())}"))
                 else:
-                    lines.append("Подключите бота и настройте задания для посетителей.")
-                rows.append([("◈ Мои боты-воронки" if connected else "+ Подключить бота", "fb:home")])
+                    lines.append("Подключи Telegram-бота и настрой задания для посетителей.")
+                    if mode.own:
+                        lines.append("Своя ссылка доступна без подписки TikTok.")
+                rows.append([("◈ Мои боты-воронки" if connected else "+ Подключить бота", "fb:home", "primary")])
                 if connected and (not mode.limit or len(connected) < mode.limit):
                     rows.append([("+ Подключить ещё бота", "fb:add")])
                 if connected:
@@ -10163,7 +10182,7 @@ def _platform_home(worker, has_soft, page="main"):
             rows.append([("↻ Обновить", "hub:main")])
     if page != "main":
         rows.append([("‹ Главная", "hub:main")])
-    return "\n".join(lines), _platform_ui.keyboard(*rows)
+    return rich_article("\n".join(lines)), _platform_ui.keyboard(*rows)
 
 
 @dp.callback_query(F.data.in_({"hub:personal", "hub:guide"}))
@@ -11527,6 +11546,7 @@ async def _deliver_admin_notification(notification_id: int) -> bool:
                     s.commit()
                     return False
             approval_worker_id = None
+            invite_code = ""
             if category.startswith("worker_approval:"):
                 worker_tg_id = int(category.split(":")[1])
                 worker = s.scalar(select(Worker).where(Worker.tg_id == worker_tg_id))
@@ -11535,6 +11555,12 @@ async def _deliver_admin_notification(notification_id: int) -> bool:
                     s.commit()
                     return False
                 approval_worker_id = worker.id
+                if ":team:" in category:
+                    invite_code = category.split(":team:", 1)[1]
+                    if not _platform.invite_group(_platform.load(s), invite_code):
+                        notification.status = "superseded"
+                        s.commit()
+                        return False
 
         failure_kind = "retry"
         retry_at = None
@@ -11555,8 +11581,14 @@ async def _deliver_admin_notification(notification_id: int) -> bool:
                 markup = await asyncio.to_thread(outbox_keyboard, category)
                 await send_group_notice(bot, tg_id, text, parse_mode=parse_mode, reply_markup=markup)
             elif approval_worker_id is not None:
+                approval_markup = kb_approval(worker_tg_id, show_soft=_soft_section_enabled())
+                if invite_code:
+                    approval_markup = _platform_ui.keyboard(
+                        [("✓ Одобрить в группу", f"approve:{worker_tg_id}:e:p:team:{invite_code}")],
+                        [("× Отклонить", f"reject:{worker_tg_id}:e:p")],
+                    )
                 await bot.send_message(tg_id, traffic_notice(text), parse_mode=parse_mode,
-                                       reply_markup=kb_approval(worker_tg_id, show_soft=_soft_section_enabled()),
+                                       reply_markup=approval_markup,
                                        disable_web_page_preview=True)
             elif category.startswith(_channel_admin_waves.CATEGORY_PREFIX):
                 from channel_admin_ui import send_wave_notice
@@ -12343,6 +12375,20 @@ async def on_start(m: Message, state: FSMContext):
             return await m.answer("Анкета временно недоступна.")
         return await _open_traffic_inquiry(m, state, m.from_user.id)
     try:
+        invite_code = ""
+        invite_name = ""
+        if len(start_args) == 2 and start_args[1].startswith("team_"):
+            if m.chat.type != "private":
+                return
+            invite_code = start_args[1][5:]
+            with session() as database:
+                platform = _platform.load(database)
+                team = _platform.invite_group(platform, invite_code)
+                if team:
+                    invite_name = platform["groups"][team]["name"]
+            if not team:
+                return await m.answer("Ссылка больше не действует. Попроси новую у руководителя команды.")
+
         from db import async_get_or_create_worker
         w = await async_get_or_create_worker(m.from_user.id, m.from_user.username, m.from_user.full_name)
 
@@ -12384,13 +12430,20 @@ async def on_start(m: Message, state: FSMContext):
                         now_utc = datetime.now(timezone.utc)
                         last = _utc_aware_datetime(w_db.approval_notified_at)
                         if last and (now_utc - last) < timedelta(hours=APPROVAL_NOTIFY_COOLDOWN_HOURS):
-                            notify_allowed = False
+                            # A pending generic request cannot approve a team membership.
+                            # Deliver the first request for this invite, then keep the cooldown.
+                            notify_allowed = bool(invite_code) and not s_check.scalar(
+                                select(AdminNotification.id).where(
+                                    AdminNotification.category.like(f"worker_approval:{w.tg_id}:%:team:{invite_code}"),
+                                    AdminNotification.sent_at >= now_utc - timedelta(hours=APPROVAL_NOTIFY_COOLDOWN_HOURS),
+                                ).limit(1)
+                            )
             except Exception as e:
                 logging.error(f"[on_start] Failed to update approval_notified_at for worker {w.tg_id}: {e}", exc_info=True)
 
             if not notify_allowed:
                 logging.info(f"[on_start] Skipping admin notification for worker {w.tg_id} due to cooldown")
-                return await m.answer(PENDING, reply_markup=_traffic_inquiry_start_markup())
+                return await m.answer(PENDING, reply_markup=None if invite_code else _traffic_inquiry_start_markup())
             
             # КРИТИЧНО: Используем HTML вместо Markdown для безопасности (избегаем помилок парсинга)
             import html
@@ -12413,11 +12466,19 @@ async def on_start(m: Message, state: FSMContext):
                     f"<b>«Задать ставку и одобрить»</b> — {html.escape(APPROVAL_ACTION_RATE)}\n\n"
                     f"<b>«Отклонить»</b> — {html.escape(APPROVAL_ACTION_REJECT)}"
                 )
+                approval_category = f"worker_approval:{w.tg_id}:{int(last.timestamp()) if last else 0}"
+                if invite_code:
+                    approval_category += f":team:{invite_code}"
+                    approval_text = (
+                        f"+ <b>Заявка в группу · {html.escape(invite_name)}</b>\n\n"
+                        f"◎ {mention}\nTelegram ID · <code>{w.tg_id}</code>\nUsername · {username_escaped}\n\n"
+                        "Проверьте, что человек из команды. После одобрения он получит текущие права группы."
+                    )
                 with session() as notice_session:
                     with safe_begin(notice_session):
                         notification_ids = _queue_admin_notifications_tx(
                             notice_session, approval_text,
-                            category=f"worker_approval:{w.tg_id}:{int(last.timestamp()) if last else 0}",
+                            category=approval_category,
                             parse_mode="HTML",
                         )
                 _schedule_admin_notification_delivery(notification_ids, task_name=f"worker-approval-{w.tg_id}")
@@ -12425,7 +12486,7 @@ async def on_start(m: Message, state: FSMContext):
                 # КРИТИЧНО: Логируем ошибку, но не падаем - трафферу все равно показываем PENDING
                 logging.error(f"[on_start] Failed to send admin notification for worker {w.tg_id}: {e}", exc_info=True)
             
-            return await m.answer(PENDING, reply_markup=_traffic_inquiry_start_markup())
+            return await m.answer(PENDING, reply_markup=None if invite_code else _traffic_inquiry_start_markup())
 
         await _install_hub_keyboard(w.tg_id, _worker_can_enter(w, "soft"))
         if len(start_args) == 2 and start_args[1] == "stats" and _platform.current.get().mode.offers:
@@ -12434,6 +12495,7 @@ async def on_start(m: Message, state: FSMContext):
             return await cmd_stats(m, state)
         if len(start_args) == 2 and start_args[1] == "funnel" and _platform.current.get().mode.funnels:
             await _leave_hub_soft(w.tg_id, w)
+            await asyncio.to_thread(_set_worker_last_section_sync, w.tg_id, "traffic")
             await state.clear()
             return await _funnel_ui.open_card(m)
         if _platform.current.get().compact:
@@ -12460,7 +12522,7 @@ async def on_start(m: Message, state: FSMContext):
             pass  # Если не вдалося отправить - просто логируем
 
 
-_platform_ui.register(dp, lambda tg_id: is_owner(tg_id))
+_platform_ui.register(dp, lambda tg_id: is_owner(tg_id), lambda: _get_bot_username())
 _funnel_ui.register(dp, lambda tg_id: is_owner(tg_id))
 
 
@@ -13552,6 +13614,10 @@ def _approval_expected_state(callback_data: str | None) -> str | None:
 async def cb_approve(c: CallbackQuery):
     if not is_admin(c.from_user.id): return await c.answer("× Только для администраторов", show_alert=True)
     grant_soft = str(c.data or "").startswith("approve_soft:")
+    team_approval = ":team:" in c.data
+    if team_approval and (not is_owner(c.from_user.id) or not c.message or c.message.chat.type != "private"
+                          or not re.fullmatch(r"approve:[0-9]{1,18}:e:p:team:[a-f0-9]{20}", c.data)):
+        return await c.answer("Откройте заявку в личном чате владельца.", show_alert=True)
     if grant_soft and not is_owner(c.from_user.id):
         return await c.answer("× Выдавать доступ к Soft может только владелец.", show_alert=True)
     tg_id = parse_callback_int(c.data, 1)
@@ -13575,6 +13641,8 @@ async def cb_approve(c: CallbackQuery):
         try:
             with session() as s:
                 with safe_begin(s):
+                    if team_approval:
+                        begin_sqlite_immediate(s)
                     # Перечитываем траффера из БД для проверки статуса (защита от race condition)
                     w_refreshed = s.scalar(select(Worker).where(Worker.tg_id==tg_id))
                     if not w_refreshed:
@@ -13624,6 +13692,11 @@ async def cb_approve(c: CallbackQuery):
                         await c.answer("× Траффер уже одобрен", show_alert=True)
                         return
                     
+                    team_name = None
+                    if team_approval:
+                        team_name = _platform.approve_invite(s, w_refreshed.id, c.data.rsplit(":", 1)[1])
+                        if not team_name:
+                            return await c.answer("Приглашение или права изменились. Проверьте карточку траффера.", show_alert=True)
                     # Изменяем статус траффера
                     w_refreshed.is_approved = True
                     w_refreshed.is_blocked = False
@@ -13661,6 +13734,7 @@ async def cb_approve(c: CallbackQuery):
                             "status": "Одобрено",
                             "price": "Базовая ставка оффера",
                             "soft_access": "Выдан" if grant_soft else "Только Traffic",
+                            **({"group": team_name} if team_name else {}),
                         },
                     )
                     # Транзакция закоммитится автоматически при выходе из with s.begin()
@@ -14130,7 +14204,7 @@ async def cb_project_top_offer(c: CallbackQuery, state: FSMContext | None = None
 
     with session() as s:
         offer = s.get(Offer, offer_id)
-        if not offer or not offer.is_open:
+        if not offer or not offer.is_open or not _platform.policy(s, worker.id).can_open_offer(offer_id):
             return await c.answer("! Этот проект больше не принимает участие в топе.", show_alert=True)
 
         counts_by_worker = _get_effective_offer_worker_counts(s, offer_id)
@@ -14373,6 +14447,8 @@ async def cb_offer_open(c: CallbackQuery, state: FSMContext | None = None):
     from sqlalchemy import select, func
     from db import async_session
     async with async_session() as sess:
+        if not _platform.current.get().can_open_offer(offer_id):
+            return await c.answer(_platform.DENIED, show_alert=True)
         ofr = await sess.get(Offer, offer_id)
         subscriber_rate_cents = (
             await sess.scalar(
@@ -15880,9 +15956,9 @@ async def cb_history(c: CallbackQuery, state: FSMContext | None = None):
 
 
 def _worker_history_closed_offers_tx(s) -> list[Offer]:
-    """Return finalized offers only; queued offers are not worker-visible history."""
+    """Keep queued and other teams' offers out of worker history."""
     return list(s.scalars(
-        select(Offer)
+        select(Offer).where(_platform.current.get().condition(Offer.id))
         .where(Offer.is_open == False)  # noqa: E712
         .where(Offer.auto_start_queued == False)  # noqa: E712
         .order_by(Offer.stop_at.desc(), Offer.id.desc())
@@ -25398,6 +25474,10 @@ def _offer_copy_source(*, owner_view: bool, source_id: int | None = None) -> dic
         }
         if owner_view:
             draft["customer_price"] = str(Decimal(offer.customer_rate_cents) / 100)
+            for key, group in _platform.load(s)["groups"].items():
+                if offer.id in group["offers"]:
+                    draft["platform_group"] = key
+                    break
         return draft
 
 

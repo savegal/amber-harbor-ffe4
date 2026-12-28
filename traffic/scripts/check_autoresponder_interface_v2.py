@@ -24,7 +24,7 @@ from autoresponder_admin_store import STORE
 from autoresponder_models import ReplyAccount, ReplyConnection, ReplyProfile, ReplyInbox, ReplyJob
 from autoresponder_presentation import responder_state, worker_home, rich_article
 from autoresponder_service import ReplyError
-from autoresponder_ui import dashboard_keyboard, rich_dashboard, restricted_panel
+from autoresponder_ui import dashboard_keyboard, rich_dashboard, restricted_panel, settings_panel
 from autoresponder_owner_views import control_panel, worker_card_panel
 import autoresponder_admin as admin_ui
 import autoresponder_service as service
@@ -188,22 +188,18 @@ async def checks():
 
     revision = repo.snapshot(30102)["revision"]
     barrier = threading.Barrier(2)
-    def simultaneous_read(_conn, _cursor, statement, *_args):
-        if statement.lstrip().startswith("SELECT ar_profiles.worker_id"):
-            barrier.wait(timeout=10)
-    use_barrier = db.engine.dialect.name == "sqlite"
-    if use_barrier:
-        event.listen(db.engine, "after_cursor_execute", simultaneous_read)
-    try:
-        with patch.object(service, "_cancel", wraps=service._cancel) as cancel:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                futures = [pool.submit(repo.change, 30102, "enabled", True, expected_revision=revision) for _ in range(2)]
-                for future in futures:
-                    future.result(timeout=20)
-            assert cancel.call_count == 1, "Concurrent duplicate starts must not invalidate a fresh queue twice"
-    finally:
-        if use_barrier:
-            event.remove(db.engine, "after_cursor_execute", simultaneous_read)
+    # SQLite now takes a write lock before reading the profile. Synchronize
+    # callers before entering the transaction, never while holding that lock.
+    def simultaneous_start():
+        barrier.wait(timeout=10)
+        repo.change(30102, "enabled", True, expected_revision=revision)
+
+    with patch.object(service, "_cancel", wraps=service._cancel) as cancel:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(simultaneous_start) for _ in range(2)]
+            for future in futures:
+                future.result(timeout=20)
+        assert cancel.call_count == 1, "Concurrent duplicate starts must not invalidate a fresh queue twice"
     current = repo.snapshot(30102)
     assert current["enabled"] and current["revision"] == revision + 1
     repo.change(30102, "enabled", False)
@@ -215,7 +211,8 @@ async def checks():
         capture(label, panel, markup)
         cbs = callbacks(panel.rich_markup)
         if profile["active_account_id"]:
-            assert {"ar:preview", "ar:edit:reply_text", "ar:edit:button_url"} <= cbs
+            assert {"ar:preview", "ar:edit:reply_text", "ar:links:0", "ar:settings"} <= cbs
+            assert "ar:edit:button_url" in callbacks(settings_panel(profile)[1])
             assert "Настройки ответа</summary>" not in panel.rich_html, "Primary editors must stay visible"
             if tg in {30103, 30104}:
                 assert "ar:refresh" in cbs, "Checking a recoverable connection must not require an extra menu"

@@ -4,6 +4,7 @@ from dataclasses import asdict
 from html import escape
 import json
 import re
+import secrets
 
 from aiogram import F
 from aiogram.fsm.state import State, StatesGroup
@@ -11,6 +12,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import select
 
 import platform_access as access
+from autoresponder_presentation import rich_article
 from admin_audit import add_admin_audit_tx
 from config import CFG
 from db import Offer, Setting, Worker, begin_sqlite_immediate, session
@@ -23,7 +25,8 @@ class PlatformInput(StatesGroup):
 
 def keyboard(*rows):
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=label, callback_data=route) for label, route in row] for row in rows if row
+        [InlineKeyboardButton(text=label, callback_data=route, style=style[0] if style else None)
+         for label, route, *style in row] for row in rows if row
     ])
 
 
@@ -51,7 +54,9 @@ def _summary(mode):
         lines.extend(("Ссылки · " + " и ".join(sources), f"Ботов на человека · {mode.limit or 'без лимита'}",
                       "Рассылки · " + ("включены" if mode.broadcast else "выключены")))
     if mode.soft:
-        lines.append("TikTok доступен только с правом Proxima Soft.")
+        lines.append("TikTok требует отдельного доступа к Proxima Soft.")
+    if mode.funnels and mode.links and not mode.offers:
+        lines.append("Можно выбрать ссылку оффера в боте. Раздел дохода и выплат скрыт.")
     return "\n".join(lines)
 
 
@@ -87,6 +92,14 @@ def _apply(s, data, scope, op, value):
         return "Вернуть унаследованные настройки.\n\n" + _summary(access.mode_for(data, scope))
     if scope.startswith("g"):
         group = data["groups"][key]
+        if op == "invite":
+            if value == "off":
+                group.pop("invite", None)
+                return "Отключить ссылку группы. Старые приглашения и кнопки одобрения по ним перестанут действовать."
+            if value != "new":
+                raise ValueError("Откройте группу заново.")
+            group["invite"] = secrets.token_hex(10)
+            return "Выпустить ссылку для заявок в группу. Предыдущая ссылка перестанет действовать. Каждую заявку одобряете вы."
         if op == "offer":
             offer = s.get(Offer, int(value))
             if not offer or not (offer.is_open or offer.auto_start_queued or offer.id in group["offers"]):
@@ -152,7 +165,7 @@ def modify(actor, scope, op, value, revision, *, commit=False):
         return "g" + str(data["next"] - 1) if op == "create" else "all" if op == "delete" else scope
 
 
-def view(scope="all", section="view", page=0):
+def view(scope="all", section="view", page=0, *, username=None):
     with session() as s:
         data = access.load(s)
         name = _scope(s, data, scope)
@@ -171,13 +184,18 @@ def view(scope="all", section="view", page=0):
                                                        | Offer.id.in_(selected)).order_by(Offer.id))
                 items = [(("✓ " if offer.id in selected else "") + offer.title[:38], ask("offer", offer.id))
                          for offer in offers]
-                text += ("Выберите оффер для группы. Без привязок доступен общий каталог. Галочка снимает привязку. "
-                         "Новому офферу можно задать группу до запуска при создании.")
+                text += ("Выберите оффер для группы. Без привязок доступен общий каталог, если разрешены офферы или их ссылки. "
+                         "Для нового проекта задайте группу до запуска в предпросмотре.")
+                if not items:
+                    text += "\n\nНет открытых или запланированных офферов."
             elif section == "people" and scope.startswith("g"):
                 ids = [int(w) for w, g in data["members"].items() if g == key]
                 workers = s.scalars(select(Worker).where(Worker.id.in_(ids)).order_by(Worker.id))
                 items = [(f"{(w.display_name or 'Траффер')[:25]} · {w.tg_id}", f"pa:view:u{w.id}") for w in workers]
                 text += "Откройте участника, чтобы изменить режим или вывести из группы."
+                if not items:
+                    text += "\n\nВ группе пока никого нет. Пригласите новичков по ссылке или добавьте зарегистрированных по ID."
+                rows.append([("⧉ Пригласить по ссылке", f"pa:invite:{scope}")])
                 rows.append([("+ Добавить по Telegram ID", f"pa:input:{scope}:members:{rev}")])
             else:
                 items = [(g["name"], ask("assign", gid) if section == "assign" else f"pa:view:g{gid}")
@@ -195,6 +213,19 @@ def view(scope="all", section="view", page=0):
             return text, keyboard(*rows, _back(scope))
 
         text += _summary(mode)
+        if section == "invite" and scope.startswith("g"):
+            code = data["groups"][key].get("invite")
+            text += ("\n\n<b>Приглашение в группу</b>\nПришлите ссылку новым трафферам. "
+                     "После /start вам придёт заявка. Кнопка «Одобрить в группу» сразу применит права группы. "
+                     "Для уже одобренных используйте «Участники».")
+            if code and username:
+                text += f"\n\n<code>https://t.me/{escape(username)}?start=team_{code}</code>"
+            elif code:
+                text += "\n\nНе удалось получить имя бота. Откройте приглашение ещё раз."
+            rows.append([("↻ Заменить ссылку" if code else "+ Создать ссылку", ask("invite", "new"))])
+            if code:
+                rows.append([("Отключить ссылку", ask("invite", "off"))])
+            return text, keyboard(*rows, _back(scope))
         if section == "options":
             text += "\n\n<b>Разделы</b> · выберите, что изменить."
             for names in (("funnels", "offers"), ("soft",), ("replies", "transitions"),
@@ -220,15 +251,17 @@ def view(scope="all", section="view", page=0):
             text += "\n\nИсточник · " + ("личное исключение" if key in data["personal"] else escape(inherited))
             if group and key in data["personal"]:
                 text += f"\nГруппа · {escape(group['name'])}"
-        text += "\n\nВыберите готовый режим или настройте разделы отдельно."
+        text += ("\n\n«Только воронки» · своя ссылка, один бот, без рассылок. "
+                 "«Воронки + офферы» добавляет выбор оффера, статистику и выплаты.")
         presets = [(("✓ " if mode == preset else "") + label, ask("preset", slug))
                    for slug, (label, preset) in access.PRESETS.items()]
-        rows.extend([presets[:2], presets[2:], [("≋ Разделы и лимиты", f"pa:options:{scope}")]])
+        rows.extend([presets[:2], [presets[2]], presets[3:], [("≋ Разделы и лимиты", f"pa:options:{scope}")]])
         if scope == "all":
             rows.extend([[("◎ Группы и приватные офферы", "pa:groups:all")],
                          [("Трафферы", "adm_workers"), ("‹ Настройки", "hub:owner:settings")]])
         elif scope.startswith("g"):
-            rows.extend([[("Участники", f"pa:people:{scope}"), ("Офферы", f"pa:offers:{scope}")],
+            rows.extend([[("⧉ Ссылка для приглашения", f"pa:invite:{scope}")],
+                         [("Участники", f"pa:people:{scope}"), ("Офферы", f"pa:offers:{scope}")],
                          [("Удалить группу", ask("delete", 0))], [("‹ К группам", "pa:groups:all")]])
         else:
             rows.append([("Изменить группу", f"pa:assign:{scope}")])
@@ -238,13 +271,14 @@ def view(scope="all", section="view", page=0):
         return text, keyboard(*rows)
 
 
-def register(dp, is_owner):
+def register(dp, is_owner, bot_username=None):
     async def panel(event, scope, section="view", page=0, note=""):
-        text, markup = await asyncio.to_thread(view, scope, section, page)
+        username = await bot_username() if section == "invite" and bot_username else None
+        text, markup = await asyncio.to_thread(view, scope, section, page, username=username)
         with session() as s:
             worker = s.scalar(select(Worker).where(Worker.tg_id == event.from_user.id))
         if hasattr(event, "data"):
-            await edit_panel(event.bot, worker, note + text, markup, parse_mode="HTML", message=event.message)
+            await edit_panel(event.bot, worker, rich_article(note + text), markup, parse_mode="HTML", message=event.message)
         else:
             await event.answer(note + text, reply_markup=markup, parse_mode="HTML")
 
@@ -277,10 +311,10 @@ def register(dp, is_owner):
                 result = await asyncio.to_thread(modify, c.from_user, scope, op, value, rev, commit=section == "apply")
                 if section == "ask":
                     await c.answer()
-                    return await edit_panel(c.bot, owner, result, keyboard(
-                        [("✓ Применить", f"pa:apply:{scope}:{op}:{value}:{rev}")], _back(scope)),
+                    return await edit_panel(c.bot, owner, rich_article(result), keyboard(
+                        [("✓ Применить", f"pa:apply:{scope}:{op}:{value}:{rev}", "success")], _back(scope)),
                         message=c.message, parse_mode="HTML")
-                section = {"toggle": "options", "limit": "options", "offer": "offers", "members": "people"}.get(op, "view")
+                section = {"toggle": "options", "limit": "options", "offer": "offers", "members": "people", "invite": "invite"}.get(op, "view")
                 scope, args = result, []
                 await c.answer("Настройки сохранены.")
             else:
@@ -291,14 +325,14 @@ def register(dp, is_owner):
 
     @dp.message(PlatformInput.waiting, F.chat.type == "private", ~F.text.startswith("/"))
     async def input_value(m, state):
-        import secrets
-
         if not is_owner(m.from_user.id):
             return
         context = await state.get_data()
         if "platform_input" not in context:
             return await m.answer("Подтвердите изменения кнопкой или вернитесь назад.")
         scope, op, rev = context["platform_input"]
+        if op == "limit" and (m.text or "").strip() == "0":
+            return await m.answer("Введите число от 1 до 100. Для снятия лимита выберите «Без лимита».", reply_markup=keyboard(_back(scope)))
         edit = [scope, op, (m.text or "").strip(), rev]
         try:
             text = await asyncio.to_thread(modify, m.from_user, *edit)
@@ -307,5 +341,5 @@ def register(dp, is_owner):
         nonce = secrets.token_hex(6)
         await state.set_data({"platform_edit": edit, "platform_nonce": nonce})
         await m.answer(text, parse_mode="HTML", reply_markup=keyboard(
-            [("✓ Применить", f"pa:save:{nonce}")], _back(scope)))
+            [("✓ Применить", f"pa:save:{nonce}", "success")], _back(scope)))
 

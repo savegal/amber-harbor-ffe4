@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from sqlalchemy import func, or_, select
@@ -58,7 +58,7 @@ def invite_identity(value):
     except ValueError:
         return normalized
     if url.hostname in {"t.me", "telegram.me", "telegram.dog"}:
-        match = re.fullmatch(r"/(?:\+|joinchat/)([\w-]+)", url.path, re.ASCII)
+        match = re.fullmatch(r"/(?:\+|joinchat/)([\w-]+)/?", unquote(url.path), re.ASCII)
         if match:
             return "https://t.me/+" + match[1]
     return normalized

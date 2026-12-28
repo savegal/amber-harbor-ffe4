@@ -36,6 +36,7 @@ from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from config import CFG
+from platform_access import policy
 from db import (
     InviteLinkRevocation,
     LinkPermission,
@@ -545,8 +546,12 @@ def set_link_control_enabled(enabled: bool) -> None:
             s.commit()
 
 
-def open_offer_count_tx(s, *, linkable=False) -> int:
-    query = select(func.count(Offer.id)).where(Offer.is_open.is_(True))
+def open_offer_count_tx(s, *, linkable=False, worker_id=None) -> int:
+
+    rights = policy(s, worker_id)
+    if not rights.mode.transitions:
+        return 0
+    query = select(func.count(Offer.id)).where(Offer.is_open.is_(True), rights.condition(Offer.id))
     if linkable:
         query = query.where(Offer.channel_id.is_not(None))
     return int(s.scalar(query) or 0)
@@ -594,7 +599,9 @@ def transition_channel_used_by_offer_tx(s, channel_id: int) -> bool:
 
 
 def worker_transition_summary(worker_id: int, transition_id=None) -> dict[str, Any] | None:
+
     with session() as s:
+        rights = policy(s, worker_id)
         transition = worker_transition_tx(s, int(worker_id), transition_id)
         if transition is None:
             return None
@@ -608,9 +615,11 @@ def worker_transition_summary(worker_id: int, transition_id=None) -> dict[str, A
             or 0
         )
         offer = s.get(Offer, int(transition.current_offer_id)) if transition.current_offer_id else None
+        if offer and not rights.accepts(offer.id):
+            offer = None
         can_choose = transition_choice_tx(s, worker_id, transition.id, allow_switch=True) is not None
         open_ids = list(s.scalars(select(Offer.id).where(
-            Offer.is_open.is_(True), Offer.channel_id.is_not(None)).limit(2))) if can_choose else []
+            Offer.is_open.is_(True), Offer.channel_id.is_not(None), rights.condition(Offer.id)).limit(2))) if can_choose else []
         target = transition_offer(s, transition) if can_choose else None
         status = str(transition.status or "error")
         status_reason = str(transition.status_reason or "")
@@ -1642,9 +1651,9 @@ def recover_current_offer_jobs() -> int:
                 queue_transition_job_tx(s, transition, target)
             elif transition.current_source_url and transition.status_reason != OFFER_SELECTION_REQUIRED:
                 known, _, old_offer = source
-                if known and old_offer and open_offer_count_tx(s, linkable=True) > 1:
+                if known and old_offer and open_offer_count_tx(s, linkable=True, worker_id=transition.worker_id) > 1:
                     transition.status_reason = OFFER_SELECTION_REQUIRED
-                    old = s.get(Offer, old_offer)
+                    old = s.get(Offer, old_offer) if policy(s, transition.worker_id).accepts(old_offer) else None
                     _queue_worker_notice_tx(s, transition.worker_id,
                         category=f"transition_select_offer:{transition.id}:{transition.version}",
                         text=f"↻ Переходник · {transition.channel_title or transition.channel_id} ожидает выбора\n\nОффер «{old.title if old else 'предыдущий'}» завершён.\n\n{OFFER_SELECTION_REQUIRED}")
@@ -1662,11 +1671,10 @@ def transition_choice_tx(s, worker_id, transition_id=None, *, allow_switch=False
             or (not allow_switch and transition_offer(s, channel) is not None)):
         return None
     known, _, previous = known_offer_link(s, worker_id, channel.current_source_url)
-    return channel if known and previous and open_offer_count_tx(s, linkable=True) > (0 if allow_switch else 1) else None
+    return channel if known and previous and open_offer_count_tx(s, linkable=True, worker_id=worker_id) > (0 if allow_switch else 1) else None
 
 
 def choose_transition_destination(worker_id, transition_id, version, *, offer_id=None, link_id=None):
-    from platform_access import policy
 
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
@@ -3396,6 +3404,8 @@ def _link_cleanup_batch(after_id, limit):
         ).order_by(TransitionChannel.id).limit(limit)).all()
         work = []
         for post, worker in rows:
+            if not policy(s, worker.id, tg_id=worker.tg_id).mode.transitions:
+                continue
             permission = link_access(s, worker.tg_id)
             if not permission.confirmed or permission.active:
                 continue

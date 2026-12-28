@@ -2,6 +2,8 @@
 
 import asyncio
 import secrets
+import re
+from urllib.parse import urlsplit
 from contextlib import suppress
 from html import escape
 
@@ -50,9 +52,14 @@ def personal_url(value):
     url = manual_url(value)
     if not url or not url.startswith("https://") or any(c in url for c in '<>"\\') or len(url) > 1024:
         return None
-    from urllib.parse import urlsplit
-    host = urlsplit(url).hostname or ""
-    return url if "." in host and not host.startswith(".") and not host.endswith(".") else None
+    try:
+        host = (urlsplit(url).hostname or "").encode("idna").decode("ascii")
+    except (ValueError, UnicodeError):
+        return None
+    if len(host) > 253 or "." not in host or any(
+            not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label, re.I) for label in host.split(".")):
+        return None
+    return url
 
 
 def personal_target(tg_id, bot_id, *, expected=None, url=None):
@@ -159,7 +166,7 @@ def _comparison(s, value, worker_id=None):
     page = min(page, max(0, (total - 1) // 8))
     bots = s.execute(query.order_by(FunnelBot.worker_id, FunnelBot.bot_id).limit(8).offset(page * 8)).all()
     metrics = cohort_metrics(s, worker_id, [bot.bot_id for bot in bots], days)
-    by_completion = policy(s, worker_id).mode.own if not owner else False
+    by_completion = any(item.external for item in metrics.values()) or (not owner and policy(s, worker_id).mode.own)
     rows, actions = [], []
     for i, (bot_id, username, wid) in enumerate(bots, page * 8 + 1):
         data = metrics.get(bot_id, FunnelCohort())
@@ -307,9 +314,14 @@ def worker_card(tg_id, action):
             note = ("Доли от первых запусков за период по Киеву. Ссылка может быть уже на первом экране. "
                     "Проверка в боте не означает начисление.")
             rows = [(label, fmt_count(count), share) for label, count, share in data.rows()]
-            if own_stats:
+            if own_stats or data.external == data.starts:
                 rows = rows[:-1]
                 note = "Доли от всех новых посетителей бота по Киеву. Показ ссылки не означает переход. Подписки не проверяются."
+            if 0 < data.external < data.starts:
+                note = (f"Первые запуски по Киеву. Своя ссылка · {data.external}. Оффер · {data.starts - data.external}. "
+                        "Показы и задания общие. Проверка возможна только для оффера.")
+                if not own_stats:
+                    rows[-1] = ("Прошли проверку", fmt_count(data.confirmed), "—")
             text = _table_panel(heading, note, ("Действие", "Люди", "Доля"), rows) if data.starts else (
                 f"<b>{escape(heading)}</b>\n\nНовых посетителей пока нет. Тестовые запуски исключены.")
             return worker, text, card_buttons(period_buttons("fb:conversion", days),
@@ -425,7 +437,9 @@ def worker_card(tg_id, action):
         elif not mode.links:
             text += "\nУкажите свою ссылку для запуска воронки."
         elif mode.own and not offer and not funnel.auto:
-            text += "\nВыберите источник для новых посетителей. Своя ссылка работает без проверки подписки."
+            text += ("\n\n<b>Куда направлять посетителей?</b>\n"
+                     "Своя ссылка · запуски, показы и прохождение заданий.\n"
+                     "Ссылка оффера · дополнительно учитываются заявки или подписчики.")
         elif offer and link:
             model = "подписчики" if offer.billing_basis == "subscriber" else "заявки"
             text += f"\nОффер · <b>{escape(offer.title)}</b> · {model}\nСсылка оффера · <code>{escape(link.invite_link)}</code>"
@@ -458,7 +472,8 @@ def worker_card(tg_id, action):
         if identity.status != "invalid":
             buttons_rows.append((("⚙ Открыть настройки в своём боте", f"https://t.me/{identity.username}?start=admin"),))
         if mode.own:
-            buttons_rows.append((("Изменить свою ссылку" if personal else "Указать свою ссылку", "fb:own"),))
+            buttons_rows.append((("Изменить свою ссылку" if personal else "Указать свою ссылку", "fb:own",
+                                  "primary" if not link and not personal else None),))
         if offer and not link and mode.offers:
             buttons_rows.append((("⧉ Мои ссылки оффера", f"offer_links:{offer.id}"),))
         if mode.links:
@@ -575,7 +590,14 @@ def owner_view(action):
             if identity:
                 metrics = report(s, worker.id, bot_id=identity.bot_id)
                 text += f"\nБот · @{escape(identity.username)}\nЗапуски · {metrics['Запустили'][-1]}"
-                text += f"\nЗаявки по показанной ссылке · {metrics['Заявки по показанной ссылке'][-1]}"
+                if (funnel.config or {}).get(DESTINATION):
+                    text += "\nСвоя ссылка · без проверки подписки"
+                    cohort = cohort_metrics(s, worker.id, [identity.bot_id], 7).get(identity.bot_id, FunnelCohort())
+                    text += f"\nЗа 7 дней · новых {cohort.starts} · получили ссылку {cohort.shown} · завершили {cohort.finished}"
+                else:
+                    text += f"\nЗаявки по показанной ссылке · {metrics['Заявки по показанной ссылке'][-1]}"
+            if not policy(s, worker.id).mode.funnels:
+                text += "\n⊘ Воронки отключены в режиме платформы."
             if len(connected) > 1:
                 text += f"\nВсего ботов · {len(connected)}. Доступ меняется для всех."
             return text, buttons(
@@ -583,6 +605,7 @@ def owner_view(action):
                   for item in connected[:8] if not identity and live_bot(s, item)],
                 ((("⊘ Закрыть доступ" if enabled else "✓ Разрешить доступ"), f"afb:access:{worker.id}:{int(not enabled)}{suffix}"),),
                 (("Отвязать бота", f"afb:unlink:{worker.id}{suffix}"),) if identity else (),
+                (("◈ Режим и группа", f"pa:view:u{worker.id}"),),
                 (("‹ Доступы и лимиты", f"adm_wr:{worker.id}"), ("Реестр ботов", "afb:home")),
             )
         page = int(value or 0)

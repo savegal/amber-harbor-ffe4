@@ -245,10 +245,14 @@ def remember_reply_offer_url(s, worker_id, current_url):
 
 
 def fallback_offer_url(s, worker_id, slot, preferred="", *, transition_id=None):
-    from offer_tool_links import assigned_link, valid_link
+    from offer_tool_links import REPLY, assigned_link, valid_link
+    from platform_access import policy
 
+    rights = policy(s, worker_id)
+    if not (rights.mode.replies if slot == REPLY else rights.mode.transitions):
+        return ""
     rows = s.execute(select(WorkerOfferLink, Offer).join(Offer, Offer.id == WorkerOfferLink.offer_id).where(
-        WorkerOfferLink.worker_id == worker_id, Offer.is_open.is_(True)
+        WorkerOfferLink.worker_id == worker_id, Offer.is_open.is_(True), rights.condition(Offer.id)
     ).order_by(WorkerOfferLink.id)).all()
     usable = [(link, offer) for link, offer in rows if valid_link(link, worker_id, offer)]
     for link, _ in usable:

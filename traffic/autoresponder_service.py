@@ -483,7 +483,11 @@ def profile_status_tx(s, w, p):
     from traffic_link_policy import reply_links_current
 
     data.update(snapshot_tx(s, w.id))
+    from platform_access import policy
+
     known, link, offer_id = known_offer_link(s, w.id, p.button_url)
+    if offer_id and not policy(s, w.id, tg_id=w.tg_id).accepts(offer_id):
+        link, offer_id = None, None
     offer = s.get(Offer, offer_id) if offer_id else None
     data.update(offer_title=offer.title if offer else "", offer_id=offer_id, offer_closed=bool(offer and not offer.is_open),
                 link_name=link.link_name if link else "", link_invalid=known and not valid_link(link, w.id, offer),

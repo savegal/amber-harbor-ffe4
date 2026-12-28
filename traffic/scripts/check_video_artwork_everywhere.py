@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from base64 import b64decode
 from html.parser import HTMLParser
 import os
 from pathlib import Path
@@ -164,7 +165,12 @@ async def checks():
     api.files = {
         "doc-mp4-id": b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom",
         "doc-gif-id": b"GIF89a\x01\x00\x01\x00\x00\x00\x00;",
-        "doc-jpg-id": b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00",
+        # Complete 16x12 JPEG, also valid when the optional Pillow decoder is installed.
+        "doc-jpg-id": b64decode(
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a"
+            "HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAMABABAREA/8QAFQABAQAAAAAA"
+            "AAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAA/AJ/Af//Z"
+        ),
         "bad-mp4-id": b"not-an-mp4-header",
         "txt-id": b"hello world",
     }

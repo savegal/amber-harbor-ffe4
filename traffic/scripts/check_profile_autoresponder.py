@@ -44,7 +44,7 @@ from aiogram.methods import (
     SendChatAction,
     SendMessage,
 )
-from aiogram.types import BusinessConnection, Message, Update, User
+from aiogram.types import BusinessConnection, InlineKeyboardMarkup, Message, Update, User
 from sqlalchemy import func, select
 
 import app
@@ -133,7 +133,7 @@ class API(BaseSession):
                     date=int(now().timestamp()),
                     chat=dict(id=method.chat_id, type="private"),
                     text=method.text,
-                    reply_markup=method.reply_markup,
+                    reply_markup=method.reply_markup if isinstance(method.reply_markup, InlineKeyboardMarkup) else None,
                 ),
                 context={"bot": bot},
             )

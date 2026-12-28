@@ -112,6 +112,8 @@ async def checks():
                 assert s.get(ReplyAccount, WORK_ACCOUNT).worker_id == repo.snapshot(PRIMARY)["worker_id"]
             denied(repo.new_pairing, WORK_ACCOUNT)
 
+            from traffic_link_policy import store_subscriptions
+            store_subscriptions({str(PRIMARY): int(service.now().timestamp()) + 3600})
             repo.change(PRIMARY, "button_url", "https://t.me/+RejectedAccount")
             repo.change(PRIMARY, "delay_seconds", 0)
             repo.change(PRIMARY, "use_button", True)

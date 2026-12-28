@@ -27,7 +27,7 @@ from funnel_models import Funnel, FunnelBot, FunnelOutbox, FunnelViewer
 from funnel_delivery import (
     deliver_broadcast, deliver_outbox, download_attachment, download_phrases, send_payload, update_outbox_result,
 )
-from funnel_service import check_worker_routes, change_status, publish_runner_heartbeat, route, utcnow
+from funnel_service import check_worker_routes, change_status, publish_runner_heartbeat, utcnow
 from notifier_control import decrypt_token
 from offer_tool_links import FUNNEL, active_slots, globally_enabled, provision, reconcile_tools, recover_created_invites
 from platform_access import policy
@@ -90,7 +90,7 @@ def clear_test(bot_id, user_id):
 
 
 def reminder_link_current(bot_id, generation, link_id, user_id=None, test=False):
-    from funnel_service import available, viewer_route
+    from funnel_service import available, destination
 
     with session() as s:
         identity = s.get(FunnelBot, bot_id)
@@ -98,7 +98,9 @@ def reminder_link_current(bot_id, generation, link_id, user_id=None, test=False)
         if not available(s, funnel, identity) or funnel.generation != generation or funnel.paused:
             return False
         viewer = s.get(FunnelViewer, (bot_id, user_id, test)) if user_id is not None else None
-        _, link = viewer_route(s, funnel, viewer) if viewer else route(s, funnel)
+        if user_id is not None and viewer is None:
+            return False
+        _, link = destination(s, funnel, viewer)
         return bool(link and link.id == link_id)
 
 
@@ -310,7 +312,7 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
             if not items:
                 return
             uid, link_id, screen = items[0]
-            if link_id and not await db(reminder_link_current, bot_id, generation, link_id, uid):
+            if not await db(reminder_link_current, bot_id, generation, link_id, uid):
                 await db(reminder_result, bot_id, uid, False, 1)
                 continue
             try:

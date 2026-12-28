@@ -28,6 +28,7 @@ class LocalLauncherChecks(unittest.TestCase):
             root = Path(tmp)
             python = root / ".venv" / launcher.VENV_PYTHON
             marker = root / ".venv" / ".proxima-setup-pending"
+            (root / "requirements.txt").write_text("example==1\n", encoding="ascii")
 
             def simulate_creation(cmd, **kwargs):
                 if cmd[1:3] == ["-m", "venv"]:
@@ -52,6 +53,9 @@ class LocalLauncherChecks(unittest.TestCase):
                 launcher._resolve_python("HUB_TRAFFIC_PYTHON", python, "Traffic", root)
                 run.assert_called_once()
                 self.assertEqual(run.call_args.args[0][:2], [str(python), "-c"])
+                (root / "requirements.txt").write_text("example==2\n", encoding="ascii")
+                launcher._resolve_python("HUB_TRAFFIC_PYTHON", python, "Traffic", root)
+                self.assertEqual(run.call_args.args[0][1:], ["-m", "pip", "install", "-r", "requirements.txt"])
 
     def test_child_envs_are_service_specific(self):
         base = {"PATH": os.environ.get("PATH", ""), "PRIVATE_API_KEY": "outside-project",

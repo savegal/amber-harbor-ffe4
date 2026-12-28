@@ -186,11 +186,18 @@ def _plan_reminder(viewer, link, minutes, current, *, kind="", stage=-1):
     viewer.reminder_media_sent = False
 
 
-def _display_config(cfg):
+def _display_config(cfg, *, personal=False):
     # The legacy closing text promises automatic approval. Keep the stored template
     # intact so switching back to a tracked offer restores the original copy.
-    if cfg.get(DESTINATION) and cfg.get("final") == default_config()["final"]:
-        return {**cfg, "final": "**Все задания выполнены!**\n\nСпасибо! Ссылка доступна по кнопке ниже."}
+    if not (personal or cfg.get(DESTINATION)):
+        return cfg
+    defaults = default_config()
+    cfg = dict(cfg)
+    if cfg.get("intro") == defaults["intro"]:
+        cfg["intro"] = "**Добро пожаловать!**\n\n{offer_link}" + (
+            "\n\nНажми «{tasks_button}», чтобы начать." if cfg["stages"] else "")
+    if cfg.get("final") == defaults["final"]:
+        cfg["final"] = "**Все задания выполнены!**\n\nСпасибо! Ссылка доступна по кнопке ниже."
     return cfg
 
 
@@ -956,7 +963,8 @@ def _post_tool(funnel, cfg, args):
 def _preview(s, funnel, cfg, args, user_id):
     if not link_access(s, user_id).existing_allowed:
         cfg = clean_funnel_config(cfg, known_urls(s, funnel.worker_id))
-    cfg = _display_config(cfg)
+    personal = bool(cfg.get(DESTINATION)) or not policy(s, funnel.worker_id).mode.links
+    cfg = _display_config(cfg, personal=personal)
     back = (("‹ К предпросмотру", "fa:preview"),)
     if len(args) == 1:
         stages = tuple((f"Этап {i + 1}", _versioned(f"fa:preview:stage:{i}", funnel))
@@ -969,9 +977,9 @@ def _preview(s, funnel, cfg, args, user_id):
                          "\n\nДля просмотра текстов ссылка не нужна. Для тестового прохода нужна активная выдача."),
                       keyboard((("Первый экран", "fa:preview:intro"),),
                                *(stages[i:i + 3] for i in range(0, len(stages), 3)),
-                               (("Финал", "fa:preview:final"),) if cfg.get(DESTINATION) else
+                               (("Финал", "fa:preview:final"),) if personal else
                                (("Финал", "fa:preview:final"), ("Напоминание", "fa:preview:reminder")),
-                               (("Подтверждение", "fa:preview:success"),) if not cfg.get(DESTINATION) else (),
+                               (("Подтверждение", "fa:preview:success"),) if not personal else (),
                                (("До начала", "fa:preview:start_reminder"), ("О скриншотах", "fa:preview:screenshots_reminder")),
                                (("≋ Комментарии и слова", "fa:comments"),) if warning else (),
                                (("▶ Пройти как посетитель", "fa:test", "primary"),)
@@ -1002,13 +1010,14 @@ def _preview(s, funnel, cfg, args, user_id):
         else:
             tasks = key == "intro" and bool(cfg["stages"])
             label = cfg["intro_button"] if key in {"intro", "start_reminder", "screenshots_reminder"} else "К заданиям"
-            sample = render_offer(cfg[key], offer or SimpleNamespace(billing_basis="join_request"),
-                                  link or SimpleNamespace(invite_link="«ссылка оффера»"), transition_url(cfg),
+            sample = render_offer(cfg[key], offer or SimpleNamespace(billing_basis="external" if personal else "join_request"),
+                                  link or SimpleNamespace(invite_link="«своя ссылка»" if personal else "«ссылка оффера»"),
+                                  transition_url(cfg),
                                   tasks=tasks, tasks_button=label)
-        if cfg.get(DESTINATION) and key in {"intro", "final"}:
+        if personal and key in {"intro", "final"}:
             join = cfg.get("offer_button") or "Открыть ссылку"
             sample += f"\n\nКнопки · {join}" + (f" · {cfg['intro_button']}" if key == "intro" and cfg["stages"] else "")
-        elif not cfg.get(DESTINATION) and (key in {"intro", "final", "reminder"} or key == "start_reminder" and cfg["gate"] == "offer"):
+        elif not personal and (key in {"intro", "final", "reminder"} or key == "start_reminder" and cfg["gate"] == "offer"):
             join, verify = offer_button_labels(offer, cfg)
             secondary = cfg["intro_button"] if key == "start_reminder" or key == "intro" and cfg["stages"] else verify
             sample += f"\n\nКнопки · {join} · {secondary}"
@@ -1070,9 +1079,12 @@ def _statistics(s, funnel, args):
             f"Новые посетители · **{fmt_count(data.starts)}**", "",
             "**Задания**", metric("Открыли", data.entered), metric("Завершили все этапы", data.finished), "",
             "**Ссылка**", metric("Получили ссылку", data.shown),
-            "Для своей ссылки подписки и заявки не проверяются." if own else metric("Прошли проверку", data.confirmed),
+            ("Для своей ссылки подписки и заявки не проверяются." if own or data.external == data.starts else
+             f"Проверка оффера · **{fmt_count(data.confirmed)}**" if data.external else metric("Прошли проверку", data.confirmed)),
             "", "Доли от всех новых посетителей бота. Показ ссылки не подтверждает переход или начисление.",
         ))
+        if 0 < data.external < data.starts:
+            lines.append(f"Своя ссылка · {data.external}. Оффер · {data.starts - data.external}. Задания и показы общие.")
     else:
         lines.append("За период новых посетителей пока нет.")
     return Screen("\n".join(lines), keyboard(period_buttons("fa:stats", days),
@@ -1098,7 +1110,7 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
         cfg = settings(funnel)
         worker = s.get(Worker, funnel.worker_id)
         mode = policy(s, funnel.worker_id).mode
-        personal = bool(cfg.get(DESTINATION))
+        personal = bool(cfg.get(DESTINATION)) or not mode.links
         if not mode.broadcast and (action in {"broadcast_menu", "publish_confirm", "publish", "cancel_broadcast"} or "broadcast" in args):
             return Screen("Рассылки отключены владельцем.", keyboard(_HOME))
         if personal and any(arg in {"gate", "custom_url", "verify_button", "delay", "set_delay", "success", "reminder"} for arg in args):
@@ -1116,7 +1128,7 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
             args, value = ["field", args[1], "photos"], args[2]
             action = "field"
         if action in {"source", "style", "format"} and len(args) >= 2:
-            result = _post_tool(funnel, _display_config(cfg), args)
+            result = _post_tool(funnel, _display_config(cfg, personal=personal), args)
             if isinstance(result, Screen):
                 return result
             args, value = result
@@ -1400,7 +1412,7 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                 (("‹ К первому экрану", "fa:entry"),), _HOME))
         if action == "entry":
             if personal:
-                return Screen(f"**Первый экран**\n\n{note}{_post_summary(cfg, 'intro', 'Приветствие')}\n\n"
+                return Screen(f"**Первый экран**\n\n{note}{_post_summary(_display_config(cfg, personal=True), 'intro', 'Приветствие')}\n\n"
                               "Своя ссылка · без проверки подписки", keyboard(
                     (("Текст приветствия", "fa:intro"), ("Кнопка заданий", "fa:intro_button")),
                     (("Кнопка ссылки", "fa:offer_buttons"), ("Медиа", _versioned("fa:media:intro", funnel))),
@@ -1419,7 +1431,7 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                 (("Посмотреть приветствие", "fa:preview:intro:entry"),), _HOME))
         if action == "finish":
             if personal:
-                return Screen(f"**Финал**\n\n{note}{_post_summary(_display_config(cfg), 'final', 'После последнего этапа')}\n\n"
+                return Screen(f"**Финал**\n\n{note}{_post_summary(_display_config(cfg, personal=True), 'final', 'После последнего этапа')}\n\n"
                               "Проверка и напоминание о подписке отключены. Проверьте текст перед запуском.", keyboard(
                     (("Текст финала", "fa:final"), ("Медиа", _versioned("fa:media:final", funnel))),
                     (("Посмотреть финал", "fa:preview:final:finish"),), _HOME))
@@ -1493,7 +1505,8 @@ def admin_prompt(bot_id, generation, user_id, args, *, expected=None):
         cfg = settings(funnel)
         if "broadcast" in args and not policy(s, funnel.worker_id).mode.broadcast:
             return None
-        if cfg.get(DESTINATION) and any(arg in {"custom_url", "verify_button", "success", "reminder"} for arg in args):
+        if (cfg.get(DESTINATION) or not policy(s, funnel.worker_id).mode.links) and any(
+                arg in {"custom_url", "verify_button", "success", "reminder"} for arg in args):
             return None
         if args[0] == "media":
             target = _media_target(cfg, args, funnel)
@@ -1508,7 +1521,8 @@ def admin_prompt(bot_id, generation, user_id, args, *, expected=None):
         if is_post(args):
             if args[0] == "field" and _stage_index(args, cfg) is None:
                 return None
-            return funnel.config_version, _post_prompt(funnel, _display_config(cfg), args)
+            display = _display_config(cfg, personal=not policy(s, funnel.worker_id).mode.links)
+            return funnel.config_version, _post_prompt(funnel, display, args)
         if args[0] == "variant" and len(args) == 3:
             index = _stage_index(args, cfg)
             if index is None or args[2] not in map(str, range(len(cfg["stages"][index]["phrases"]))):

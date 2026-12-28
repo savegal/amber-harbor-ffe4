@@ -36,6 +36,7 @@ class Mode:
 PRESETS = {
     "full": ("Полная панель", Mode(own=True)),
     "funnel": ("Только воронки", Mode(False, False, True, False, False, True, False, False, 1)),
+    "partner": ("Воронки + офферы", Mode(soft=False, replies=False, transitions=False, own=True, broadcast=False, limit=1)),
     "offers": ("Только офферы", Mode(True, False, False, False, False, False, False, False)),
     "soft": ("Только TikTok", Mode(False, True, False, False, False, False, False, False)),
 }
@@ -123,6 +124,32 @@ def groups():
         return {key: item["name"] for key, item in load(s)["groups"].items()}
 
 
+def invite_group(data, code):
+    if not re.fullmatch(r"[0-9a-f]{20}", code):
+        return None
+    return next((key for key, group in data["groups"].items() if group.get("invite") == code), None)
+
+
+def approve_invite(s, worker_id, code):
+    """Only the owner's approval changes membership, in the approval transaction."""
+    row = s.scalar(select(Setting).where(Setting.key == KEY).with_for_update())
+    data = json.loads(row.value) if row else empty()
+    group = invite_group(data, code)
+    key = str(worker_id)
+    if not group or key in data["members"] or key in data["personal"]:
+        return None
+    data["members"][key] = group
+    _save_locked(s, row, data)
+    return data["groups"][group]["name"]
+
+
+def _save_locked(s, row, data):
+    data["rev"] += 1
+    row.value = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    s.flush()
+    s.info.pop(KEY, None)
+
+
 def bind_new_offer(s, group_id, offer_id):
     """Bind before scheduling any automation, in the same transaction as the new offer."""
     row = s.scalar(select(Setting).where(Setting.key == KEY).with_for_update())
@@ -132,10 +159,7 @@ def bind_new_offer(s, group_id, offer_id):
         return False
     group["offers"].append(offer_id)
     group["mode"]["links"] = True
-    data["rev"] += 1
-    row.value = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    s.flush()
-    s.info.pop(KEY, None)
+    _save_locked(s, row, data)
     return True
 
 
@@ -165,7 +189,9 @@ def mode_for(data, scope):
 def change(mode, operation, value):
     if operation == "preset":
         return PRESETS[value][1]
-    if operation == "limit" and value.isdecimal() and 0 <= int(value) <= 100:
+    if operation == "limit":
+        if not re.fullmatch(r"(?:0|[1-9][0-9]?|100)", value):
+            raise ValueError("Введите целое число от 1 до 100 или выберите «Без лимита».")
         return replace(mode, limit=int(value))
     if operation != "toggle" or value not in LABELS:
         raise ValueError("Неизвестная настройка.")
@@ -196,6 +222,9 @@ def callback_allowed(route, access):
     if route.startswith(("wc:", "hub:soft", "help:tiktok")):
         return mode.soft
     if route.startswith("fb:"):
+        offer = re.match(r"fb:(?:links|target|choose|breakoffer):(\d+)(?:$|:)", route)
+        if offer and not access.accepts(int(offer[1])):
+            return False
         if route.startswith(("fb:offers", "fb:links", "fb:target:", "fb:use:", "fb:auto:", "fb:choose:")):
             return mode.funnels and mode.links
         if route == "fb:own" or route.startswith(("fb:own:", "fb:external:")):
@@ -207,11 +236,11 @@ def callback_allowed(route, access):
         return mode.replies
     if route.startswith(("transition:", "ts:", "ta:", "help:transition")):
         return mode.transitions
-    if route.startswith(("hub:workspace", "hub:n:", "hub:notifications", "hub:preferences")) and access.compact:
+    if route.startswith(("hub:workspace", "hub:n:", "hub:notifications", "hub:preferences", "hub:start:")) and access.compact:
         return False
     if not mode.offers:
         return False
-    match = re.match(r"(?:offer\w*|hist_offer|project_top:offer|my_links|link_req\w*):(\d+)(?:$|:)", route)
+    match = re.match(r"(?:offer\w*|hist_offer|project_top:offer|my_links|link_req\w*|payout:offer):(\d+)(?:$|:)", route)
     if match and not access.accepts(int(match[1])):
         return False
     return True
