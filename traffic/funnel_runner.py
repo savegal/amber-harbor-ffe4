@@ -348,16 +348,19 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
 
     async with create_telegram_bot(token).context() as bot:
         configured = False
+        connected = False
         while True:
             try:
                 if not configured:
                     await bot.set_my_commands([BotCommand(command="start", description="Начать")])
                     configured = True
-                poll_timeout = await db(next_poll_timeout, bot_id, generation)
+                # Confirm startup through this runner's first real poll, then resume long polling.
+                poll_timeout = await db(next_poll_timeout, bot_id, generation) if connected else 1
                 updates = await bot.get_updates(offset=offset, timeout=poll_timeout, request_timeout=poll_timeout + 8,
                                                 allowed_updates=["message", "callback_query", "my_chat_member"])
                 if await db(change_status, bot_id, generation, "online") is False:
                     return  # Removed or replaced while getUpdates was in flight.
+                connected = True
                 groups = {}
                 for update in updates:
                     message = update.message or (update.callback_query.message if update.callback_query else None)
@@ -396,6 +399,7 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
                 await db(change_status, bot_id, generation, "invalid")
                 return
             except TelegramConflictError:
+                connected = False
                 await db(change_status, bot_id, generation, "conflict")
                 await asyncio.sleep(30)
             except TelegramRetryAfter as exc:
@@ -404,6 +408,7 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
                 raise
             except Exception as exc:
                 LOG.warning("Bot %s request failed (%s)", bot_id, type(exc).__name__)
+                connected = False
                 await db(change_status, bot_id, generation, "network")
                 await asyncio.sleep(5)
 

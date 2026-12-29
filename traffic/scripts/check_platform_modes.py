@@ -81,12 +81,18 @@ def seed():
 async def check_ui():
     serial = 1
     responses = []
+    connection_edits = []
 
     async def panel(bot, worker, text, markup, **kwargs):
         assert worker.tg_id in {USER, OWNER.id} or 9200 <= worker.tg_id < 9210
         responses.append((str(text), routes(markup)))
 
     async def api(bot, method, timeout=None):
+        if method.__api_method__ == "sendMessage" and "Подключаем бота" in method.text:
+            responses.append((method.text, []))
+            return SimpleNamespace(message_id=88000)
+        if method.__api_method__ == "editMessageText" and method.message_id == 88000:
+            connection_edits.append(method)
         responses.append((getattr(method, "text", "") or "", routes(method.reply_markup)
                           if hasattr(getattr(method, "reply_markup", None), "inline_keyboard") else []))
         return True
@@ -365,10 +371,10 @@ async def check_ui():
         assert access.for_user(9200).mode == access.PRESETS["funnel"][1]
         update("all", "preset", "funnel")
         print("PASS: automatic entry, first menu, manual fallback, pending, stale and blocked starts")
-        await check_funnel_launch(event)
+        await check_funnel_launch(event, connection_edits)
 
 
-async def check_funnel_launch(event):
+async def check_funnel_launch(event, connection_edits):
     from funnel_models import FunnelBot, FunnelBroadcast, FunnelOutbox, worker_funnels
     from funnel_service import change_status
 
@@ -402,14 +408,35 @@ async def check_funnel_launch(event):
     with (patch.object(hub, "create_telegram_bot") as make_bot, patch.object(hub, "encrypt_token", return_value="encrypted")):
         candidate = make_bot.return_value.context.return_value.__aenter__.return_value
         candidate.get_me = AsyncMock(return_value=SimpleNamespace(id=bot, username="first_bot"))
+        candidate.get_webhook_info = AsyncMock(return_value=SimpleNamespace(url="https://example.org"))
+        await event(uid, text=f"{bot}:" + "C" * 35)
+        assert "webhook" in connection_edits[-1].text and uid not in app._HUB_HOME_REFRESH
         candidate.get_webhook_info = AsyncMock(return_value=SimpleNamespace(url=""))
         text, keys = await event(uid, text=f"{bot}:" + "C" * 35)
+    assert "Подключаем бота" in text and connection_edits[-1].text == text
     assert "Пришли сюда ссылку" in text, text
+    task = app._HUB_HOME_REFRESH[uid]
+    assert change_status(bot, 1, "online")
+    await asyncio.wait_for(task, 5)
+    ready = connection_edits[-1]
+    assert ready.chat_id == uid and "✓ Бот подключён" in ready.text and "Осталось добавить ссылку" in ready.text
+    assert "оффер" not in ready.text.lower() and "Подключаем" not in ready.text and uid not in app._HUB_HOME_REFRESH
+    assert routes(ready.reply_markup) == keys and "Пришли сюда ссылку" in ready.text
+    assert len(connection_edits) == 3 and all("C" * 35 not in edit.text for edit in connection_edits)
     assert "Комментарии" in text and "Проверьте" not in text and keys[0] == f"fb:own:b:{bot}"
     assert hub.personal_url("t.me/") is None
     _, keys = await event(uid, text="@first_channel")
     await click(keys, "fb:external:")
     assert hub.personal_target(uid, bot, read=True)["url"] == "https://t.me/first_channel"
+    # Navigating off the pending card must cancel its asynchronous edit.
+    assert change_status(bot, 1, "starting")
+    await event(uid, data=f"fb:home:b:{bot}")
+    pending = app._HUB_HOME_REFRESH[uid]
+    await event(uid, data=f"fb:tpl:b:{bot}")
+    await asyncio.gather(pending, return_exceptions=True)
+    assert pending.cancelled() and uid not in app._HUB_HOME_REFRESH
+    assert change_status(bot, 1, "online")
+    await check_connection_updates(uid, bot)
     await links("add", text="@more_links")
     await links("edit:0", "label", text="Чат")
     await links("edit:0", "where", "place:4")
@@ -501,6 +528,40 @@ async def check_funnel_launch(event):
         assert not s.get(FunnelTemplate, wid)
         assert s.get(Funnel, s.get(FunnelBot, bot).worker_id).config == default_config()
     print("PASS: auto-admitted worker, 16 screenshots, single link edits, templates, removal, stale actions and slot reuse")
+
+
+async def check_connection_updates(uid, bot):
+    from funnel_service import change_status
+
+    async def refresh(initial, final, *, stale=False):
+        assert change_status(bot, 1, initial)
+        card = hub._ConnectionCard(prompt_link=True)
+        hub.worker_card(uid, f"home:b:{bot}", connection=card)
+        if stale:
+            card.generation -= 1
+        assert change_status(bot, 1, final)
+        client = SimpleNamespace(edit_message_text=AsyncMock())
+        with patch.object(hub, "_CONNECTION_DELAYS", (0, 0)):
+            await hub._refresh_connection(client, uid, 77, card, asyncio.Lock())
+        if stale:
+            client.edit_message_text.assert_not_awaited()
+            return
+        client.edit_message_text.assert_awaited_once()
+        call = client.edit_message_text.await_args
+        assert call.kwargs["chat_id"] == uid and call.kwargs["message_id"] == 77
+        return call.args[0]
+
+    client = SimpleNamespace(edit_message_text=AsyncMock(side_effect=[TimeoutError(), True]))
+    await hub._edit_connection(client, uid, 77, "Проверка")
+    assert [call.kwargs["message_id"] for call in client.edit_message_text.await_args_list] == [77, 77]
+    assert "не подтверждено" in await refresh("starting", "starting")
+    assert "занят другим сервисом" in await refresh("starting", "conflict")
+    assert "сбой связи" in await refresh("starting", "network")
+    assert "недействителен" in await refresh("starting", "invalid")
+    await refresh("starting", "online", stale=True)
+    ready = await refresh("network", "online")
+    assert "Для трафика" in ready and "first_channel" in ready and "Пришли сюда" not in ready
+    print("PASS: same-message connection status, timeout, errors, recovery, stale generation and navigation")
 
 
 def check_external(wid):

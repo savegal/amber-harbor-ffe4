@@ -12519,7 +12519,8 @@ async def on_start(m: Message, state: FSMContext):
 
 _platform_ui.register(dp, lambda tg_id: is_owner(tg_id),
                       lambda owner, state: _enter_owner_workspace(owner, state))
-_funnel_ui.register(dp, lambda tg_id: is_owner(tg_id))
+_funnel_ui.register(dp, lambda tg_id: is_owner(tg_id),
+                    refresh_tasks=_HUB_HOME_REFRESH, chat_locks=_HUB_INGRESS_LOCKS)
 
 
 @dp.message(Command("register"))

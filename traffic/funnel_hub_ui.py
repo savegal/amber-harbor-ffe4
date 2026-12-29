@@ -1,6 +1,9 @@
 """Manage connected funnels from the Hub's worker and owner screens."""
 
 import asyncio
+from contextvars import Context
+from dataclasses import dataclass
+import logging
 from hashlib import sha256
 import json
 import secrets
@@ -10,12 +13,15 @@ from contextlib import suppress
 from html import escape
 
 from aiogram import F
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNotFound, TelegramUnauthorizedError
+from aiogram.exceptions import (
+    TelegramAPIError, TelegramBadRequest, TelegramNetworkError, TelegramNotFound,
+    TelegramRetryAfter, TelegramServerError, TelegramUnauthorizedError,
+)
 from aiogram.filters import StateFilter
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from config import CFG
 from db import Offer, Setting, Worker, WorkerOfferLink, begin_sqlite_immediate, session
@@ -361,7 +367,34 @@ def _template_card(s, funnel, identity, action, markup, back):
         (("Удалить личный шаблон", "fb:tpl:forget"),) if saved else (), back)
 
 
-def worker_card(tg_id, action):
+@dataclass
+class _ConnectionCard:
+    bot_id: int = 0
+    worker_id: int = 0
+    generation: int = 0
+    status: str = ""
+    prompt_link: bool = False
+    timed_out: bool = False
+
+
+def _connection_label(funnel, identity, card):
+    if funnel.paused or not funnel.enabled:
+        return "Статус · " + _status(funnel, identity)
+    if card is not None:
+        card.bot_id, card.worker_id = identity.bot_id, funnel.worker_id
+        card.generation, card.status = funnel.generation, identity.status
+    if identity.status == "starting" and card and card.timed_out:
+        return "◷ Подключение пока не подтверждено. Нажми «Обновить» через минуту."
+    return {
+        "starting": "◷ Подключаем бота…",
+        "online": "✓ Бот подключён",
+        "conflict": "⚠ Бот занят другим сервисом. Останови вторую копию бота.",
+        "invalid": "⚠ Токен недействителен. Замени его через @BotFather.",
+        "network": "⚠ Временный сбой связи с Telegram. Повторим подключение автоматически.",
+    }.get(identity.status, "Статус · " + _status(funnel, identity))
+
+
+def worker_card(tg_id, action, *, connection=None):
     action, target_id = _bot_action(action)
     with session() as s:
         worker = s.scalar(select(Worker).where(Worker.tg_id == tg_id))
@@ -565,7 +598,7 @@ def worker_card(tg_id, action):
             back_to_offers = (("‹ К офферам", "fb:offers:0"),) if len(open_offers(s, worker.id)) > 1 else ()
             return worker, text, card_buttons(*rows, back_to_offers, card_back)
         offer, link = route(s, funnel)
-        text = f"{title} · <b>@{escape(identity.username)}</b>\n\nСтатус · {_status(funnel, identity)}"
+        text = f"{title} · <b>@{escape(identity.username)}</b>\n\n{_connection_label(funnel, identity, connection)}"
         cfg = settings(funnel)
         text += f"\nШаблон · {_scenario(cfg)}"
         if personal and mode.own:
@@ -575,10 +608,14 @@ def worker_card(tg_id, action):
                 text += f"\nДополнительных кнопок · {len(extras)}"
         elif personal:
             text += "\nСвоя ссылка отключена владельцем. Выберите оффер."
-        elif not mode.links:
-            text += "\nДля запуска добавь ссылку на канал или бота."
-        elif mode.own and not offer and not funnel.auto:
-            text += ("\n\n<b>Куда направлять посетителей?</b>\n"
+        elif not mode.links and mode.own:
+            if identity.status not in {"invalid", "conflict"}:
+                text += ("\nОсталось добавить ссылку на канал или бота." if identity.status == "online"
+                         else "\nСсылку на канал или бота можно добавить уже сейчас.")
+                if connection and connection.prompt_link:
+                    text += "\n\n<b>Пришли сюда ссылку или @имя.</b> Можно несколько, каждую с новой строки."
+        elif mode.own and mode.links and not offer and not funnel.auto:
+            text += ("\n\n<b>Добавь свою ссылку или выбери оффер.</b>\n"
                      "Своя ссылка · запуски, показы и прохождение заданий.\n"
                      "Ссылка оффера · дополнительно учитываются заявки или подписчики.")
         elif offer and link:
@@ -598,7 +635,7 @@ def worker_card(tg_id, action):
                     text += "\nЭту ссылку используют несколько инструментов. Статистика по ней общая."
                 if pending:
                     text += "\nОбновление ссылок ещё не подтверждено · " + ", ".join(sorted(pending))
-        else:
+        elif mode.links:
             text += "\nОффер · " + (f"<b>{escape(offer.title)}</b> · {'ждём ссылку' if funnel.auto else 'назначьте ссылку'}" if offer else
                                       "выберите оффер и ссылку" if open_offers(s, worker.id) else "пока нет открытых офферов")
         if mode.links and not personal:
@@ -827,16 +864,84 @@ def owner_mutate(action):
         return f"worker:{worker_id}" + (f":{parts[3]}" if len(parts) > 3 else "")
 
 
-async def open_card(event, action="home", *, prompt_link=False):
-    worker, text, markup = await asyncio.to_thread(worker_card, event.from_user.id, action)
+# Poll a single column only while the user has a pending connection card open.
+_CONNECTION_DELAYS = (0.5, 0.75, 1, 1, 1, 2, 2, 3, 4) + (5,) * 9
+_PENDING = {"starting", "network", "conflict"}
+
+
+def _connection_status(card):
+    with session() as s:
+        return s.scalar(select(FunnelBot.status).where(
+            FunnelBot.bot_id == card.bot_id, FunnelBot.worker_id == card.worker_id))
+
+
+async def _edit_connection(bot, tg_id, message_id, text, markup=None):
+    # Retry a transient failed edit once, always targeting the same message.
+    for attempt in range(2):
+        try:
+            return await bot.edit_message_text(text, chat_id=tg_id, message_id=message_id, reply_markup=markup,
+                                               parse_mode="HTML", disable_web_page_preview=True, request_timeout=5)
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+            raise
+        except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter, TimeoutError) as exc:
+            delay = getattr(exc, "retry_after", 0.5)
+            if attempt or delay > 3:
+                raise
+            await asyncio.sleep(delay)
+
+
+async def _refresh_connection(bot, tg_id, message_id, card, lock):
+    for attempt, delay in enumerate(_CONNECTION_DELAYS, 1):
+        await asyncio.sleep(delay)
+        expired = attempt == len(_CONNECTION_DELAYS)
+        try:
+            status = await asyncio.to_thread(_connection_status, card)
+        except SQLAlchemyError:
+            if expired:
+                raise
+            continue
+        if not status or status == "archived":
+            return
+        if status == card.status and not (expired and status == "starting"):
+            continue
+        async with lock:
+            # Re-read access and routing only when rendering a new state. Do not edit
+            # a removed, paused or reconnected bot's card from an old task.
+            current = _ConnectionCard(prompt_link=card.prompt_link, timed_out=expired)
+            _, text, markup = await asyncio.to_thread(
+                worker_card, tg_id, f"home:b:{card.bot_id}", connection=current)
+            if (current.worker_id, current.bot_id, current.generation) != (
+                    card.worker_id, card.bot_id, card.generation):
+                return
+            if current.status == card.status and not expired:
+                continue
+            try:
+                await _edit_connection(bot, tg_id, message_id, text, markup)
+            except (TelegramBadRequest, TelegramNotFound):
+                return  # Never replace a missing panel with a new message.
+            card = current
+            if card.status not in _PENDING:
+                return
+
+
+async def open_card(event, action="home", *, prompt_link=False, progress_id=None, watch=None):
+    connection = _ConnectionCard(prompt_link=prompt_link)
+    worker, text, markup = await asyncio.to_thread(worker_card, event.from_user.id, action, connection=connection)
     if not worker:
         return
     if hasattr(event, "data"):
         await edit_panel(event.bot, worker, text, markup, parse_mode="HTML", message=event.message)
+        message_id = event.message.message_id
+    elif progress_id:
+        await _edit_connection(event.bot, worker.tg_id, progress_id, text, markup)
+        message_id = progress_id
     else:
-        if prompt_link:
-            text += "\n\n<b>Пришли сюда ссылку или @имя.</b> Можно несколько, каждую с новой строки."
-        await event.answer(text, reply_markup=markup, parse_mode="HTML")
+        sent = await event.answer(text, reply_markup=markup, parse_mode="HTML")
+        message_id = getattr(sent, "message_id", None)
+    if watch and message_id and connection.status in _PENDING:
+        watch(event.bot, worker.tg_id, message_id, connection)
 
 
 def _position(where):
@@ -961,7 +1066,27 @@ async def _link_change(message, state, data, step, raw=""):
     await _link_panel(message, state, data, step, index=index, proposal=(summary, url, extras))
 
 
-def register(dp, is_owner):
+def register(dp, is_owner, *, refresh_tasks=None, chat_locks=None):
+    # Hub cancels the active refresh on navigation and drains it on shutdown.
+    refresh_tasks = {} if refresh_tasks is None else refresh_tasks
+
+    def watch(bot, tg_id, message_id, card):
+        if previous := refresh_tasks.get(tg_id):
+            previous.cancel()
+        lock = chat_locks.setdefault(tg_id, asyncio.Lock()) if chat_locks is not None else asyncio.Lock()
+
+        async def refresh():
+            try:
+                await _refresh_connection(bot, tg_id, message_id, card, lock)
+            except (TelegramAPIError, SQLAlchemyError, TimeoutError) as exc:
+                logging.warning("Funnel connection refresh failed (%s)", type(exc).__name__)
+            finally:
+                if refresh_tasks.get(tg_id) is asyncio.current_task():
+                    refresh_tasks.pop(tg_id, None)
+
+        refresh_tasks[tg_id] = asyncio.create_task(refresh(), name="funnel_connection", context=Context())
+
+
     @dp.callback_query(F.data.regexp(r"^fb:own:b:\d{1,18}$"))
     async def request_destination(c, state):
         if not c.message or c.message.chat.type != "private":
@@ -1019,7 +1144,7 @@ def register(dp, is_owner):
         if result != "saved":
             return await c.answer("Доступ или настройки изменились. Откройте карточку заново.", show_alert=True)
         await c.answer("Ссылки сохранены.")
-        await open_card(c, f"home:b:{data['target']}")
+        await open_card(c, f"home:b:{data['target']}", watch=watch)
 
     @dp.callback_query(F.data.regexp(r"^fb:(?:home|add|addtoken|list:\d{1,5}|choose:\d+:\d{1,5}|notice|stats|activity:(?:1|y|7|30|all)|views:(?:1|y|7|30|all):\d{1,6}|days:(?:7|30)(?::[0-2])?|conversion:(?:1|7|30)|compare:(?:1|7|30):\d{1,5}|breakdown:\d{1,3}|breakoffer:\d{1,18}:\d{1,3}:\d{1,3}|warning|token|unlink|tpl(?::(?:save|apply|base|forget))?|confirm:(?:save|apply|base|forget|erase):[a-f0-9]{16}|detach:\d+|offers(?::\d{1,3})?|links:\d+(?::\d{1,3})?|(?:target|use):\d{1,10}|auto:[01]|pause:[01])(?::b:\d{1,18})?$"))
     async def worker_callback(c, state):
@@ -1070,7 +1195,7 @@ def register(dp, is_owner):
                 target = None
             action = "home"
         await c.answer(notice)
-        await open_card(c, action + (f":b:{target}" if target else ""))
+        await open_card(c, action + (f":b:{target}" if target else ""), watch=watch)
 
     @dp.message(StateFilter(FunnelToken.waiting), F.chat.type == "private", ~F.text.startswith("/"))
     async def token_received(message, state):
@@ -1090,24 +1215,34 @@ def register(dp, is_owner):
                      if value and value.split(":", 1)[0].isdigit()}
         if token_id in protected:
             return await message.answer("Этот бот уже используется в Proxima Hub.")
+        progress = await message.answer("◷ <b>Подключаем бота…</b>\n\nПроверяем токен и связь с Telegram.", parse_mode="HTML")
+        progress_id = getattr(progress, "message_id", None)
+
+        async def failed(text):
+            if progress_id:
+                return await _edit_connection(message.bot, message.from_user.id, progress_id, escape(text))
+            return await message.answer(text)
+
         try:
             async with create_telegram_bot(token).context() as candidate:
                 me = await candidate.get_me(request_timeout=10)
                 webhook = await candidate.get_webhook_info(request_timeout=10)
             if not me.username or webhook.url:
-                return await message.answer("У бота включён webhook другого сервиса. Отключите его там перед подключением.")
+                return await failed("У бота включён webhook другого сервиса. Отключите его там перед подключением.")
             error = await asyncio.to_thread(
                 save_identity, message.from_user.id, me.id, me.username, encrypt_token(token, CFG.BOT_TOKEN),
                 int(data["funnel_generation"]), target_bot_id=data.get("target"), add=data.get("add", False),
             )
         except (TelegramUnauthorizedError, TelegramNotFound):
-            return await message.answer("Telegram отклонил токен. Получите действующий токен в @BotFather.")
+            return await failed("Telegram отклонил токен. Получите действующий токен в @BotFather.")
         except IntegrityError:
-            return await message.answer("Этот бот уже подключён или карточка изменилась. Откройте её заново.")
+            return await failed("Этот бот уже подключён или карточка изменилась. Откройте её заново.")
+        except SQLAlchemyError:
+            return await failed("Не удалось подтвердить сохранение. Открой список ботов и проверь подключение.")
         except (TelegramAPIError, TimeoutError, ValueError):
-            return await message.answer("Сейчас не удалось проверить токен. Попробуйте ещё раз.")
+            return await failed("Сейчас не удалось проверить токен. Попробуйте ещё раз.")
         if error:
-            return await message.answer(error)
+            return await failed(error)
         await state.clear()
         target = None
         if not data.get("target"):
@@ -1116,7 +1251,7 @@ def register(dp, is_owner):
         if prompt_link:
             await state.set_state(FunnelDestination.waiting)
             await state.set_data({**target, "step": "first", "index": 0})
-        await open_card(message, f"home:b:{me.id}", prompt_link=prompt_link)
+        await open_card(message, f"home:b:{me.id}", prompt_link=prompt_link, progress_id=progress_id, watch=watch)
 
     @dp.callback_query(F.data.regexp(r"^afb:(?:confirm|analytics:(?:1|7|30):\d{1,5}|home(?::\d{1,4})?|(?:worker|unlink):\d+(?::\d+)?|detach:\d+:\d+(?::\d+)?|access:\d+:[01](?::\d+)?|global:[01])$"))
     async def owner_callback(c):

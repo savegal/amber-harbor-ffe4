@@ -231,13 +231,14 @@ async def check_polling(bot_id, link_id):
 
         async def get_updates(self, *, offset, **kwargs):
             if offset is None:
+                assert kwargs["timeout"] == 1
                 start = message(100, {"text": "/start"})
                 callback = {"id": "go", "chat_instance": "chat", "from": viewer, "message": start,
                             "data": f"fv:next:{link_id}"}
                 return [Update.model_validate(payload) for payload in (
                     {"update_id": 100, "message": start}, {"update_id": 101, "callback_query": callback},
                 )] + [photo(102), *[photo(index, "duplicates") for index in range(103, 108)]]
-            assert offset == 108
+            assert offset == 108 and kwargs["timeout"] == 10
             raise TelegramUnauthorizedError(GetUpdates(), "synthetic revoked token")
 
         async def send_message(self, chat_id, text, **kwargs):
