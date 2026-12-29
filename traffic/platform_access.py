@@ -320,7 +320,7 @@ def callback_allowed(route, access):
             return False
         if route.startswith(("fb:offers", "fb:links", "fb:target:", "fb:use:", "fb:auto:", "fb:choose:")):
             return mode.funnels and mode.links
-        if route == "fb:own" or route.startswith(("fb:own:", "fb:external:")):
+        if route == "fb:own" or route.startswith(("fb:own:", "fb:link:", "fb:external:")):
             return mode.funnels and mode.own
         if route.startswith(("fb:breakdown:", "fb:breakoffer:")):
             return mode.funnels and mode.offers and mode.links

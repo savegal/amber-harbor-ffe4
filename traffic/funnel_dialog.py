@@ -19,7 +19,7 @@ from funnel_models import bot_funnel, FunnelEvent
 from funnel_metrics import activity, period_rows, record_action, reachable
 from funnel_models import FunnelBot, FunnelBroadcast, FunnelExposure, FunnelMedia, FunnelOutbox, FunnelTemplate, FunnelViewer
 from funnel_service import (
-    builder_config,
+    apply_template, load_template, save_template, template_payload,
     MAX_PHRASE_LENGTH, MAX_STAGE_PHRASES, STAGE_VARIANTS, available, default_config, offer_action_done,
     destination, parse_phrases, present, route, settings, stage_variants, utcnow, viewer_offer_id,
 )
@@ -198,7 +198,7 @@ def _display_config(cfg, *, personal=False):
         return cfg
     defaults = default_config()
     cfg = dict(cfg)
-    if cfg.get("intro") == defaults["intro"]:
+    if cfg.get("intro") == defaults["intro"] and not any("{comment}" in st["text"] for st in cfg["stages"]):
         cfg["intro"] = "**Добро пожаловать!**\n\n{offer_link}" + (
             "\n\nНажми «{tasks_button}», чтобы начать." if cfg["stages"] else "")
     if cfg.get("final") == defaults["final"]:
@@ -739,6 +739,8 @@ def _versioned(route, funnel):
 
 
 def _template_signature(template):
+    if not template:
+        return "new"
     payload = json.dumps(template.config, sort_keys=True, ensure_ascii=False).encode()
     return sha256(payload).hexdigest()[:16]
 
@@ -785,7 +787,7 @@ def _comment_summary(stage):
     if not count:
         return "! Нет комментариев для подстановки"
     stock = sum(map(default_comment, stage["phrases"]))
-    warning = f"\n! Замените комментарии по умолчанию · {stock}" if stock else ""
+    warning = f"\nКомментарии по умолчанию · {stock}" if stock else ""
     shown = f" · в задании {STAGE_VARIANTS}" if count > STAGE_VARIANTS else ""
     return f"Комментариев в списке · {count}{shown}{warning}"
 
@@ -798,7 +800,7 @@ def _comment_menu(funnel, cfg):
         lines.extend(("", f"**{title}** · {_comment_summary(stage)}"))
         words = default_words(stage)
         if words:
-            lines.append("! Слова из шаблона · " + ", ".join(words))
+            lines.append("Слова из шаблона · " + ", ".join(words))
         row = [(f"{index + 1} · Комментарии", _versioned(f"fa:field:{index}:phrases", funnel))]
         if word_block(stage["text"]):
             row.append((f"{index + 1} · Слова", _versioned(f"fa:field:{index}:words", funnel)))
@@ -833,12 +835,13 @@ def _variant_list(funnel, stage, index, page, note=""):
     ))
 
 
-def _stage_list(funnel, cfg, note=""):
+def _stage_list(funnel, cfg, note="", *, personal=False):
     stages = cfg["stages"]
+    warning = content_warning(cfg, personal=personal)
     rows = []
     for index, stage in enumerate(stages):
         sample = " ".join(stage["text"].replace("**", "").replace("{comment}", "Комментарии").split())
-        badge = "! " if content_warning({"stages": [stage]}) else ""
+        badge = "! " if warning and content_warning({"stages": [stage]}) else ""
         requirement = f"{stage['photos']} фото" if stage["photos"] else "Готово"
         rows.append(((f"{badge}{index + 1}. {_clip(sample, 27)} · {requirement}",
                       _versioned(f"fa:stage:{index}", funnel)),))
@@ -848,7 +851,6 @@ def _stage_list(funnel, cfg, note=""):
     if stages:
         rows.append((("≋ Комментарии и слова", "fa:comments"),))
         summary += f" · всего скриншотов {sum(stage['photos'] for stage in stages)}"
-    warning = content_warning(cfg)
     return Screen(f"**Этапы воронки**\n\n{note}{summary}" + ("\n\n" + warning if warning else ""), keyboard(*rows, _HOME))
 
 
@@ -874,7 +876,7 @@ def _stage_card(funnel, cfg, index, note="", *, keep_adding=False):
     info = _comment_summary(stage)
     words = default_words(stage)
     if words:
-        info += "\n! Замените слова из шаблона · " + ", ".join(words)
+        info += "\nСлова из шаблона · " + ", ".join(words)
     media = "Медиа прикреплено" if stage.get("media_id") else "Без медиа"
     return Screen(
         f"**Этап {index + 1} из {len(cfg['stages'])}**\n\n{note}{_clip(stage['text'], 1400)}\n\n"
@@ -989,7 +991,7 @@ def _preview(s, funnel, cfg, args, user_id):
         stages = tuple((f"Этап {i + 1}", _versioned(f"fa:preview:stage:{i}", funnel))
                        for i in range(len(cfg["stages"])))
         _, link = destination(s, funnel)
-        warning = content_warning(cfg)
+        warning = content_warning(cfg, personal=personal)
         return Screen("**Предпросмотр**\n\nОткройте любое сообщение или пройдите воронку целиком."
                       + ("\n\n" + warning if warning else "")
                       + ("" if link and not funnel.paused else
@@ -1208,15 +1210,11 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                 running = True
             return _broadcast_card(funnel, broadcast, cfg, running=running)
         if action == "save_template":
-            cfg.pop(DESTINATION, None)
-            cfg.pop("_buttons", None)
-            saved = s.get(FunnelTemplate, funnel.worker_id)
-            if saved:
-                saved.config = cfg
-            else:
-                s.add(FunnelTemplate(worker_id=funnel.worker_id, config=cfg))
+            if args[1:] and args[1:] != [_template_signature(s.get(FunnelTemplate, funnel.worker_id))]:
+                return Screen("Шаблон изменился. Открой его заново.", keyboard((("‹ К шаблону", "fa:template"),)))
+            save_template(s, funnel)
             action = "template"
-            note = "✓ Шаблон сохранён.\n\n"
+            note = "✓ Шаблон сохранён. Новые боты начнут с него.\n\n"
         elif action in {"apply_template_confirm", "apply_template"}:
             saved = s.get(FunnelTemplate, funnel.worker_id)
             back = (("‹ К шаблону", "fa:template"),)
@@ -1231,15 +1229,15 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                               keyboard((("Применить", target, "primary"),), back))
             if args[1:] != [signature]:
                 return Screen("Шаблон изменился. Открой подтверждение заново.", keyboard(back))
-            cfg = settings(saved)
-            if not funnel_permission(s, s.get(Worker, funnel.worker_id)).existing_allowed:
-                cfg = clean_funnel_config(cfg, known_urls(s, worker.id))
-            _save(funnel, cfg)
+            cfg = load_template(s, worker, saved)
+            if not apply_template(funnel, cfg):
+                return Screen("В шаблоне меньше этапов. Сначала перенеси кнопки с лишних этапов в Hub.", keyboard(back))
             action = "template"
             note = "✓ Шаблон применён.\n\n"
         if action == "reset":
-            cfg = builder_config() if personal else default_config()
-            _save(funnel, cfg)
+            cfg = default_config()
+            if not apply_template(funnel, cfg):
+                return Screen("Сначала перенеси кнопки с этапов после третьего в Hub.", keyboard(_HOME))
             action = "template"
             note = "✓ Базовые настройки восстановлены.\n\n"
         elif action == "new":
@@ -1251,7 +1249,7 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
         elif action in _STAGE_ACTIONS:
             index = _stage_index(args, cfg)
             if index is None:
-                return _stage_list(funnel, cfg, "Этап уже изменился.\n\n")
+                return _stage_list(funnel, cfg, "Этап уже изменился.\n\n", personal=personal)
             stage = cfg["stages"][index]
             if action == "insert":
                 if "{comment}" in stage["text"]:
@@ -1299,15 +1297,24 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                               keyboard((("Удалить", _versioned(f"fa:drop:{index}", funnel), "danger"),),
                                        (("‹ К этапу", _versioned(f"fa:stage:{index}", funnel)),)))
             if action == "drop":
+                extras = cfg.get("_buttons", [])
+                if any(b["where"] == str(index + 1) for b in extras):
+                    return _stage_card(funnel, cfg, index, "Сначала перенеси кнопки этапа в Hub → Мои ссылки.\n\n")
+                for button in extras:
+                    if button["where"].isdigit() and int(button["where"]) > index + 1:
+                        button["where"] = str(int(button["where"]) - 1)
                 cfg["stages"].pop(index)
                 _save(funnel, cfg)
-                return _stage_list(funnel, cfg, "✓ Этап удалён.\n\n")
+                return _stage_list(funnel, cfg, "✓ Этап удалён.\n\n", personal=personal)
             if action == "move":
                 shift = {"up": -1, "down": 1}.get(args[2]) if len(args) == 3 else None
                 if shift is None or not 0 <= index + shift < len(cfg["stages"]):
                     return _stage_card(funnel, cfg, index)
                 target = index + shift
                 cfg["stages"][index], cfg["stages"][target] = cfg["stages"][target], stage
+                left, right = str(index + 1), str(target + 1)
+                for button in cfg.get("_buttons", []):
+                    button["where"] = {left: right, right: left}.get(button["where"], button["where"])
                 _save(funnel, cfg)
                 return _stage_card(funnel, cfg, target, "✓ Порядок этапов обновлён.\n\n")
             elif action == "field" and value is not None:
@@ -1402,7 +1409,7 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
             action = {"delay": "finish", "photo_delay": "protection"}.get(field, "followups")
             note = "✓ Сохранено.\n\n"
         if action == "stages":
-            return _stage_list(funnel, cfg)
+            return _stage_list(funnel, cfg, personal=personal)
         if action == "preview":
             return _preview(s, funnel, cfg, args, user_id)
         if action in _DELAYS:
@@ -1422,15 +1429,17 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                                    (("‹ К шаблонам", "fa:template"),)))
         if action == "template":
             saved = s.get(FunnelTemplate, funnel.worker_id)
-            status = ("Сохранённая копия в актуальном состоянии." if saved and saved.config == {k: v for k, v in cfg.items() if k not in {DESTINATION, "_buttons"}} else
+            status = ("Сохранённая копия в актуальном состоянии." if saved and saved.config == template_payload(cfg) else
                       "Есть сохранённая копия. Текущие настройки отличаются." if saved else
                       "Сохрани настройки, чтобы перенести их в другую свою воронку.")
-            if note and content_warning(cfg):
-                note += content_warning(cfg) + "\n\n"
-            return Screen(f"**Шаблон воронки**\n\n{note}{status}", keyboard(
-                (("Сохранить текущие настройки как шаблон", _versioned("fa:save_template", funnel)),),
+            if note and content_warning(cfg, personal=personal):
+                note += content_warning(cfg, personal=personal) + "\n\n"
+            return Screen(f"**Шаблон воронки**\n\n{note}{status}\n\n"
+                          "Для новых ботов · " + ("мой шаблон" if saved else "Комментарии · 3 этапа") +
+                          ". Адреса кнопок и рассылки остаются у каждого бота свои.", keyboard(
+                (("Сохранить для новых ботов", _versioned(f"fa:save_template:{_template_signature(saved)}", funnel)),),
                 (("Применить сохранённый шаблон", "fa:apply_template_confirm", "primary"),) if saved else (),
-                (("Восстановить базовые настройки", "fa:reset_confirm"),), _HOME))
+                (("Вернуть «Комментарии»", "fa:reset_confirm"),), _HOME))
         if action == "offer_buttons":
             offer, _ = destination(s, funnel)
             if personal:
@@ -1497,7 +1506,7 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
         offer, link = destination(s, funnel)
         status = "На паузе" if funnel.paused else "Выдача включена" if link else "Ожидает ссылку"
         title = _clip(offer.title, 160) if offer else "Не назначен"
-        warning = content_warning(cfg)
+        warning = content_warning(cfg, personal=personal)
         photos = sum(stage["photos"] for stage in cfg["stages"])
         return Screen(
             f"**Настройки воронки** · @{s.get(FunnelBot, bot_id).username}\n\n{status}\n"
@@ -1522,7 +1531,7 @@ def _save(funnel, cfg):
     if url := (funnel.config or {}).get(DESTINATION):
         cfg[DESTINATION] = url
     if extras := (funnel.config or {}).get("_buttons"):
-        cfg["_buttons"] = extras
+        cfg.setdefault("_buttons", extras)
     if removed_at:
         cfg["_external_links_removed_at"] = removed_at
     funnel.config = cfg

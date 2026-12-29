@@ -16,7 +16,7 @@ from db import (
     OfferWorkerLinkLeadSource, OfferWorkerRateOverride, SubscriberParticipation, SubscriberProjectFinalLine,
     Setting, Worker, WorkerNotification, WorkerOfferLink, begin_sqlite_immediate, session,
 )
-from funnel_models import ExtraFunnel, bot_funnel, worker_funnels, Funnel, FunnelBot, FunnelExposure, FunnelOutbox, FunnelViewer
+from funnel_models import ExtraFunnel, bot_funnel, worker_funnels, Funnel, FunnelBot, FunnelExposure, FunnelOutbox, FunnelTemplate, FunnelViewer
 from offer_tool_links import assignment, globally_enabled, live_bot, valid_link, worker_enabled
 from platform_access import DESTINATION, policy
 
@@ -111,11 +111,51 @@ def default_config():
     }
 
 
-def builder_config():
-    cfg = default_config()
-    cfg["stages"] = [{"text": "Ознакомься с материалами и нажми «Готово».", "photos": 0, "phrases": []}]
-    cfg["start_delay"] = cfg["screenshots_delay"] = 0
+def template_payload(cfg):
+    """Only the scenario is reusable. Destinations and broadcast drafts belong to one bot."""
+    result = default_config()
+    for key in result:
+        if key != "broadcast" and key in cfg:
+            result[key] = deepcopy(cfg[key])
+    media = {k: v for k, v in cfg.get("media", {}).items() if k != "broadcast"}
+    if media:
+        result["media"] = media
+    return result
+
+
+def save_template(s, funnel):
+    saved = s.get(FunnelTemplate, funnel.worker_id, with_for_update=True)
+    if saved is None:
+        saved = FunnelTemplate(worker_id=funnel.worker_id)
+        s.add(saved)
+    saved.config = template_payload(settings(funnel))
+    s.flush()
+
+
+def load_template(s, worker, saved):
+    from traffic_link_policy import clean_funnel_config, funnel_known, funnel_permission
+
+    if not saved:
+        return default_config()
+    cfg = template_payload(settings(saved))
+    if not funnel_permission(s, worker).existing_allowed:
+        cfg = clean_funnel_config(cfg, funnel_known(s, worker.id))
     return cfg
+
+
+def apply_template(funnel, cfg):
+    """Keep this bot's routing, draft, and per-screen buttons, or refuse an incompatible scenario."""
+    current = funnel.config or {}
+    if any(b["where"].isdigit() and int(b["where"]) > len(cfg["stages"]) for b in current.get("_buttons", [])):
+        return False
+    for key in (DESTINATION, "_buttons", "_external_links_removed_at", "custom_url", "broadcast"):
+        if key in current:
+            cfg[key] = current[key]
+    if draft := current.get("media", {}).get("broadcast"):
+        cfg.setdefault("media", {})["broadcast"] = draft
+    funnel.config = cfg
+    funnel.config_version += 1
+    return True
 
 
 def utcnow():
@@ -257,7 +297,6 @@ def save_identity(tg_id, bot_id, username, ciphertext, expected_generation, *, t
         mode = policy(s, worker.id).mode
         if not mode.funnels:
             return "Подключение сейчас недоступно."
-        fresh = builder_config if mode.own and not mode.links else default_config
         count = sum(bool(item.bot_id) for item in roots)
         if mode.limit and count >= mode.limit and (add or not roots or not roots[0].bot_id and target_bot_id is None):
             return f"Достигнут лимит подключённых ботов · {mode.limit}."
@@ -271,8 +310,10 @@ def save_identity(tg_id, bot_id, username, ciphertext, expected_generation, *, t
         if add and roots:
             if any(item.bot_id == bot_id for item in roots):
                 return "Бот уже подключён. Для обновления токена откройте его карточку."
-            funnel = ExtraFunnel(worker_id=worker.id, config=fresh(), generation=0)
-        if (funnel.generation if funnel else 0) != expected_generation:
+            # The root is also the worker-wide permissions row. Reuse it after removal.
+            if funnel.bot_id:
+                funnel = ExtraFunnel(worker_id=worker.id, generation=0)
+        if (funnel.generation if funnel and not add else 0) != expected_generation:
             return "Карточка изменилась. Откройте её заново."
         if int(read_control_tx(s).get("bot_id") or 0) == bot_id:
             return "Этот бот уже используется в Proxima Hub."
@@ -280,13 +321,17 @@ def save_identity(tg_id, bot_id, username, ciphertext, expected_generation, *, t
         if existing and (existing.worker_id != worker.id or any(
                 item.bot_id == bot_id and item is not funnel for item in roots)):
             return "Этот бот уже используется в Proxima Hub."
-        if add and roots:
-            s.add(funnel)
         if not funnel:
-            funnel = Funnel(worker_id=worker.id, config=fresh())
+            funnel = Funnel(worker_id=worker.id)
+        if funnel not in s:
             s.add(funnel)
             s.flush()
         old = live_bot(s, funnel)
+        if not old and not funnel.config:
+            funnel.config = load_template(s, worker, s.get(FunnelTemplate, worker.id))
+        epoch = int(s.scalar(select(Setting.value).where(Setting.key == f"funnel_epoch:{bot_id}")) or 0)
+        if epoch:
+            funnel.config_version = max(funnel.config_version, epoch + 1)
         if not old and mode.own and not funnel.target_offer_id and not funnel.manual_link_id:
             # A new bot with an external option should wait for an explicit choice.
             funnel.auto = False
@@ -302,9 +347,33 @@ def save_identity(tg_id, bot_id, username, ciphertext, expected_generation, *, t
             s.add(existing)
         existing.username, existing.ciphertext, existing.status = username, ciphertext, "starting"
         funnel.bot_id = bot_id
-        funnel.generation = max([funnel.generation, *(item.generation for item in roots)]) + 1
+        funnel.generation = max([epoch, funnel.generation, *(item.generation for item in roots)]) + 1
         funnel.route_status = ""
     return None
+
+
+def remove_bot(s, funnel):
+    identity = s.get(FunnelBot, funnel.bot_id, with_for_update=True)
+    if not identity or identity.worker_id != funnel.worker_id:
+        return False
+    # Retain a revision floor only, so an old poll or confirmation cannot act on a reconnected ID.
+    key = f"funnel_epoch:{identity.bot_id}"
+    epoch = s.scalar(select(Setting).where(Setting.key == key).with_for_update())
+    if epoch is None:
+        epoch = Setting(key=key)
+        s.add(epoch)
+    epoch.value = str(max(funnel.generation, funnel.config_version))
+    s.delete(identity)  # FK cascades remove only this bot's viewers, queues, broadcasts and events.
+    if isinstance(funnel, ExtraFunnel):
+        s.delete(funnel)
+    else:
+        funnel.bot_id = None
+        funnel.generation += 1
+        funnel.config_version += 1
+        funnel.config = {}
+        funnel.paused, funnel.auto, funnel.route_status = False, True, ""
+        funnel.target_offer_id = funnel.manual_link_id = funnel.auto_link_id = funnel.restored_link_id = None
+    return True
 
 
 def cancel_reminders(s, bot_id):
@@ -328,10 +397,12 @@ def change_status(bot_id, generation, status):
         begin_sqlite_immediate(s)
         identity = s.get(FunnelBot, bot_id)
         if not identity:
-            return
+            return False
         funnel = bot_funnel(s, identity, lock=True)
-        if not funnel or funnel.bot_id != bot_id or funnel.generation != generation or identity.status == status:
-            return
+        if not funnel or funnel.bot_id != bot_id or funnel.generation != generation:
+            return False
+        if identity.status == status:
+            return True
         identity.status = status
         if status == "invalid":
             cancel_reminders(s, bot_id)
@@ -346,6 +417,7 @@ def change_status(bot_id, generation, status):
                     "Тексты, этапы и статистика сохранены."
                 ), parse_mode="HTML",
             ))
+        return True
 
 
 def check_route_status(worker_id, bot_id=None):

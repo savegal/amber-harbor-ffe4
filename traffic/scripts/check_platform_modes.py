@@ -26,7 +26,7 @@ from funnel_dialog import admin_action, admin_prompt, due_reminders, viewer_acti
 from funnel_delivery import _claim_outbox, update_outbox_result
 from funnel_models import Funnel, FunnelViewer, FunnelTemplate, FunnelExposure
 from funnel_runner import desired_bots, reminder_link_current
-from funnel_service import builder_config, cohort_metrics, save_identity, route, default_config, settings
+from funnel_service import cohort_metrics, save_identity, route, default_config, settings
 from offer_tool_links import active_slots
 
 OWNER = SimpleNamespace(id=9000)
@@ -365,6 +365,142 @@ async def check_ui():
         assert access.for_user(9200).mode == access.PRESETS["funnel"][1]
         update("all", "preset", "funnel")
         print("PASS: automatic entry, first menu, manual fallback, pending, stale and blocked starts")
+        await check_funnel_launch(event)
+
+
+async def check_funnel_launch(event):
+    from funnel_models import FunnelBot, FunnelBroadcast, FunnelOutbox, worker_funnels
+    from funnel_service import change_status
+
+    uid, bot, other = 9200, 888001, 888002
+    with db.session() as s:
+        wid = s.scalar(select(db.Worker.id).where(db.Worker.tg_id == uid))
+
+    async def click(keys, prefix):
+        return await event(uid, data=next(k for k in keys if k.startswith(prefix)))
+
+    async def links(*path, text=None):
+        _, keys = await event(uid, data=f"fb:own:b:{bot}")
+        for step in path:
+            _, keys = await click(keys, "fb:link:" + step + ":")
+        if text is not None:
+            _, keys = await event(uid, text=text)
+        assert keys[0].startswith("fb:external:"), keys
+        await event(uid, data=keys[0])
+
+    async def confirmation(target, op):
+        if op == "erase":
+            text, keys = await event(uid, data=f"fb:unlink:b:{target}")
+            assert "безвозвратно" in text
+        else:
+            _, keys = await event(uid, data=f"fb:tpl:b:{target}")
+            _, keys = await click(keys, f"fb:tpl:{op}:b:")
+        assert keys[0].startswith(f"fb:confirm:{op}:")
+        return keys[0]
+
+    await event(uid, data="fb:token")
+    with (patch.object(hub, "create_telegram_bot") as make_bot, patch.object(hub, "encrypt_token", return_value="encrypted")):
+        candidate = make_bot.return_value.context.return_value.__aenter__.return_value
+        candidate.get_me = AsyncMock(return_value=SimpleNamespace(id=bot, username="first_bot"))
+        candidate.get_webhook_info = AsyncMock(return_value=SimpleNamespace(url=""))
+        text, keys = await event(uid, text=f"{bot}:" + "C" * 35)
+    assert "Пришли сюда ссылку" in text, text
+    assert "Комментарии" in text and "Проверьте" not in text and keys[0] == f"fb:own:b:{bot}"
+    assert hub.personal_url("t.me/") is None
+    _, keys = await event(uid, text="@first_channel")
+    await click(keys, "fb:external:")
+    assert hub.personal_target(uid, bot, read=True)["url"] == "https://t.me/first_channel"
+    await links("add", text="@more_links")
+    await links("edit:0", "label", text="Чат")
+    await links("edit:0", "where", "place:4")
+    await links("edit:0", "address", text="t.me/chat_bot?start=go")
+    _, keys = await event(uid, data=f"fb:own:b:{bot}")
+    await click(keys, "fb:link:main:")
+    assert "уже есть" in (await event(uid, text="t.me/chat_bot?start=go"))[0]
+    assert "устарела" in (await click(keys, "fb:link:add:"))[0]
+    stale = await confirmation(bot, "erase")
+    await links("main", text=URL)
+    assert "изменились" in (await event(uid, data=stale))[0]
+    state = hub.personal_target(uid, bot, read=True)
+    assert state["url"] == URL and state["extras"] == [
+        {"label": "Чат", "url": "https://t.me/chat_bot?start=go", "where": "2"}]
+    with db.session() as s:
+        cfg = s.get(Funnel, wid).config
+        assert cfg == {**default_config(), access.DESTINATION: URL, "_buttons": state["extras"]}
+    guest = 551122
+    start = viewer_action(bot, 1, guest, 1, "start")
+    assert URL in start.text and "Получение бесплатного видео" in start.text
+    with db.session() as s:
+        assert s.get(FunnelViewer, (bot, guest, False)).reminder_kind == "start"
+    step = viewer_action(bot, 1, guest, 2, "next:0")
+    number = 2
+    for index, stage in enumerate(default_config()["stages"]):
+        assert stage["phrases"][0] in step.text and f"Этап {index + 1} из 3" in step.text
+        if index == 1:
+            assert step.markup.inline_keyboard[0][0].text == "Чат"
+        for _ in range(stage["photos"]):
+            number += 1
+            step = viewer_action(bot, 1, guest, number, "photo", photo=str(number))
+    assert number == 18 and "Все задания выполнены" in step.text and "автоматически" not in step.text
+    assert step.markup.inline_keyboard[0][0].url == URL
+    rev = state["revision"][1]
+    assert "перенеси" in admin_action(bot, 1, uid, ["drop", "1"], expected=rev).text
+    admin_action(bot, 1, uid, ["move", "1", "up"], expected=rev)
+    assert hub.personal_target(uid, bot, read=True)["extras"][0]["where"] == "1"
+    admin_action(bot, 1, uid, ["move", "0", "down"], expected=rev + 1)
+    rev += 2
+    assert "Сохранено" in admin_action(bot, 1, uid, ["intro"], expected=rev, value="Мой сценарий {offer_link}").text
+    with db.session() as s, s.begin():
+        f = s.get(Funnel, wid)
+        f.config = {**f.config, "broadcast": "Черновик", "custom_url": "https://example.org"}
+    stale_save = routes(admin_action(bot, 1, uid, ["template"]).markup)[0].split(":")
+    await event(uid, data=await confirmation(bot, "save"))
+    assert "изменился" in admin_action(bot, 1, uid, stale_save[1:-2], expected=int(stale_save[-1])).text
+    assert save_identity(uid, other, "second_bot", "encrypted", 0, add=True) is None
+    assert save_identity(uid, other + 1, "limit_bot", "encrypted", 0, add=True)
+    with db.session() as s:
+        saved = s.get(FunnelTemplate, wid).config
+        assert saved == {**default_config(), "intro": "Мой сценарий {offer_link}"}
+        assert worker_funnels(s, wid)[1].config == saved
+    await event(uid, data=await confirmation(bot, "base"))
+    with db.session() as s:
+        cfg = s.get(Funnel, wid).config
+        assert cfg["intro"] == default_config()["intro"] and cfg["_buttons"] == state["extras"]
+        assert cfg[access.DESTINATION] == URL and cfg["broadcast"] == "Черновик"
+    await event(uid, data=await confirmation(bot, "apply"))
+    await links("edit:0", "drop")
+    assert not hub.personal_target(uid, bot, read=True)["extras"]
+    assert "Мой сценарий" in viewer_action(bot, 1, guest + 1, 1, "start", outbox=True).text
+    with db.session() as s, s.begin():
+        s.add(FunnelBroadcast(bot_id=bot, generation=1, started_at=datetime.now(timezone.utc), text="Test"))
+    erase = await confirmation(bot, "erase")
+    assert not hub.mutate_worker(USER, erase.removeprefix("fb:"))
+    assert bot in desired_bots()
+    await event(uid, data=erase)
+    assert bot not in desired_bots() and other in desired_bots()
+    with db.session() as s:
+        assert not s.get(FunnelBot, bot) and not s.get(FunnelBroadcast, bot)
+        assert not s.get(FunnelViewer, (bot, guest, False))
+        assert not s.scalar(select(FunnelOutbox.id).where(FunnelOutbox.bot_id == bot))
+        assert s.get(FunnelTemplate, wid).config == saved
+        assert worker_funnels(s, wid)[1].config == saved
+    assert save_identity(uid, bot, "first_bot", "fresh", 0, add=True) is None
+    assert not change_status(bot, 1, "invalid")
+    assert "изменились" in (await event(uid, data=erase))[0]
+    assert desired_bots()[bot][0] > 1
+    with db.session() as s:
+        assert s.get(Funnel, wid).config == saved and len(worker_funnels(s, wid)) == 2
+    await event(uid, data=await confirmation(other, "erase"))
+    assert bot in desired_bots() and other not in desired_bots()
+    await event(uid, data=await confirmation(bot, "forget"))
+    await event(uid, data=await confirmation(bot, "erase"))
+    assert save_identity(9208, bot, "first_bot", "new_owner", 0) is None
+    assert not hub.mutate_worker(uid, erase.removeprefix("fb:"))
+    assert not hub.personal_target(9208, bot, read=True)["url"]
+    with db.session() as s:
+        assert not s.get(FunnelTemplate, wid)
+        assert s.get(Funnel, s.get(FunnelBot, bot).worker_id).config == default_config()
+    print("PASS: auto-admitted worker, 16 screenshots, single link edits, templates, removal, stale actions and slot reuse")
 
 
 def check_external(wid):
@@ -437,7 +573,7 @@ def check_external(wid):
         rev = s.get(Funnel, wid).config_version
     admin_action(BOT, 1, USER, ["reset"], expected=rev)
     with db.session() as s:
-        assert s.get(Funnel, wid).config == {**builder_config(), access.DESTINATION: URL + "2"}
+        assert s.get(Funnel, wid).config == {**default_config(), access.DESTINATION: URL + "2"}
     print("PASS: external delivery retry, reminders, completion, exposures, frozen URL and templates")
 
 

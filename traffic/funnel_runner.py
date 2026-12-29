@@ -356,7 +356,8 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
                 poll_timeout = await db(next_poll_timeout, bot_id, generation)
                 updates = await bot.get_updates(offset=offset, timeout=poll_timeout, request_timeout=poll_timeout + 8,
                                                 allowed_updates=["message", "callback_query", "my_chat_member"])
-                await db(change_status, bot_id, generation, "online")
+                if await db(change_status, bot_id, generation, "online") is False:
+                    return  # Removed or replaced while getUpdates was in flight.
                 groups = {}
                 for update in updates:
                     message = update.message or (update.callback_query.message if update.callback_query else None)

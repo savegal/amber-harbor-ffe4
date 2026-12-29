@@ -28,7 +28,9 @@ def default_words(stage):
     return [word for word in _BASE_WORDS if re.search(r"(?<!\w)" + re.escape(_key(word)) + r"(?!\w)", text)]
 
 
-def content_warning(cfg):
+def content_warning(cfg, *, personal=False):
+    if personal and cfg["stages"] == _BASE_STAGES:
+        return ""
     comments, words, empty, hidden = [], [], [], []
     for number, stage in enumerate(cfg["stages"], 1):
         if "{comment}" in stage["text"]:

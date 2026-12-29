@@ -1,6 +1,8 @@
 """Manage connected funnels from the Hub's worker and owner screens."""
 
 import asyncio
+from hashlib import sha256
+import json
 import secrets
 import re
 from urllib.parse import urlsplit
@@ -8,7 +10,7 @@ from contextlib import suppress
 from html import escape
 
 from aiogram import F
-from aiogram.exceptions import TelegramAPIError, TelegramNotFound, TelegramUnauthorizedError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNotFound, TelegramUnauthorizedError
 from aiogram.filters import StateFilter
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -19,7 +21,8 @@ from config import CFG
 from db import Offer, Setting, Worker, WorkerOfferLink, begin_sqlite_immediate, session
 from funnel_editor import content_warning
 from funnel_metrics import activity, button_report, period_rows
-from funnel_models import ExtraFunnel, Funnel, FunnelBot, worker_funnels
+from funnel_models import ExtraFunnel, Funnel, FunnelBot, FunnelTemplate, worker_funnels
+from funnel_service import apply_template, default_config, load_template, remove_bot, save_template, template_payload
 from funnel_service import FunnelCohort, PERIODS, cohort_metrics, period_buttons, settings
 from funnel_service import cancel_reminders, offer_breakdown, open_offers, report, report_days, report_offers, route, save_identity
 from notifier_control import TOKEN_RE, encrypt_token
@@ -56,7 +59,10 @@ def personal_url(value):
     if not url or not url.startswith("https://") or any(c in url for c in '<>"\\') or len(url) > 1024:
         return None
     try:
-        host = (urlsplit(url).hostname or "").encode("idna").decode("ascii")
+        parts = urlsplit(url)
+        host = (parts.hostname or "").encode("idna").decode("ascii")
+        if host in {"t.me", "telegram.me", "www.t.me", "www.telegram.me"} and not parts.path.strip("/+"):
+            return None
     except (ValueError, UnicodeError):
         return None
     if len(host) > 253 or "." not in host or any(
@@ -87,19 +93,29 @@ def personal_links(text):
         where = where.casefold()
         if not address or not re.fullmatch(r"старт|финал|оба|[1-9][0-9]?", where):
             raise ValueError(f"Строка {index} · проверь ссылку и место кнопки (старт, финал, оба или номер этапа).")
-        if address == url or any(item["url"] == address for item in extras):
-            raise ValueError(f"Строка {index} · эта ссылка уже указана.")
         extras.append({"label": label, "url": address, "where": where})
+    check_buttons(url, extras)
+    return url, extras
+
+
+def check_buttons(url, extras):
+    seen = {url}
+    for item in extras:
+        if item["url"] in seen:
+            raise ValueError("Эта ссылка уже есть. Пришли другую.")
+        seen.add(item["url"])
+        if (not 1 <= len(item["label"].strip()) <= 50 or not re.fullmatch(r"старт|финал|оба|[1-9][0-9]?", item["where"])
+                or personal_url(item["url"]) != item["url"]):
+            raise ValueError("Проверь название, ссылку и место кнопки.")
     # Leave room for the built-in URL and action buttons on each Telegram keyboard.
     destinations = {item["where"] for item in extras} | {"старт", "финал"}
     for where in destinations:
         slots = {where, "оба"} if where in {"старт", "финал"} else {where}
         if sum(item["where"] in slots for item in extras) > 98:
             raise ValueError("Слишком много кнопок на одном экране. Распредели их по этапам.")
-    return url, extras
 
 
-def personal_target(tg_id, bot_id, *, expected=None, url=None, extras=None):
+def personal_target(tg_id, bot_id, *, expected=None, url=None, extras=None, read=False):
     with session() as s, s.begin():
         if url is not None:
             begin_sqlite_immediate(s)
@@ -112,11 +128,23 @@ def personal_target(tg_id, bot_id, *, expected=None, url=None, extras=None):
         if not funnel or not profiles[0].enabled or not funnel.enabled or not mode.funnels or not mode.own:
             return None
         revision = [funnel.generation, funnel.config_version]
+        if read:
+            identity = live_bot(s, funnel)
+            if not identity:
+                return None
+            cfg = settings(funnel)
+            return {"target": bot_id, "revision": revision, "url": cfg.get(DESTINATION, ""),
+                    "extras": cfg.get("_buttons", []), "stages": len(cfg["stages"]),
+                    "username": identity.username, "direct": not mode.links}
         if url is None:
             return revision
         if expected != revision or personal_url(url) != url:
             return None
         extras = extras or []
+        try:
+            check_buttons(url, extras)
+        except ValueError:
+            return None
         if any(item["where"].isdigit() and int(item["where"]) > len(settings(funnel)["stages"]) for item in extras):
             return "stage"
         if any(known_offer_link(s, worker.id, value)[0] for value in [url, *(item["url"] for item in extras)]):
@@ -282,6 +310,57 @@ def _bot_list(s, worker, connected, action):
                                   (("‹ Главная", "hub:main"),))
 
 
+def _confirmation(funnel, saved, op):
+    payload = [funnel.worker_id, funnel.bot_id, funnel.generation, funnel.config_version,
+               saved.config if saved else None, op]
+    return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _scenario(cfg):
+    stages = cfg["stages"]
+    label = "Комментарии" if stages == default_config()["stages"] else "Свои настройки"
+    return f"{label} · этапов {len(stages)} · скриншотов {sum(step['photos'] for step in stages)}"
+
+
+def _template_card(s, funnel, identity, action, markup, back):
+    saved = s.get(FunnelTemplate, funnel.worker_id)
+    cfg = settings(funnel)
+    title = f"<b>◈ Шаблон · @{escape(identity.username)}</b>"
+    op = action.partition(":")[2]
+    if op in {"apply", "forget"} and not saved:
+        return "Шаблон уже недоступен.", markup(back)
+    if op:
+        description, label = {
+            "save": ("Сохранить текущие тексты, этапы, медиа и напоминания для новых ботов? "
+                     "Остальные боты не изменятся." + (" Предыдущий шаблон заменится." if saved else ""),
+                     "Сохранить шаблон"),
+            "apply": ("Заменить сценарий этого бота личным шаблоном? Ссылки и статистика сохранятся.", "Применить"),
+            "base": ("Вернуть «Комментарии» с тремя этапами и напоминаниями? Ссылки, статистика "
+                     "и личный шаблон сохранятся.", "Вернуть «Комментарии»"),
+            "forget": ("Удалить личный шаблон? Новые боты получат шаблон «Комментарии». Подключённые боты не изменятся.",
+                       "Удалить шаблон"),
+            "erase": ("Удалить бота из Proxima Hub? Он перестанет отвечать через Hub. Освободится место.\n\n"
+                      "Токен, настройки, аудитория, статистика и рассылки этого бота удалятся безвозвратно. "
+                      "Сам бот в @BotFather и сохранённый личный шаблон останутся.", "Удалить из Hub"),
+        }[op]
+        route = f"fb:confirm:{op}:{_confirmation(funnel, saved, op)}"
+        return (f"<b>Удаление · @{escape(identity.username)}</b>" if op == "erase" else title) + "\n\n" + description, markup(
+            ((label, route, "danger" if op in {"erase", "forget"} else "success"),),
+            (("◈ К шаблону", "fb:tpl"),) if op == "erase" else (),
+            (("× Отменить", "fb:home" if op == "erase" else "fb:tpl"),))
+    status = "Комментарии" if not saved else "мой шаблон"
+    if saved and template_payload(cfg) != saved.config:
+        status += " · отличается от текущего"
+    return (f"{title}\n\nСейчас · {_scenario(cfg)}\nДля новых ботов · {status}\n\n"
+            "Измени сценарий в /admin своего бота и сохрани его здесь. "
+            "Ссылки и рассылки на других ботов не переносятся. Изменения видят новые посетители."), markup(
+        (("⚙ Изменить в своём боте", f"https://t.me/{identity.username}?start=admin"),),
+        (("✓ Сохранить для новых ботов", "fb:tpl:save", "primary"),),
+        (("Применить мой шаблон", "fb:tpl:apply"),) if saved else (),
+        (("↻ Вернуть «Комментарии»", "fb:tpl:base"),),
+        (("Удалить личный шаблон", "fb:tpl:forget"),) if saved else (), back)
+
+
 def worker_card(tg_id, action):
     action, target_id = _bot_action(action)
     with session() as s:
@@ -340,10 +419,9 @@ def worker_card(tg_id, action):
             return worker, title + label + "\n\nОтправьте токен одним сообщением в этот личный чат.", card_buttons(
                 (("× Отменить", "fb:home"),),
             )
-        if action == "unlink":
-            return worker, title + f"\n\nОтвязать @{escape(identity.username)}? История сохранится.", card_buttons(
-                (("Отвязать", f"fb:detach:{funnel.generation}", "danger"),), card_back,
-            )
+        if action in {"tpl", "unlink"} or action.startswith("tpl:"):
+            return worker, *_template_card(s, funnel, identity, "tpl:erase" if action == "unlink" else action,
+                                           card_buttons, card_back)
         if action.startswith("activity:"):
             key = action.split(":")[1]
             return worker, escape(activity(s, identity.bot_id, key)), card_buttons(
@@ -488,6 +566,8 @@ def worker_card(tg_id, action):
             return worker, text, card_buttons(*rows, back_to_offers, card_back)
         offer, link = route(s, funnel)
         text = f"{title} · <b>@{escape(identity.username)}</b>\n\nСтатус · {_status(funnel, identity)}"
+        cfg = settings(funnel)
+        text += f"\nШаблон · {_scenario(cfg)}"
         if personal and mode.own:
             text += f"\nОсновная ссылка · <code>{escape(personal)}</code>"
             extras = funnel.config.get("_buttons", [])
@@ -496,7 +576,7 @@ def worker_card(tg_id, action):
         elif personal:
             text += "\nСвоя ссылка отключена владельцем. Выберите оффер."
         elif not mode.links:
-            text += "\nУкажите свою ссылку для запуска воронки."
+            text += "\nДля запуска добавь ссылку на канал или бота."
         elif mode.own and not offer and not funnel.auto:
             text += ("\n\n<b>Куда направлять посетителей?</b>\n"
                      "Своя ссылка · запуски, показы и прохождение заданий.\n"
@@ -527,14 +607,16 @@ def worker_card(tg_id, action):
         if (link or personal and mode.own) and identity.status == "online" and not funnel.paused and funnel.enabled:
             public_url = f"https://t.me/{identity.username}"
             text += f"\n\nДля трафика · <code>{escape(public_url)}</code>"
-        warning = content_warning(settings(funnel))
+        warning = content_warning(cfg, personal=own_stats)
         if warning:
             text += f"\n\n{escape(warning)}\nОткройте /admin в своём боте → «Комментарии и слова»."
-        if identity.status != "invalid":
-            buttons_rows.append((("⚙ Открыть настройки в своём боте", f"https://t.me/{identity.username}?start=admin"),))
         if mode.own:
-            buttons_rows.append((("✎ Изменить ссылки" if personal else "Указать свои ссылки", "fb:own",
+            buttons_rows.append((("⧉ Мои ссылки" if personal else "＋ Добавить ссылку", "fb:own",
                                   "primary" if not link and not personal else None),))
+        if cfg["stages"] == [{"text": "Ознакомься с материалами и нажми «Готово».", "photos": 0, "phrases": []}]:
+            buttons_rows.append((("↻ Включить «Комментарии» · 3 этапа", "fb:tpl:base"),))
+        buttons_rows.append((("◈ Шаблон", "fb:tpl"),) + (
+            (("⚙ Настройки", f"https://t.me/{identity.username}?start=admin"),) if identity.status != "invalid" else ()))
         if offer and not link and mode.offers:
             buttons_rows.append((("⧉ Мои ссылки оффера", f"offer_links:{offer.id}"),))
         if mode.links:
@@ -544,10 +626,10 @@ def worker_card(tg_id, action):
             auto + (("▶ Возобновить" if funnel.paused else "‖ Пауза", f"fb:pause:{int(not funnel.paused)}"),),
             (("▤ Статистика", "fb:stats"),) + (() if own_stats else (("◎ Конверсия", "fb:conversion:7"),)),
             (("↻ Обновить", "fb:home"), ("Заменить токен", "fb:warning")),
-            (("Отвязать", "fb:unlink"),),
         ])
         if len(connected) == 1 and (not mode.limit or len(connected) < mode.limit):
             buttons_rows.append((("+ Добавить ещё бота", "fb:add"),))
+        buttons_rows.append((("Удалить бота из Hub", "fb:unlink"),))
         return worker, text, card_buttons(*buttons_rows, back)
 
 
@@ -558,14 +640,32 @@ def mutate_worker(tg_id, action):
         worker = s.scalar(select(Worker).where(Worker.tg_id == tg_id).with_for_update())
         if not worker_enabled(worker):
             return False
-        funnel = _connected(worker_funnels(s, worker.id, lock=True), target_id)
-        if not funnel or not funnel.bot_id or not funnel.enabled or not globally_enabled(s):
+        profiles = worker_funnels(s, worker.id, lock=True)
+        funnel = _connected(profiles, target_id)
+        if not funnel or not profiles[0].enabled or not funnel.enabled or not globally_enabled(s):
             return False
         kind, _, value = action.partition(":")
         rights = policy(s, worker.id)
         if not rights.mode.funnels or not callback_allowed("fb:" + action, rights):
             return False
         personal = bool((funnel.config or {}).get(DESTINATION))
+        if kind == "confirm":
+            op, _, signature = value.partition(":")
+            saved = s.get(FunnelTemplate, worker.id, with_for_update=True)
+            if not target_id or signature != _confirmation(funnel, saved, op):
+                return False
+            if op == "erase":
+                return remove_bot(s, funnel)
+            if op == "save":
+                save_template(s, funnel)
+            elif op == "forget" and saved:
+                s.delete(saved)
+            elif op == "base" or op == "apply" and saved:
+                cfg = load_template(s, worker, saved if op == "apply" else None)
+                return True if apply_template(funnel, cfg) else "stage"
+            else:
+                return False
+            return True
         if kind == "pause":
             funnel.paused = value == "1"
         elif kind == "auto":
@@ -606,7 +706,7 @@ def mutate_worker(tg_id, action):
             return False
         if kind in {"target", "use", "auto"}:
             if personal:
-                funnel.config = {k: v for k, v in funnel.config.items() if k != DESTINATION}
+                funnel.config = {k: v for k, v in funnel.config.items() if k not in {DESTINATION, "_buttons"}}
             funnel.config_version += 1
         return True
 
@@ -727,14 +827,138 @@ def owner_mutate(action):
         return f"worker:{worker_id}" + (f":{parts[3]}" if len(parts) > 3 else "")
 
 
-async def open_card(event, action="home"):
+async def open_card(event, action="home", *, prompt_link=False):
     worker, text, markup = await asyncio.to_thread(worker_card, event.from_user.id, action)
     if not worker:
         return
     if hasattr(event, "data"):
         await edit_panel(event.bot, worker, text, markup, parse_mode="HTML", message=event.message)
     else:
+        if prompt_link:
+            text += "\n\n<b>Пришли сюда ссылку или @имя.</b> Можно несколько, каждую с новой строки."
         await event.answer(text, reply_markup=markup, parse_mode="HTML")
+
+
+def _position(where):
+    return "этап " + where if where.isdigit() else "старт и финал" if where == "оба" else where
+
+
+async def _link_panel(message, state, data, step, *, index=0, proposal=None):
+    """Give every panel its own allowed actions. An old keyboard cannot edit another bot."""
+    nonce = secrets.token_hex(6)
+    actions = []
+
+    def button(label, action):
+        actions.append(action)
+        return label, f"fb:link:{action}:{nonce}"
+
+    url, extras = data["url"], data["extras"]
+    title = f"<b>⧉ Ссылки · @{escape(data['username'])}</b>\n\n"
+    back = (("‹ К боту", f"fb:home:b:{data['target']}"),)
+    rows = []
+    if proposal:
+        text = proposal[0]
+        text += "\n\nИзменения увидят новые посетители."
+        rows.append((("✓ Сохранить", f"fb:external:{nonce}", "success"),))
+        if url:
+            rows.append((button("× Отменить", "list:0"),))
+    elif step == "list":
+        text = f"Основная ссылка\n<code>{escape(url)}</code>\n\nДополнительных кнопок · {len(extras)}"
+        rows.append((button("✎ Основная ссылка", "main"),))
+        rows.append((button("＋ Добавить кнопку", "add"),))
+        for i in range(index, min(index + 6, len(extras))):
+            item = extras[i]
+            rows.append((button(f"{item['label']} · {_position(item['where'])}", f"edit:{i}"),))
+        rows.append(tuple(button(label, f"list:{offset}") for label, offset in
+                          (("‹ Ранее", index - 6), ("Далее ›", index + 6)) if 0 <= offset < len(extras)))
+        rows.append((button("Заменить списком", "bulk"),))
+    elif step in {"edit", "where"}:
+        item = extras[index]
+        text = f"<b>{escape(item['label'])}</b> · {_position(item['where'])}\n<code>{escape(item['url'])}</code>"
+        if step == "edit":
+            rows.extend([
+                (button("✎ Ссылка", "address"), button("✎ Название", "label")),
+                (button("Где показывать", "where"),),
+                (button("Удалить кнопку", "drop"),),
+            ])
+        else:
+            text += "\n\nГде показывать кнопку?"
+            rows.append(tuple(button(label, f"place:{i}") for i, label in enumerate(("Старт", "Финал", "Оба"))))
+            choices = tuple(button(f"Этап {n}", f"place:{n + 2}") for n in range(1, data["stages"] + 1))
+            rows.extend(choices[i:i + 3] for i in range(0, len(choices), 3))
+        rows.append((button("‹ Мои ссылки", f"list:{index // 6 * 6}"),))
+    else:
+        text = {
+            "first": "Пришли ссылку на канал или бота. Например, <code>@channel_name</code> или "
+                     "<code>t.me/+код</code>.\n\nМожно отправить несколько ссылок, каждую с новой строки. "
+                     "Первая станет основной, остальные появятся кнопками.",
+            "bulk": "Пришли новый список. Первая строка — основная ссылка, остальные — кнопки.\n\n"
+                    "<code>@channel_name\nНовости | @news_channel | старт\nПомощь | t.me/help_bot | 1</code>\n\n"
+                    "Место кнопки · старт, финал, оба или номер этапа. Можно прислать просто ссылки.",
+            "main": "Пришли новую основную ссылку или @имя. Дополнительные кнопки сохранятся.",
+            "add": "Пришли ссылку или @имя. Чтобы сразу назвать кнопку, напиши, например, "
+                   "<code>Новости | @news_channel</code>. Поменять название и место можно позже.",
+            "address": "Пришли новый адрес кнопки или @имя. Название и место сохранятся.",
+            "label": "Пришли название кнопки одной строкой до 50 символов.",
+        }[step]
+        if url:
+            rows.append((button("‹ Мои ссылки", f"list:{index // 6 * 6}"),))
+    await state.set_state(FunnelDestination.waiting)
+    await state.set_data({**data, "step": step, "index": index, "nonce": nonce, "actions": actions,
+                          "proposal": list(proposal[1:]) if proposal else None})
+    options = dict(parse_mode="HTML", disable_web_page_preview=True, reply_markup=buttons(*rows, back))
+    if message.from_user and message.from_user.is_bot and message.text:
+        with suppress(TelegramBadRequest):
+            return await message.edit_text(title + text, **options)
+    await message.answer(title + text, **options)
+
+
+async def _link_change(message, state, data, step, raw=""):
+    url, extras = data["url"], [dict(item) for item in data["extras"]]
+    index = data["index"]
+    if step in {"first", "bulk"}:
+        url, extras = personal_links(raw)
+        lines = [f"{escape(b['label'])} · {_position(b['where'])} · {escape(b['url'])}" for b in extras]
+        summary = ("Заменить весь список?" if data["url"] else "Сохранить ссылки?") + f"\n<code>{escape(url)}</code>"
+        if lines:
+            summary += "\n" + "\n".join(lines)
+        if len(summary.encode("utf-16-le")) > 7400:
+            raise ValueError("Список слишком длинный для предпросмотра. Добавь часть кнопок отдельно.")
+    elif step == "main":
+        url = personal_url(raw)
+        if not url:
+            raise ValueError("Пришли одну ссылку HTTPS, t.me или @имя.")
+        summary = f"Изменить основную ссылку?\n<code>{escape(url)}</code>\nОстальные кнопки сохранятся."
+    elif step == "drop":
+        item = extras.pop(index)
+        summary = f"Удалить кнопку «{escape(item['label'])}»?\n<code>{escape(item['url'])}</code>"
+    else:
+        if step == "add":
+            if "\n" in raw or not raw:
+                raise ValueError("Пришли одну ссылку или название и ссылку через |.")
+            if "|" not in raw:
+                raw = f"Ссылка {len(extras) + 2} | {raw}"
+            _, added = personal_links(url + "\n" + raw)
+            item = added[0]
+            extras.append(item)
+        else:
+            item = extras[index]
+            if step == "label":
+                if not 1 <= len(raw) <= 50 or "\n" in raw:
+                    raise ValueError("Название должно занимать одну строку до 50 символов.")
+                item["label"] = raw
+            elif step == "address":
+                if not (address := personal_url(raw)):
+                    raise ValueError("Пришли одну ссылку HTTPS, t.me или @имя.")
+                item["url"] = address
+            elif step == "place":
+                item["where"] = ("старт", "финал", "оба")[int(raw)] if int(raw) < 3 else str(int(raw) - 2)
+        summary = (f"Сохранить кнопку «{escape(item['label'])}»?\n<code>{escape(item['url'])}</code>"
+                   f"\nПоказывать · {_position(item['where'])}")
+    check_buttons(url, extras)
+    if any(b["where"].isdigit() and int(b["where"]) > data["stages"] for b in extras):
+        raise ValueError(f"Проверь место кнопки. Этапов в этой воронке · {data['stages']}.")
+    await _link_panel(message, state, data, step, index=index, proposal=(summary, url, extras))
 
 
 def register(dp, is_owner):
@@ -742,49 +966,51 @@ def register(dp, is_owner):
     async def request_destination(c, state):
         if not c.message or c.message.chat.type != "private":
             return await c.answer("Откройте личный чат.", show_alert=True)
-        target = int(c.data.split(":")[-1])
-        expected = await asyncio.to_thread(personal_target, c.from_user.id, target)
-        if not expected:
-            return await c.answer("Своя ссылка недоступна.", show_alert=True)
-        await state.set_state(FunnelDestination.waiting)
-        await state.set_data({"target": target, "revision": expected})
+        data = await asyncio.to_thread(personal_target, c.from_user.id, int(c.data.split(":")[-1]), read=True)
+        if not data:
+            return await c.answer("Пока недоступно.", show_alert=True)
         await c.answer()
-        await c.message.answer(
-            "<b>⧉ Мои ссылки</b>\n\nПервая строка — основная ссылка. Можно отправить только её. "
-            "Каждая следующая строка добавит кнопку.\n\n"
-            "<code>https://t.me/channel\nНовости | @news_channel | старт\nЧат | t.me/chat_name | финал</code>"
-            "\n\nМесто кнопки · старт, финал, оба или номер этапа. По умолчанию — старт и финал. "
-            "Порядок строк задаёт порядок кнопок. После подтверждения весь список заменится для новых посетителей.",
-            parse_mode="HTML", reply_markup=buttons((("‹ К боту", f"fb:home:b:{target}"),)))
+        await _link_panel(c.message, state, data, "list" if data["url"] else "first")
+
+    @dp.callback_query(F.data.startswith("fb:link:"))
+    async def manage_link(c, state):
+        data = await state.get_data()
+        action, _, nonce = c.data.removeprefix("fb:link:").rpartition(":")
+        if (not c.message or c.message.chat.type != "private" or await state.get_state() != FunnelDestination.waiting.state
+                or nonce != data.get("nonce") or action not in data.get("actions", ())):
+            return await c.answer("Кнопка устарела. Открой «Мои ссылки».", show_alert=True)
+        if await asyncio.to_thread(personal_target, c.from_user.id, data["target"]) != data["revision"]:
+            await state.clear()
+            return await c.answer("Настройки изменились. Открой карточку заново.", show_alert=True)
+        step, _, arg = action.partition(":")
+        await c.answer()
+        if step in {"drop", "place"}:
+            try:
+                return await _link_change(c.message, state, data, step, arg)
+            except ValueError as exc:
+                return await c.message.answer(str(exc))
+        await _link_panel(c.message, state, data, step, index=int(arg) if arg else data["index"])
 
     @dp.message(StateFilter(FunnelDestination.waiting), F.chat.type == "private", ~F.text.startswith("/"))
     async def destination_received(message, state):
         data = await state.get_data()
+        if data.get("step") not in {"first", "bulk", "main", "add", "address", "label"}:
+            return await message.answer("Выбери действие кнопкой в разделе «Мои ссылки».")
         if any(e.type in {"text_link", "text_mention"} for e in message.entities or ()):
             return await message.answer("Пришли адреса открытым текстом.")
         try:
-            url, extras = personal_links((message.text or "").strip())
+            await _link_change(message, state, data, data["step"], (message.text or "").strip())
         except ValueError as exc:
-            return await message.answer(str(exc))
-        nonce = secrets.token_hex(6)
-        await state.update_data(url=url, extras=extras, nonce=nonce)
-        summary = "\n".join(f"{escape(item['label'])} · {item['where']} · {escape(item['url'])}" for item in extras)
-        if len(summary.encode("utf-16-le")) > 5600:
-            return await message.answer("Сократи список, чтобы все кнопки поместились в предпросмотр.")
-        await message.answer(
-            f"<b>Заменить ссылки?</b>\n\n<code>{escape(url)}</code>\n{summary}\n\n"
-            "Уже начавшие сохранят прежнюю версию. В статистике будут видны запуски, этапы и показы ссылок.",
-            parse_mode="HTML", reply_markup=buttons((("✓ Установить", f"fb:external:{nonce}"),),
-                                                    (("× Отменить", f"fb:home:b:{data['target']}"),)))
+            await message.answer(str(exc))
 
     @dp.callback_query(F.data.regexp(r"^fb:external:[a-f0-9]{12}$"))
     async def confirm_destination(c, state):
         data = await state.get_data()
         if (not c.message or c.message.chat.type != "private" or await state.get_state() != FunnelDestination.waiting.state
-                or data.get("nonce") != c.data.split(":")[-1]):
+                or not data.get("proposal") or data.get("nonce") != c.data.split(":")[-1]):
             return await c.answer("Подтверждение устарело.", show_alert=True)
         result = await asyncio.to_thread(personal_target, c.from_user.id, data["target"],
-                                         expected=data["revision"], url=data["url"], extras=data.get("extras"))
+                                         expected=data["revision"], url=data["proposal"][0], extras=data["proposal"][1])
         if result == "stage":
             return await c.answer("Такого этапа нет. Проверь номер и пришли список заново.", show_alert=True)
         if result == "offer":
@@ -795,7 +1021,7 @@ def register(dp, is_owner):
         await c.answer("Ссылки сохранены.")
         await open_card(c, f"home:b:{data['target']}")
 
-    @dp.callback_query(F.data.regexp(r"^fb:(?:home|add|addtoken|list:\d{1,5}|choose:\d+:\d{1,5}|notice|stats|activity:(?:1|y|7|30|all)|views:(?:1|y|7|30|all):\d{1,6}|days:(?:7|30)(?::[0-2])?|conversion:(?:1|7|30)|compare:(?:1|7|30):\d{1,5}|breakdown:\d{1,3}|breakoffer:\d{1,18}:\d{1,3}:\d{1,3}|warning|token|unlink|detach:\d+|offers(?::\d{1,3})?|links:\d+(?::\d{1,3})?|(?:target|use):\d{1,10}|auto:[01]|pause:[01])(?::b:\d{1,18})?$"))
+    @dp.callback_query(F.data.regexp(r"^fb:(?:home|add|addtoken|list:\d{1,5}|choose:\d+:\d{1,5}|notice|stats|activity:(?:1|y|7|30|all)|views:(?:1|y|7|30|all):\d{1,6}|days:(?:7|30)(?::[0-2])?|conversion:(?:1|7|30)|compare:(?:1|7|30):\d{1,5}|breakdown:\d{1,3}|breakoffer:\d{1,18}:\d{1,3}:\d{1,3}|warning|token|unlink|tpl(?::(?:save|apply|base|forget))?|confirm:(?:save|apply|base|forget|erase):[a-f0-9]{16}|detach:\d+|offers(?::\d{1,3})?|links:\d+(?::\d{1,3})?|(?:target|use):\d{1,10}|auto:[01]|pause:[01])(?::b:\d{1,18})?$"))
     async def worker_callback(c, state):
         if not c.message or c.message.chat.type != "private":
             return await c.answer("Откройте личный чат с ботом.", show_alert=True)
@@ -829,13 +1055,21 @@ def register(dp, is_owner):
                 return await c.answer("Откройте карточку бота заново.", show_alert=True)
             await state.set_state(FunnelToken.waiting)
             await state.set_data({"funnel_generation": result[0], "target": result[1], "add": action == "addtoken"})
-        if action.startswith(("detach:", "target:", "use:", "auto:", "pause:")):
-            if not await asyncio.to_thread(mutate_worker, c.from_user.id, raw):
+        notice = None
+        if action.startswith(("confirm:", "detach:", "target:", "use:", "auto:", "pause:")):
+            result = await asyncio.to_thread(mutate_worker, c.from_user.id, raw)
+            if result == "stage":
+                return await c.answer("В новом шаблоне меньше этапов. Сначала перенеси кнопки с лишних этапов.", show_alert=True)
+            if not result:
                 return await c.answer("Настройки изменились. Откройте карточку заново.", show_alert=True)
-            if action.startswith("detach:"):
+            if action.startswith("confirm:"):
+                notice = {"erase": "Бот удалён из Hub. Место свободно.", "save": "Шаблон сохранён.",
+                          "forget": "Личный шаблон удалён.", "base": "Включены «Комментарии».",
+                          "apply": "Личный шаблон применён."}[action.split(":")[1]]
+            if action.startswith(("detach:", "confirm:erase:")):
                 target = None
             action = "home"
-        await c.answer()
+        await c.answer(notice)
         await open_card(c, action + (f":b:{target}" if target else ""))
 
     @dp.message(StateFilter(FunnelToken.waiting), F.chat.type == "private", ~F.text.startswith("/"))
@@ -875,7 +1109,14 @@ def register(dp, is_owner):
         if error:
             return await message.answer(error)
         await state.clear()
-        await open_card(message, f"home:b:{me.id}")
+        target = None
+        if not data.get("target"):
+            target = await asyncio.to_thread(personal_target, message.from_user.id, me.id, read=True)
+        prompt_link = bool(target and target["direct"] and not target["url"])
+        if prompt_link:
+            await state.set_state(FunnelDestination.waiting)
+            await state.set_data({**target, "step": "first", "index": 0})
+        await open_card(message, f"home:b:{me.id}", prompt_link=prompt_link)
 
     @dp.callback_query(F.data.regexp(r"^afb:(?:confirm|analytics:(?:1|7|30):\d{1,5}|home(?::\d{1,4})?|(?:worker|unlink):\d+(?::\d+)?|detach:\d+:\d+(?::\d+)?|access:\d+:[01](?::\d+)?|global:[01])$"))
     async def owner_callback(c):
