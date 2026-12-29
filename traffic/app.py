@@ -37,6 +37,7 @@ from stats_service import (
 from worker_link_stats import offer_day_totals as _worker_offer_day_totals
 import platform_access as _platform
 import platform_ui as _platform_ui
+import admin_worker_tools as _admin_worker_tools
 from keyboards import kb_bottom_main_menu
 from texts import APPROVED, BTN_HUB_OFFERS, BTN_HUB_TIKTOK
 from utils import edit_panel, parse_callback_int
@@ -32096,7 +32097,11 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         if subscriber_limit is None
         else f"*{fmt_count(int(subscriber_limit))}* на каждый проект"
     )
+    owner_tools = is_owner(c.from_user.id)
+    tool_summary = None
     with session() as s:
+        if owner_tools:
+            tool_summary = _admin_worker_tools.summary_tx(s, wid)
         transition_count = s.scalar(select(func.count(TransitionChannel.id)).where(
             TransitionChannel.worker_id == wid))
         transition_row = s.scalar(
@@ -32116,7 +32121,20 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
             if transition_row is not None
             else None
         )
-    if transition_count > 1 and can_view("transitions.view"):
+    if owner_tools:
+        def preview(names, count):
+            return ", ".join(_md_escape(_admin_worker_tools.clip(n, 45)) for n in names) + (
+                f" и ещё {count - len(names)}" if count > len(names) else "") if names else "не подключены"
+
+        transition_profile_line = (
+            "◈ *Инструменты траффера*\n"
+            f"Переходники · *{tool_summary['transitions']}* · "
+            f"{preview(tool_summary['transition_names'], tool_summary['transitions'])}\n"
+            f"Боты-воронки · *{tool_summary['funnels']}* · "
+            f"{preview(tool_summary['funnel_names'], tool_summary['funnels'])}\n"
+            f"Автоответчик · {_md_escape(tool_summary['reply'])}\n"
+        )
+    elif transition_count > 1 and can_view("transitions.view"):
         transition_profile_line = f"Переходники: *{transition_count}*\n"
     elif transition_summary and can_view("transitions.view"):
         transition_name = (
@@ -32228,6 +32246,7 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         f"Команда: *{team_group_label}*\n"
         + f"Регистрация: {created_text}\n"
         f"Одобрено: {approved_text}\n"
+        f"Последний /start: {fmt_dt_short(w.last_started_at) if w.last_started_at else '—'}\n"
         f"Последняя заявка: {last_activity_text}\n"
         f"Без заявок: *{days_without_leads}*\n"
         + transition_profile_line
@@ -32321,7 +32340,7 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         text="↻ Обновить",
         callback_data=refresh_callback,
     )
-    if transition_summary and can_view("transitions.view"):
+    if not owner_tools and transition_summary and can_view("transitions.view"):
         with session() as s:
             for row in s.scalars(select(TransitionChannel).where(TransitionChannel.worker_id == wid)
                                  .order_by(TransitionChannel.id).limit(8)):
@@ -32335,6 +32354,15 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
     kb.adjust(2, 2, 2, 1, 1, 1, 1, 1)
 
     markup = kb.as_markup()
+    if owner_tools:
+        origin = _admin_worker_tools.origin_for(refresh_callback)
+        markup.inline_keyboard[0:0] = [
+            [InlineKeyboardButton(text=f"→ Переходники · {tool_summary['transitions']}",
+                                  callback_data=_admin_worker_tools.callback(wid, "t", origin=origin)),
+             InlineKeyboardButton(text=f"◈ Воронки · {tool_summary['funnels']}",
+                                  callback_data=_admin_worker_tools.callback(wid, "f", origin=origin))],
+            [InlineKeyboardButton(text="◎ Автоответчик", callback_data=_admin_worker_tools.callback(wid, "r", origin=origin))],
+        ]
     # Keep this action in the first keyboard row for both rich and plain cards.
     if is_owner(c.from_user.id) and not is_owner(w.tg_id):
         suffix = refresh_callback.removeprefix(f"adm_w:{wid}")
@@ -32343,6 +32371,7 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         text, markup,
         sections={
             f"Telegram-имя: *{worker_name}*": "Профиль и доступ",
+            "◈ *Инструменты траффера*": "Инструменты траффера",
             "◇ *Роль тимлида*": "Роль тимлида",
             "₽ *Личные ставки*": "Ставки",
             "◎ *Уведомления заявок*": "Уведомления",
@@ -32364,6 +32393,8 @@ async def adm_worker_card(c: CallbackQuery, *, send_card=None):
         f"<br>Тип доступа · <b>{html.escape(type_label)}</b>"
         f" · Автоответчик {html.escape(ar_card_status)}<br>"
         f"За 24 часа: <b>{html.escape(leads_24h_text)}</b> · за 7 дней: <b>{html.escape(leads_7d_text)}</b>"
+        + (f"<br>Переходники · <b>{tool_summary['transitions']}</b>"
+           f" · Воронки · <b>{tool_summary['funnels']}</b>" if owner_tools else "")
         + (f"<br>Баланс: <b>{html.escape(balance_grn)} руб.</b>" if can_view("finance.view") and balance_available else "")
         + "</p>"
     )
@@ -32392,6 +32423,20 @@ def _worker_access_return(callback_data: str, worker_id: int) -> str:
             return f"adm_wr:{worker_id}:team:{team[1]}"
         return _append_source_page(f"adm_wr:{worker_id}", _extract_source_page(callback_data))
     return _worker_card_callback(worker_id, _extract_source_page(callback_data))
+
+
+
+@dp.callback_query(F.data.startswith("adm_wt:"))
+async def adm_worker_tools(c: CallbackQuery):
+    if not is_owner(c.from_user.id):
+        return await c.answer(_platform.DENIED, show_alert=True)
+    screen = await asyncio.to_thread(_admin_worker_tools.view, c.from_user.id, c.data)
+    if screen is None:
+        return await c.answer("Подключение или траффер не найден. Обновите карточку.", show_alert=True)
+    viewer = get_or_create_worker(c.from_user.id, c.from_user.username, c.from_user.full_name)
+    rendered = await edit_panel(getattr(c.message, "bot", None) or bot, viewer,
+                                screen.text, screen.markup, parse_mode=None, message=c.message)
+    await c.answer(None if rendered is not False else "Не удалось обновить. Попробуйте ещё раз.")
 
 
 @dp.callback_query(F.data.startswith("adm_wr:"))
@@ -47854,6 +47899,12 @@ async def adm_transition_detail(c: CallbackQuery, *, answer_callback: bool = Tru
     payload = await asyncio.to_thread(admin_transition_detail, int(transition_id))
     if payload is None:
         return await c.answer("Переходник не найден", show_alert=True)
+    tools_origin = None
+    if source_kind == "tools":
+        tools_origin = parts[4] if len(parts) == 5 else ""
+        if (not is_owner(c.from_user.id) or source_value != int(payload["worker_id"])
+                or not _admin_worker_tools.valid_origin(tools_origin)):
+            return await c.answer("Пока недоступно", show_alert=True)
     auto = _transition_auto_label(payload)
     reason = (str(payload.get("status_reason") or "").strip() or "—")[:700]
     offer = str(payload.get("current_offer_title") or "").strip() or "ещё не устанавливался"
@@ -47894,9 +47945,15 @@ async def adm_transition_detail(c: CallbackQuery, *, answer_callback: bool = Tru
             text="⌕ Проверить сейчас",
             callback_data=f"adm_trv:{':'.join(parts[1:])}",
         )
-    kb.button(text="◎ Карточка траффера", callback_data=f"adm_w:{int(payload['worker_id'])}")
+    kb.button(text="◎ Карточка траффера", callback_data=(
+        _admin_worker_tools.card(int(payload["worker_id"]), tools_origin)
+        if tools_origin else f"adm_w:{int(payload['worker_id'])}"
+    ))
     kb.button(text="↻ Обновить данные", callback_data=str(c.data or ""))
-    if source_kind == "worker":
+    if tools_origin:
+        back_text = "← К переходнику"
+        back_callback = _admin_worker_tools.callback(int(payload["worker_id"]), "td", int(transition_id), origin=tools_origin)
+    elif source_kind == "worker":
         worker_page = (
             parse_callback_int(c.data, 5, default=0)
             if len(parts) >= 6 and parts[4] == "page"
@@ -47936,6 +47993,11 @@ async def adm_transition_verify(c: CallbackQuery):
     payload = await asyncio.to_thread(admin_transition_detail, int(transition_id))
     if payload is None:
         return await c.answer("Переходник не найден", show_alert=True)
+    if len(parts) > 2 and parts[2] == "tools":
+        if (not is_owner(c.from_user.id) or len(parts) != 5
+                or parse_callback_int(c.data, 3) != int(payload["worker_id"])
+                or not _admin_worker_tools.valid_origin(parts[4])):
+            return await c.answer("Пока недоступно", show_alert=True)
     rights_ok, _confirmed, message = await _refresh_transition_access(
         c.bot,
         int(transition_id),

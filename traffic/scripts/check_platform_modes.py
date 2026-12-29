@@ -398,6 +398,103 @@ async def check_ui():
         update("all", "preset", "funnel")
         print("PASS: automatic entry, first menu, manual fallback, pending, stale and blocked starts")
         await check_funnel_launch(event, connection_edits)
+        await check_worker_tools(event)
+
+
+async def check_worker_tools(event):
+    """Owner can inspect all current bindings, even if the worker is restricted."""
+    from admin_worker_tools import callback, view
+    from autoresponder_models import ReplyAccount, ReplyProfile
+    from funnel_models import ExtraFunnel, FunnelBot
+    from transition_cleanup import totals
+
+    with db.session() as s, s.begin():
+        a = db.Worker(tg_id=9750, display_name="<Test & worker>", is_approved=True, is_blocked=True)
+        b = db.Worker(tg_id=9751, display_name="Another worker", is_approved=True)
+        s.add_all([a, b])
+        s.flush()
+        wid, other = a.id, b.id
+        transitions = [db.TransitionChannel(worker_id=wid, channel_id=-1009750000-i,
+                                           channel_title=f"Test <{i}>", channel_username=f"test_transition_{i}",
+                                           message_id=1, current_source_url=f"https://t.me/test_destination_{i}")
+                       for i in range(9)]
+        foreign = db.TransitionChannel(worker_id=other, channel_id=-1009751999, message_id=1)
+        s.add_all([*transitions, foreign])
+        cfg = default_config()
+        cfg[access.DESTINATION] = "https://t.me/test_primary"
+        cfg["_buttons"] = [{"label": "Другой канал", "url": "https://t.me/test_secondary", "where": "final"}]
+        cfg["stages"][0]["phrases"] = [f"test phrase {i}" for i in range(15)]
+        cfg["stages"][0]["text"] = "Тестовый этап " + "🧪" * 1570
+        s.add_all([Funnel(worker_id=wid, bot_id=9750001, config=cfg),
+                   Funnel(worker_id=other, bot_id=9751001, config=default_config())])
+        s.flush()
+        tid, foreign_tid = transitions[-1].id, foreign.id
+        s.add(db.TransitionCleanup(transition_id=tid, channel_id=transitions[-1].channel_id, mode="scan", generation="test"))
+        for i in range(8):
+            bid = 9750001 + i
+            if i:
+                s.add(ExtraFunnel(worker_id=wid, bot_id=bid, config=default_config()))
+            s.add(FunnelBot(bot_id=bid, worker_id=wid, username=f"test_bot_{i}",
+                            ciphertext="NEVER_SHOW_TEST_SECRET", status="online"))
+        s.add(FunnelBot(bot_id=9751999, worker_id=wid, username="archived_bot", status="archived"))
+        s.add(FunnelBot(bot_id=9751001, worker_id=other, username="another_bot", status="online"))
+        s.add(ReplyAccount(tg_id=9750999, worker_id=wid, username="test_reply"))
+        s.flush()
+        s.add(ReplyProfile(worker_id=wid, active_account_id=9750999, enabled=True,
+                           reply_text="Тестовый автоответ", button_url="https://t.me/test_reply_link"))
+    origin = "p100007"
+    def key(kind, obj=0, pos=0):
+        return callback(wid, kind, obj, pos, origin)
+    def assert_screen(text, keys):
+        assert "NEVER_SHOW_TEST_SECRET" not in text and len(text.encode("utf-16-le")) // 2 <= 4096
+        assert f"adm_w:{wid}:pg:100007" in keys
+    text, keys = await event(OWNER.id, data=f"adm_w:{wid}:pg:100007")
+    assert keys[0] == f"pa:view:u{wid}:pg:100007" and key("t") in keys and key("f") in keys and key("r") in keys
+    for kind, count in (("t", 9), ("f", 8)):
+        text, keys = await event(OWNER.id, data=key(kind))
+        assert str(count) in text and "доступ закрыт" in text and key(kind, pos=1) in keys
+        assert_screen(text, keys)
+        text, keys = await event(OWNER.id, data=key(kind, pos=1))
+        assert "2/2" in text
+        assert_screen(text, keys)
+    text, keys = await event(OWNER.id, data=key("td", tid))
+    assert "Premium-фильтр · наблюдение" in text and "test_destination_8" in text and key("t", pos=1) in keys
+    assert_screen(text, keys)
+    diag = f"adm_transition:{tid}:tools:{wid}:{origin}"
+    assert diag in keys
+    text, keys = await event(OWNER.id, data=diag)
+    assert key("td", tid) in keys and f"adm_w:{wid}:pg:100007" in keys
+    text, keys = await event(OWNER.id, data=key("fd", 9750001))
+    assert "test_bot_0" in text and "test_primary" in text and "доступ траффера закрыт" in text
+    assert "Подтверждено по офферу" not in text
+    assert_screen(text, keys)
+    text, keys = await event(OWNER.id, data=key("fu", 9750001, 1))
+    assert "test_secondary" in text
+    text, keys = await event(OWNER.id, data=key("fs", 9750001))
+    assert "Тестовый этап" in text
+    assert_screen(text, keys)
+    text, keys = await event(OWNER.id, data=key("fc", 9750001, 2))
+    assert "test phrase 14" in text and "test phrase 0" not in text
+    text, keys = await event(OWNER.id, data=key("ft", 9750001, 1000))
+    assert "Ссылка доступна по кнопке ниже" in text
+    text, keys = await event(OWNER.id, data=key("r"))
+    assert "test_reply" in text and "Тестовый автоответ" in text
+    text, keys = await event(OWNER.id, data=key("rt", pos=1000))
+    assert "test_reply_link" in text
+    for invalid in (key("td", foreign_tid), key("fd", 9751001), key("fd", 9751999),
+                    key("fd", 2**63), key("fs", 9750001, 999), key("r", 1), "adm_wt:bad"):
+        assert view(OWNER.id, invalid) is None
+    for kind in ("t", "f", "r", "rt"):
+        assert view(USER, key(kind)) is None
+        assert access.DENIED in (await event(USER, data=key(kind)))[0]
+    team = callback(wid, "f", origin="t12")
+    assert f"adm_w:{wid}:team:12" in routes(view(OWNER.id, team).markup)
+    with db.session() as s:
+        assert s.get(FunnelBot, 9750001).ciphertext == "NEVER_SHOW_TEST_SECRET"
+        assert s.get(db.TransitionCleanup, tid).mode == "scan"
+        assert s.get(ReplyProfile, wid).enabled
+    assert totals(tid, -1009750008) == (0, 0, 0, 0, 0)
+    print("PASS: complete owner tool lists, pages, settings, read-only and ownership isolation")
 
 
 async def check_funnel_launch(event, connection_edits):
