@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,7 +13,8 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from config import CFG, FUNNEL_RUNTIME_HEARTBEAT_PATH
+import runtime_env as CFG
+from runtime_env import FUNNEL_RUNTIME_HEARTBEAT_PATH
 
 
 RUNTIME_HEARTBEAT_PATH = ROOT_DIR / ".runtime" / "bot.heartbeat"
@@ -47,53 +49,68 @@ def runtime_heartbeat_error(
     return None
 
 
+@contextmanager
+def _probe_connection():
+    """Docker starts a fresh interpreter each time. Avoid building the ORM for PostgreSQL."""
+    url = CFG.DATABASE_URL.strip()
+    if url.startswith(("postgresql://", "postgres://", "postgresql+psycopg://")):
+        import psycopg
+
+        dsn = "postgresql://" + url.split("://", 1)[1]
+        with psycopg.connect(dsn, connect_timeout=5) as connection:
+            yield connection.execute, "%s"
+    else:
+        # Local SQLite installations share the application's engine and pragmas.
+        from db import engine
+
+        with engine.connect() as connection:
+            yield connection.exec_driver_sql, "?"
+
+
 def main(*, funnel: bool = False) -> int:
     if funnel:
         error = runtime_heartbeat_error(FUNNEL_RUNTIME_HEARTBEAT_PATH)
         print(f"unhealthy: funnel {error}" if error else "healthy: funnel runner")
         return int(error is not None)
 
-    # The funnel runner updates its file only after a successful DB heartbeat.
-    # Keep ORM startup out of its five-second Docker probe.
-    from sqlalchemy import text
-    from db import engine
-
     try:
-        with engine.connect() as connection:
-            connection.execute(text("SELECT 1"))
-            marker = connection.execute(
-                text("SELECT value FROM settings WHERE key = 'prices_in_cents'")
-            ).scalar_one_or_none()
+        with _probe_connection() as (execute, param):
+            def scalar(query, *args):
+                row = execute(query, args).fetchone()
+                return row[0] if row is not None else None
+
+            marker = scalar("SELECT value FROM settings WHERE key = 'prices_in_cents'")
             if str(marker or "") != "1":
                 print("unhealthy: cents schema marker is missing")
                 return 1
-            oldest = connection.execute(text(
+            oldest = scalar(
                 "SELECT MIN(created_at) FROM lead_ingest_events "
                 "WHERE status IN ('pending', 'processing')"
-            )).scalar_one_or_none()
-            oldest_membership = connection.execute(text(
+            )
+            oldest_membership = scalar(
                 "SELECT MIN(received_at) FROM membership_events WHERE processed_at IS NULL"
-            )).scalar_one_or_none()
-            quarantined_membership = connection.execute(text(
+            )
+            quarantined_membership = scalar(
                 "SELECT COUNT(*) FROM membership_events "
                 "WHERE processed_at IS NULL AND quarantined_at IS NOT NULL"
-            )).scalar_one()
+            )
             oldest_notifier = None
-            stored_control = connection.execute(text(
+            stored_control = scalar(
                 "SELECT value FROM settings WHERE key = 'lead_notifier_control_v1'"
-            )).scalar_one_or_none()
+            )
             control = json.loads(stored_control) if stored_control else {
                 "token": CFG.NOTIFIER_BOT_TOKEN, "enabled": True, "epoch": 0,
             }
             if control.get("token"):
                 table = "traffer_lead_notifications" if control.get("enabled") else "notifier_control_notices"
-                oldest_notifier = connection.execute(text(
-                    f"SELECT MIN(created_at) FROM {table} WHERE policy_epoch = :epoch AND "
+                oldest_notifier = scalar(
+                    f"SELECT MIN(created_at) FROM {table} WHERE policy_epoch = {param} AND "
                     "(status = 'pending' OR (status = 'retry' AND "
-                    "(next_attempt_at IS NULL OR next_attempt_at <= CURRENT_TIMESTAMP)))"
-                ), {"epoch": int(control.get("epoch", 0))}).scalar_one_or_none()
+                    "(next_attempt_at IS NULL OR next_attempt_at <= CURRENT_TIMESTAMP)))",
+                    int(control.get("epoch", 0)),
+                )
     except Exception as exc:
-        print(f"unhealthy: database check failed: {type(exc).__name__}: {exc}")
+        print(f"unhealthy: database check failed: {type(exc).__name__}")
         return 1
 
     if quarantined_membership:

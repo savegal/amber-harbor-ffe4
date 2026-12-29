@@ -17,9 +17,9 @@ import healthcheck
 
 def check_funnel_probe(heartbeat):
     # Load the probe afresh so a new module-level import also fails this test.
-    blocked = dict.fromkeys(("db", "sqlalchemy", "utils", "aiogram"))
+    blocked = dict.fromkeys(("db", "sqlalchemy", "utils", "aiogram", "pydantic", "psycopg", "config"))
     with (
-        patch("config.FUNNEL_RUNTIME_HEARTBEAT_PATH", heartbeat),
+        patch("runtime_env.FUNNEL_RUNTIME_HEARTBEAT_PATH", heartbeat),
         patch.dict(sys.modules, blocked),
     ):
         probe = runpy.run_path(healthcheck.__file__)
@@ -45,6 +45,7 @@ def run():
         with engine.begin() as conn:
             conn.execute(text("INSERT INTO settings (key, value) VALUES ('prices_in_cents', '1')"))
         with (
+            patch.object(healthcheck.CFG, "DATABASE_URL", str(engine.url)),
             patch("db.engine", engine),
             patch.object(healthcheck, "RUNTIME_HEARTBEAT_PATH", heartbeat),
         ):

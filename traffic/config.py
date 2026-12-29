@@ -1,32 +1,11 @@
 import os
-from pathlib import Path
 
 from pydantic import BaseModel
 
-try:
-    from dotenv import load_dotenv
-except ImportError:  # pragma: no cover
-    def load_dotenv(*_args, **_kwargs):
-        return False
+import runtime_env
+from runtime_env import _env_int
 
-
-BASE_DIR = Path(__file__).resolve().parent
-FUNNEL_RUNTIME_HEARTBEAT_PATH = BASE_DIR / ".runtime" / "funnel.heartbeat"
-
-
-def _load_local_dotenv() -> None:
-    """Load only explicit or service-local .env; never walk parent directories."""
-    if os.getenv("PROXIMA_DISABLE_DOTENV", "").strip().lower() in ("1", "true", "yes"):
-        return
-    explicit = os.getenv("PROXIMA_ENV_FILE", "").strip()
-    target = Path(explicit) if explicit else BASE_DIR / ".env"
-    if target.is_file():
-        load_dotenv(dotenv_path=target, override=False)
-
-
-_load_local_dotenv()
-
-DEFAULT_SQLITE = "sqlite:///" + (BASE_DIR / "data.db").as_posix()
+FUNNEL_RUNTIME_HEARTBEAT_PATH = runtime_env.FUNNEL_RUNTIME_HEARTBEAT_PATH
 
 
 def _parse_admin_ids(raw_value: str | None) -> list[int]:
@@ -42,28 +21,13 @@ def _parse_admin_ids(raw_value: str | None) -> list[int]:
     return values
 
 
-def _env_int(name: str, default: int, *, minimum: int = 1, maximum: int | None = None) -> int:
-    try:
-        value = int(os.getenv(name, str(default)))
-    except (TypeError, ValueError):
-        value = int(default)
-    value = max(int(minimum), value)
-    if maximum is not None:
-        value = min(value, int(maximum))
-    return value
-
-
 class AppConfig(BaseModel):
-    DATABASE_URL: str = os.getenv("DATABASE_URL", DEFAULT_SQLITE)
+    DATABASE_URL: str = runtime_env.DATABASE_URL
     BOT_TOKEN: str = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or ""
     BOT_USERNAME: str = os.getenv("BOT_USERNAME") or os.getenv("TELEGRAM_BOT_USERNAME") or ""
     # Legacy fallback, imported once into encrypted SQL settings at startup.
     # New installations configure the optional bot from the admin panel.
-    NOTIFIER_BOT_TOKEN: str = (
-        os.getenv("NOTIFIER_BOT_TOKEN")
-        or os.getenv("LEAD_NOTIFIER_BOT_TOKEN")
-        or ""
-    )
+    NOTIFIER_BOT_TOKEN: str = runtime_env.NOTIFIER_BOT_TOKEN
     ADMIN_IDS: list[int] = _parse_admin_ids(os.getenv("ADMIN_IDS"))
     RECRUITMENT_OWNER_ID: int = _env_int("RECRUITMENT_OWNER_ID", 0, minimum=0)
     APP_ENV: str = (os.getenv("APP_ENV") or "development").strip().lower()
@@ -102,9 +66,7 @@ class AppConfig(BaseModel):
     LEAD_NOTIFIER_WAITING_MAX_PER_WORKER: int = _env_int(
         "LEAD_NOTIFIER_WAITING_MAX_PER_WORKER", 100, minimum=1, maximum=10_000
     )
-    LEAD_NOTIFIER_HEALTH_MAX_AGE_SECONDS: int = _env_int(
-        "LEAD_NOTIFIER_HEALTH_MAX_AGE_SECONDS", 300, minimum=30, maximum=86400
-    )
+    LEAD_NOTIFIER_HEALTH_MAX_AGE_SECONDS: int = runtime_env.LEAD_NOTIFIER_HEALTH_MAX_AGE_SECONDS
     # Leave headroom below Telegram's approximate 30/s free broadcast limit.
     # All notifier messages (including /start) share the same rate limiter.
     LEAD_NOTIFIER_MESSAGES_PER_SECOND: int = _env_int(
@@ -130,18 +92,14 @@ class AppConfig(BaseModel):
     LEAD_INGEST_DRAIN_SECONDS: int = _env_int(
         "LEAD_INGEST_DRAIN_SECONDS", 30, minimum=5, maximum=300
     )
-    LEAD_INGEST_HEALTH_MAX_AGE_SECONDS: int = _env_int(
-        "LEAD_INGEST_HEALTH_MAX_AGE_SECONDS", 300, minimum=30, maximum=86400
-    )
+    LEAD_INGEST_HEALTH_MAX_AGE_SECONDS: int = runtime_env.LEAD_INGEST_HEALTH_MAX_AGE_SECONDS
     # A permanently malformed event must not block every later application by
     # the same user forever. Exhausted rows remain in the database as failed
     # diagnostic records and can be requeued explicitly after the cause is fixed.
     LEAD_INGEST_MAX_ATTEMPTS: int = _env_int(
         "LEAD_INGEST_MAX_ATTEMPTS", 20, minimum=3, maximum=100
     )
-    RUNTIME_HEARTBEAT_MAX_AGE_SECONDS: int = _env_int(
-        "RUNTIME_HEARTBEAT_MAX_AGE_SECONDS", 120, minimum=60, maximum=86400
-    )
+    RUNTIME_HEARTBEAT_MAX_AGE_SECONDS: int = runtime_env.RUNTIME_HEARTBEAT_MAX_AGE_SECONDS
 
     # Channel transition posts are deliberately updated through one paced
     # Telegram lane.  Manual link requests have priority, but use the same

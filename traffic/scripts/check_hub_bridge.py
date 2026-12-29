@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import CallbackQuery, Chat, Message, Update, User
+from aiogram.types import Chat, Update, User
 from sqlalchemy import select
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,8 +29,8 @@ def _check_parent_dotenv_isolation() -> None:
         parent.mkdir()
         child.mkdir()
         (parent / ".env").write_text("BOT_TOKEN=999999:PARENT_POISON\n", encoding="utf-8")
-        # Copy config.py into child so BASE_DIR resolves to child and check no parent lookup occurs.
-        (child / "config.py").write_text((ROOT / "config.py").read_text(encoding="utf-8"), encoding="utf-8")
+        for name in ("config.py", "runtime_env.py"):
+            (child / name).write_bytes((ROOT / name).read_bytes())
         env = dict(os.environ)
         env.pop("BOT_TOKEN", None)
         env.pop("TELEGRAM_BOT_TOKEN", None)
@@ -58,7 +58,6 @@ def main() -> int:
 
         import app
         import db
-        import hub_bridge
 
         db.ensure_schema()
         now = datetime.now(timezone.utc)
