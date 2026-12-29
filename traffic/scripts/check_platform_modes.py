@@ -419,7 +419,12 @@ async def check_funnel_launch(event, connection_edits):
     assert change_status(bot, 1, "online")
     await asyncio.wait_for(task, 5)
     ready = connection_edits[-1]
-    assert ready.chat_id == uid and "✓ Бот подключён" in ready.text and "Осталось добавить ссылку" in ready.text
+    assert ready.chat_id == uid and "✓ Бот подключён" in ready.text and "Добавь одну или несколько ссылок" in ready.text
+    assert "Проверь весь шаблон" in ready.text and "Обязательно задай свои" in ready.text
+    assert "этапы · 1, 2, 3" in ready.text and "с другого аккаунта" in ready.text
+    assert "Запускай трафик только после" in ready.text
+    urls = {b.url for row in ready.reply_markup.inline_keyboard for b in row}
+    assert {f"https://t.me/first_bot?start=admin_{key}" for key in ("preview", "comments")} <= urls
     assert "оффер" not in ready.text.lower() and "Подключаем" not in ready.text and uid not in app._HUB_HOME_REFRESH
     assert routes(ready.reply_markup) == keys and "Пришли сюда ссылку" in ready.text
     assert len(connection_edits) == 3 and all("C" * 35 not in edit.text for edit in connection_edits)
@@ -470,7 +475,7 @@ async def check_funnel_launch(event, connection_edits):
             step = viewer_action(bot, 1, guest, number, "photo", photo=str(number))
     assert number == 18 and "Все задания выполнены" in step.text and "автоматически" not in step.text
     assert step.markup.inline_keyboard[0][0].url == URL
-    rev = state["revision"][1]
+    rev = check_personal_comments(uid, bot, state["revision"][1], guest + 100)
     assert "перенеси" in admin_action(bot, 1, uid, ["drop", "1"], expected=rev).text
     admin_action(bot, 1, uid, ["move", "1", "up"], expected=rev)
     assert hub.personal_target(uid, bot, read=True)["extras"][0]["where"] == "1"
@@ -530,6 +535,64 @@ async def check_funnel_launch(event, connection_edits):
     print("PASS: auto-admitted worker, 16 screenshots, single link edits, templates, removal, stale actions and slot reuse")
 
 
+def check_personal_comments(uid, bot, rev, guest):
+    # Follow the actual versioned buttons, then run as a new non-owner with a separate snapshot.
+    screen = admin_action(bot, 1, uid, ["comments"])
+    for idx in range(3):
+        prefix = f"fa:field:{idx}:phrases:"
+        route = next(key for key in routes(screen.markup) if key.startswith(prefix))
+        args = route.split(":")[1:-2]
+        assert int(route.split(":")[-1]) == rev
+        assert not admin_prompt(bot, 1, guest, args, expected=rev)
+        prompt = admin_prompt(bot, 1, uid, args, expected=rev)[1]
+        assert f"Этап {idx + 1}" in prompt.text and "Один вариант на строку" in prompt.text
+        screen = admin_action(bot, 1, uid, args, expected=rev, value=f"Вариант {idx + 1}А\nВариант {idx + 1}Б")
+        rev += 1
+        assert "✓ Сохранено" in screen.text
+        card = hub.worker_card(uid, f"home:b:{bot}")[1]
+        if idx < 2:
+            assert "Осталось настроить этапы · " + ", ".join(str(k) for k in range(idx + 2, 4)) in card
+            assert "Для трафика" not in card
+    assert "fa:preview" in routes(screen.markup)
+    assert "Свои комментарии заданы" in card and "с другого аккаунта" in card
+    assert "Осталось настроить" not in card and "Для трафика после проверки" in card
+    menu = admin_action(bot, 1, uid, ["comments"])
+    assert f"fa:field:1:phrases:add:v:{rev}" in routes(menu.markup)
+    append = ["field", "1", "phrases", "add"]
+    prompt = admin_prompt(bot, 1, uid, append, expected=rev)[1]
+    assert "Новые строки дополнят" in prompt.text and f"fa:field:1:phrases:v:{rev}" in routes(prompt.markup)
+    admin_action(bot, 1, uid, append, expected=rev, value="Ещё один вариант")
+    rev += 1
+    prompt = admin_prompt(bot, 1, uid, append[:-1], expected=rev)[1]
+    assert all(p in prompt.text for p in ("Вариант 2А", "Вариант 2Б", "Ещё один вариант", "заменит весь список"))
+    admin_action(bot, 1, uid, append[:-1], expected=rev, value="Вариант 2А\nВариант 2Б")
+    rev += 1
+    assert "Ещё один вариант" not in admin_prompt(bot, 1, uid, append, expected=rev)[1].text
+    assert "уже изменились" in admin_action(bot, 1, uid, args, expected=rev-1, value="Устаревшее").text
+    assert admin_action(bot, 1, guest, ["comments"]).alert
+    start = viewer_action(bot, 1, guest, 1, "start")
+    assert URL in start.text and "fv:next:0" in routes(start.markup)
+    step = viewer_action(bot, 1, guest, 2, "next:0")
+    seq = 2
+    for idx, photos in enumerate((1, 10, 5), 1):
+        assert f"Этап {idx} из 3" in step.text and "{comment}" not in step.text
+        assert all((f"Вариант {k}{letter}" in step.text) == (k == idx) for k in (1, 2, 3) for letter in "АБ")
+        assert all(stage["phrases"][0] not in step.text for stage in default_config()["stages"])
+        if idx == 2:
+            assert step.markup.inline_keyboard[0][0].url == "https://t.me/chat_bot?start=go"
+        for _ in range(photos):
+            seq += 1
+            step = viewer_action(bot, 1, guest, seq, "photo", photo=f"fresh-{seq}")
+    assert seq == 18 and "Все задания выполнены" in step.text and step.markup.inline_keyboard[0][0].url == URL
+    with db.session() as s:
+        assert s.get(FunnelViewer, (bot, guest, False)).finished_at
+        assert not s.get(FunnelViewer, (bot, guest, True))
+    admin_action(bot, 1, uid, ["reset"], expected=rev)
+    assert "этапы · 1, 2, 3" in hub.worker_card(uid, f"home:b:{bot}")[1]
+    print("PASS: three personal lists, isolated visitor, correct link buttons, 16 screenshots, finish and reset")
+    return rev + 1
+
+
 async def check_connection_updates(uid, bot):
     from funnel_service import change_status
 
@@ -560,7 +623,8 @@ async def check_connection_updates(uid, bot):
     assert "недействителен" in await refresh("starting", "invalid")
     await refresh("starting", "online", stale=True)
     ready = await refresh("network", "online")
-    assert "Для трафика" in ready and "first_channel" in ready and "Пришли сюда" not in ready
+    assert "Для проверки" in ready and "Для трафика" not in ready
+    assert "first_channel" in ready and "Пришли сюда" not in ready
     print("PASS: same-message connection status, timeout, errors, recovery, stale generation and navigation")
 
 

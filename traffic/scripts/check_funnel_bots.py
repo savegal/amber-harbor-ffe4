@@ -262,10 +262,13 @@ async def click_funnel_admin(bot_id, worker_id):
     api = SimpleNamespace(panel=None, message_id=600, serial=200, answers=[], edit_error=None,
                           sends=0, failure=None, finished=False)
 
-    def event(*, text=None, prefix=None, direct=None, actor=owner, entities=None):
+    def event(*, text=None, prefix=None, direct=None, actor=owner, entities=None, filename=None):
         api.serial += 1
         message = {"message_id": api.serial, "date": 1, "chat": {"id": actor["id"], "type": "private"},
                    "from": actor}
+        if filename:
+            document = {"file_id": "comments", "file_unique_id": "comments1", "file_name": filename}
+            return Update.model_validate({"update_id": api.serial, "message": {**message, "document": document}})
         if text is not None:
             return Update.model_validate({"update_id": api.serial, "message": {**message, "text": text, "entities": entities}})
         if actor == owner:
@@ -325,13 +328,17 @@ async def click_funnel_admin(bot_id, worker_id):
     def edit_comments():
         assert "по умолчанию · 1, 2, 3" in api.panel.text and "слова для поиска · 2, 3" in api.panel.text
         assert "по умолчанию" in worker_card(owner["id"], "home")[1]
-        yield event(prefix="fa:comments")
+        yield event(text="/start admin_comments")
+        assert "Обязательно" in api.panel.text and "Этап 3" in api.panel.text
         yield event(prefix="fa:field:0:phrases:")
+        assert "заменят примеры" in api.panel.text
+        yield event(text="  СКИНУЛИ   В ШАПКЕ ")
+        assert "пример по умолчанию" in api.panel.text and config()["stages"][0] == default_config()["stages"][0]
+        yield event(text="Первый вариант\nНовая строка\nновая   строка")
+        assert "Пропущено повторов · 1" in api.panel.text and "по умолчанию" not in api.panel.text
+        assert button("fa:field:1:phrases:")
         yield event(prefix="fa:field:0:phrases:add:")
-        yield event(text="Новая строка\nновая   строка")
-        assert "Пропущено повторов · 1" in api.panel.text and "по умолчанию" in api.panel.text
-        yield event(prefix="fa:field:0:phrases:")
-        assert button("fa:variant:0:0:")
+        assert "дополнят" in api.panel.text
         yield event(prefix="fa:variants:0:0:")
         yield event(prefix="fa:variant:0:0:")
         yield event(text="НОВАЯ строка")
@@ -354,7 +361,16 @@ async def click_funnel_admin(bot_id, worker_id):
             assert "«Мой запрос»" in stage["text"] and "«И ещё один»" in stage["text"] and not default_words(stage)
             assert "{comment}" in stage["text"]
             yield event(prefix=f"fa:field:{index}:phrases:")
-            yield event(text=f"Вариант этапа {index + 1}")
+            if index == 1:
+                yield event(filename="comments.csv")
+                assert ".txt" in api.panel.text
+                yield event(filename="comments.txt")
+                assert config()["stages"][index]["phrases"] == ["Вариант этапа 2", "Второй вариант"]
+                yield event(prefix="fa:field:2:phrases:")
+                assert "Этап 3" in api.panel.text
+            else:
+                yield event(text="Вариант этапа 3")
+                assert button("fa:preview")
             yield event(text="/admin")
         assert "Проверьте этапы" not in api.panel.text and "Проверьте этапы" not in worker_card(owner["id"], "home")[1]
         yield event(prefix="fa:stats:7")
@@ -376,6 +392,11 @@ async def click_funnel_admin(bot_id, worker_id):
     def scenario():
         yield event(direct="fa:home", actor={**owner, "id": 9002})
         assert api.answers[-1]["show_alert"] and api.panel is None
+        for payload in ("admin_comments", "admin_preview"):
+            yield event(text=f"/start {payload}", actor={**owner, "id": 9002})
+            assert api.panel.text == "Пока недоступно."
+        yield event(text="/start admin_preview")
+        assert "Предпросмотр" in api.panel.text and "с другого аккаунта" in api.panel.text
         yield event(text="/admin")
         assert "Выдача включена" in api.panel.text
         assert any(b.url == "https://t.me/test_hub_bot" for row in api.panel.reply_markup.inline_keyboard for b in row)
@@ -505,6 +526,10 @@ async def click_funnel_admin(bot_id, worker_id):
             except Exception as exc:
                 api.failure = exc
             raise asyncio.CancelledError
+
+        async def download(self, file_id, *, destination):
+            assert file_id == "comments"
+            destination.write("Вариант этапа 2\r\nВторой вариант".encode("utf-8-sig"))
 
         async def answer_callback_query(self, _id, text=None, **kwargs):
             api.answers.append({"text": text, **kwargs})
@@ -1667,6 +1692,7 @@ def check_pinned_funnel_and_frozen_requests():
 
 def check_funnel_editor():
     cfg = default_config()
+    assert "Обязательно" in content_warning(cfg, personal=True)
     cfg["stages"].reverse()
     cfg["stages"][2]["phrases"] = ["Свой", " СКИНУЛИ    В шапке "]
     assert "слова для поиска · 1, 2" in content_warning(cfg)

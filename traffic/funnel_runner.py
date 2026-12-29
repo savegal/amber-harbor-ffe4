@@ -173,14 +173,15 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
         command, _, payload = content.partition(" ")
         command = command.split("@", 1)[0]
         data = query.data or "" if query else ""
-        if data.startswith("fa:") or (not query and (command == "/admin" or command == "/start" and payload == "admin")):
+        admin_page = {"admin": "home", "admin_preview": "preview", "admin_comments": "comments"}.get(payload.strip())
+        if data.startswith("fa:") or (not query and (command == "/admin" or command == "/start" and admin_page)):
             if uid != owner_id:
                 if query:
                     await bot.answer_callback_query(query.id, "Пока недоступно.", show_alert=True)
                 else:
                     await bot.send_message(uid, "Пока недоступно.")
                 return
-            args = data.split(":")[1:] if query else ["home"]
+            args = data.split(":")[1:] if query else [admin_page if command == "/start" else "home"]
             version = None
             if len(args) >= 3 and args[-2] == "v":
                 raw = args.pop()

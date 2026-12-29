@@ -14,7 +14,9 @@ from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMa
 from sqlalchemy import func, select, update
 
 from db import Offer, Worker, WorkerOfferLink, begin_sqlite_immediate, session
-from funnel_editor import content_warning, default_comment, default_words, replace_words, style_post, word_block
+from funnel_editor import (
+    comment_issue, comment_issues, content_warning, default_comment, default_words, replace_words, style_post, word_block,
+)
 from funnel_models import bot_funnel, FunnelEvent
 from funnel_metrics import activity, period_rows, record_action, reachable
 from funnel_models import FunnelBot, FunnelBroadcast, FunnelExposure, FunnelMedia, FunnelOutbox, FunnelTemplate, FunnelViewer
@@ -781,27 +783,45 @@ def _post_summary(cfg, key, label):
 
 
 def _comment_summary(stage):
+    issue = comment_issue(stage)
+    if issue == "hidden":
+        return "! Список не вставлен в текст. Добавьте метку {comment}."
+    if issue == "empty":
+        return "! Добавьте свои варианты комментариев."
+    if issue == "stock":
+        return f"❗ Замените примеры по умолчанию · {sum(map(default_comment, stage['phrases']))}"
     count = len(stage["phrases"])
-    if "{comment}" not in stage["text"]:
-        return f"! Список не вставлен · {count}" if count else "Без комментариев"
     if not count:
-        return "! Нет комментариев для подстановки"
-    stock = sum(map(default_comment, stage["phrases"]))
-    warning = f"\nКомментарии по умолчанию · {stock}" if stock else ""
+        return "Без комментариев"
     shown = f" · в задании {STAGE_VARIANTS}" if count > STAGE_VARIANTS else ""
-    return f"Комментариев в списке · {count}{shown}{warning}"
+    return f"✓ Своих вариантов · {count}{shown}"
+
+
+def _comments_route(funnel, stage, index):
+    # Reopening an existing personal list should not erase it on the next message.
+    if len(stage["phrases"]) >= MAX_STAGE_PHRASES:
+        return _versioned(f"fa:variants:{index}:0", funnel)
+    mode = ":add" if any(not default_comment(p) for p in stage["phrases"]) else ""
+    return _versioned(f"fa:field:{index}:phrases{mode}", funnel)
+
+
+def _stage_hint(stage):
+    text = stage["text"].replace("**", "").replace("{comment}", "…")
+    return _clip(" ".join(text.split()), 72)
 
 
 def _comment_menu(funnel, cfg):
-    lines = ["**Комментарии и слова**", "Выберите этап. У каждого свой список ответов."]
+    lines = ["**Комментарии и слова**", "У каждого этапа свой список. Выберите этап и пришлите варианты по одному на строку."]
+    problems = comment_issues(cfg)
+    if "stock" in problems.values():
+        lines.append("\n❗ **Обязательно замените примеры своими комментариями до запуска трафика.**")
+    elif problems:
+        lines.append("\n❗ **Проверьте списки и вставьте их в тексты заданий до запуска трафика.**")
     rows = []
     for index, stage in enumerate(cfg["stages"]):
-        title = f"Этап {index + 1}"
-        lines.extend(("", f"**{title}** · {_comment_summary(stage)}"))
-        words = default_words(stage)
-        if words:
-            lines.append("Слова из шаблона · " + ", ".join(words))
-        row = [(f"{index + 1} · Комментарии", _versioned(f"fa:field:{index}:phrases", funnel))]
+        lines.extend(("", f"**Этап {index + 1}** · {_stage_hint(stage)}", _comment_summary(stage)))
+        badge = "! " if index in problems else "✓ " if stage["phrases"] else ""
+        row = [(f"{badge}{index + 1} · Комментарии", _comments_route(funnel, stage, index))]
         if word_block(stage["text"]):
             row.append((f"{index + 1} · Слова", _versioned(f"fa:field:{index}:words", funnel)))
         else:
@@ -809,7 +829,7 @@ def _comment_menu(funnel, cfg):
         rows.append(row)
     if not rows:
         lines = ["**Комментарии и слова**", "Сначала добавьте этап."]
-    return Screen("\n".join(lines), keyboard(*rows, (("К этапам", "fa:stages"),), _HOME))
+    return Screen("\n".join(lines), keyboard(*rows, (("▶ Предпросмотр", "fa:preview"), ("К этапам", "fa:stages")), _HOME))
 
 
 def _variant_list(funnel, stage, index, page, note=""):
@@ -841,7 +861,7 @@ def _stage_list(funnel, cfg, note="", *, personal=False):
     rows = []
     for index, stage in enumerate(stages):
         sample = " ".join(stage["text"].replace("**", "").replace("{comment}", "Комментарии").split())
-        badge = "! " if warning and content_warning({"stages": [stage]}) else ""
+        badge = "! " if warning and content_warning({"stages": [stage]}, personal=personal) else ""
         requirement = f"{stage['photos']} фото" if stage["photos"] else "Готово"
         rows.append(((f"{badge}{index + 1}. {_clip(sample, 27)} · {requirement}",
                       _versioned(f"fa:stage:{index}", funnel)),))
@@ -854,10 +874,12 @@ def _stage_list(funnel, cfg, note="", *, personal=False):
     return Screen(f"**Этапы воронки**\n\n{note}{summary}" + ("\n\n" + warning if warning else ""), keyboard(*rows, _HOME))
 
 
-def _stage_card(funnel, cfg, index, note="", *, keep_adding=False):
+def _stage_card(funnel, cfg, index, note="", *, keep_adding=False, saved_comments=False):
     stage = cfg["stages"][index]
 
     def field(key):
+        if key == "phrases":
+            return _STAGE_FIELDS[key], _comments_route(funnel, stage, index)
         return _STAGE_FIELDS[key], _versioned(f"fa:field:{index}:{key}", funnel)
 
     rows = [(field("text"), ("Медиа этапа", _versioned(f"fa:media:{index}", funnel))),
@@ -867,6 +889,16 @@ def _stage_card(funnel, cfg, index, note="", *, keep_adding=False):
     rows.append((field("photos"), ("Посмотреть этап", _versioned(f"fa:preview:stage:{index}:card", funnel))))
     if keep_adding:
         rows.insert(0, (("✓ Готово", _versioned(f"fa:stage:{index}", funnel), "success"),))
+    if saved_comments and not comment_issue(stage):
+        pending = list(comment_issues(cfg))
+        if pending:
+            target = next((i for i in pending if i > index), pending[0])
+            target_stage = cfg["stages"][target]
+            route = (_versioned(f"fa:stage:{target}", funnel) if comment_issue(target_stage) == "hidden"
+                     else _comments_route(funnel, target_stage, target))
+            rows.insert(0, ((f"→ Комментарии · этап {target + 1}", route, "primary"),))
+        else:
+            rows.insert(0, (("▶ Проверить весь шаблон", "fa:preview", "primary"),))
     order = []
     if index:
         order.append(("↑ Выше", _versioned(f"fa:move:{index}:up", funnel)))
@@ -992,7 +1024,8 @@ def _preview(s, funnel, cfg, args, user_id):
                        for i in range(len(cfg["stages"])))
         _, link = destination(s, funnel)
         warning = content_warning(cfg, personal=personal)
-        return Screen("**Предпросмотр**\n\nОткройте любое сообщение или пройдите воронку целиком."
+        return Screen("**Предпросмотр**\n\nПроверьте все сообщения. Перед запуском трафика обязательно пройдите "
+                      "воронку до финала с другого аккаунта Telegram, который ещё не запускал бота."
                       + ("\n\n" + warning if warning else "")
                       + ("" if link and not funnel.paused else
                          "\n\nДля просмотра текстов ссылка не нужна. Для тестового прохода нужна активная выдача."),
@@ -1281,6 +1314,8 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                     try:
                         if len(value.splitlines()) != 1:
                             raise ValueError("Отправьте один комментарий в одну строку.")
+                        if default_comment(value):
+                            raise ValueError("Это пример по умолчанию. Пришлите свой комментарий.")
                         updated, skipped = parse_phrases(value, phrases[:pos] + phrases[pos + 1:])
                         if skipped:
                             raise ValueError("Такой комментарий уже есть. Пришлите другой.")
@@ -1330,11 +1365,13 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                         stage[field] = []
                         _save(funnel, cfg)
                         return _stage_card(funnel, cfg, index, "✓ Список очищен.\n\n")
-                    previous = stage[field] if append else []
+                    previous = [p for p in stage[field] if not default_comment(p)] if append else []
                     try:
                         if value == "-":
                             raise ValueError("Чтобы очистить список, откройте замену фраз.")
                         phrases, skipped = parse_phrases(value, previous)
+                        if any(map(default_comment, phrases)):
+                            raise ValueError("В списке есть пример по умолчанию. Замените его своим комментарием.")
                     except ValueError as exc:
                         return Screen(f"{exc}\nСписок не изменён. Пришлите исправленный вариант.",
                                       keyboard((("‹ К этапу", _versioned(f"fa:stage:{index}", funnel)),)),
@@ -1348,8 +1385,8 @@ def admin_action(bot_id, generation, user_id, args, *, expected=None, value=None
                         note += f"\nПропущено повторов · {skipped}"
                     more = len(phrases) < MAX_STAGE_PHRASES
                     if more:
-                        note += "\nПришлите ещё строки или TXT, чтобы добавить их, либо нажмите «Готово»."
-                    return _stage_card(funnel, cfg, index, note + "\n\n", keep_adding=more)
+                        note += f"\nСледующее сообщение дополнит этап {index + 1}. Для смены этапа нажмите кнопку."
+                    return _stage_card(funnel, cfg, index, note + "\n\n", keep_adding=more, saved_comments=True)
                 elif field in {"text", "words"}:
                     if field == "words":
                         try:
@@ -1617,15 +1654,24 @@ def admin_prompt(bot_id, generation, user_id, args, *, expected=None):
             current = stage[key]
             if key == "phrases":
                 append = args[3:] == ["add"]
-                mode = "Новые строки дополнят список." if append else "Первая отправка заменит список. Следующие дополнят его."
+                stock = next((i for i, phrase in enumerate(current) if default_comment(phrase)), None)
+                custom = any(not default_comment(p) for p in current)
+                if append:
+                    mode = "Новые строки дополнят ваши варианты." + (" Примеры по умолчанию уберём." if stock is not None else "")
+                elif stock is not None and not custom:
+                    mode = "Обязательно пришлите свои комментарии. Они заменят примеры."
+                elif current:
+                    mode = "Первая отправка заменит весь список. Следующие дополнят его."
+                else:
+                    mode = "Пришлите свои комментарии для этого этапа."
                 toggle = ("Заменить список", "") if append else ("＋ Добавить к текущим", ":add")
                 buttons = []
                 if current:
-                    stock = next((i for i, phrase in enumerate(current) if default_comment(phrase)), None)
                     if stock is not None and len(current) > 1:
                         buttons.append(((f"! Изменить пример №{stock + 1}", _versioned(f"fa:variant:{index}:{stock}", funnel)),))
                     buttons.append((("✎ Изменить по одному", _versioned(f"fa:variants:{index}:0", funnel)),))
-                    buttons.append(((toggle[0], _versioned(f"fa:field:{index}:phrases{toggle[1]}", funnel)),))
+                    if append or (custom and len(current) < MAX_STAGE_PHRASES):
+                        buttons.append(((toggle[0], _versioned(f"fa:field:{index}:phrases{toggle[1]}", funnel)),))
                     if "{comment}" not in stage["text"]:
                         buttons.append((("＋ Вставить список в конец текста", _versioned(f"fa:insert:{index}", funnel)),))
                 buttons.append((("Текст этапа", _versioned(f"fa:field:{index}:text", funnel)),
@@ -1634,10 +1680,10 @@ def admin_prompt(bot_id, generation, user_id, args, *, expected=None):
                 sample = _clip("\n".join(("! " if default_comment(p) else "") + p for p in current), 850) if current else "Пока нет вариантов."
                 clear = "\nЧтобы очистить список, отправьте «-»." if current and not append else ""
                 return funnel.config_version, Screen(
-                    f"**{label}**\n{_comment_summary(stage)}\n\n{sample}\n\n"
-                    f"**{mode}**\nОтправьте текст или TXT в UTF-8 до 256 КБ. Одна строка — один вариант "
-                    f"до {MAX_PHRASE_LENGTH} символов. Максимум {MAX_STAGE_PHRASES} вариантов, повторы пропустим."
-                    f"\nНа месте {{comment}} появится до {STAGE_VARIANTS} вариантов без форматирования.{clear}",
+                    f"**{label}**\n{_stage_hint(stage)}\n\n{_comment_summary(stage)}\n{sample}\n\n"
+                    f"**{mode}**\nОдин вариант на строку. Можно отправить TXT в UTF-8 до 256 КБ.\n"
+                    f"До {MAX_STAGE_PHRASES} вариантов по {MAX_PHRASE_LENGTH} символов. Повторы пропустим. "
+                    f"Посетитель увидит до {STAGE_VARIANTS} вариантов на месте {{comment}}.{clear}",
                     keyboard(*buttons),
                 )
             choices = tuple((("✓ " if str(current) == count else "") + count,

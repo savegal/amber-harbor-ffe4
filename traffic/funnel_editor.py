@@ -28,28 +28,36 @@ def default_words(stage):
     return [word for word in _BASE_WORDS if re.search(r"(?<!\w)" + re.escape(_key(word)) + r"(?!\w)", text)]
 
 
+def comment_issue(stage):
+    """An ordinary step without a comment slot does not require a list."""
+    if "{comment}" not in stage["text"]:
+        return "hidden" if stage["phrases"] else None
+    if not stage["phrases"]:
+        return "empty"
+    if any(map(default_comment, stage["phrases"])):
+        return "stock"
+    return None
+
+
+def comment_issues(cfg):
+    return {i: issue for i, stage in enumerate(cfg["stages"]) if (issue := comment_issue(stage))}
+
+
 def content_warning(cfg, *, personal=False):
-    if personal and cfg["stages"] == _BASE_STAGES:
-        return ""
-    comments, words, empty, hidden = [], [], [], []
-    for number, stage in enumerate(cfg["stages"], 1):
-        if "{comment}" in stage["text"]:
-            if not stage["phrases"]:
-                empty.append(str(number))
-            elif any(map(default_comment, stage["phrases"])):
-                comments.append(str(number))
-        elif stage["phrases"]:
-            hidden.append(str(number))
-        if default_words(stage):
-            words.append(str(number))
-    issues = [
-        f"{label} · {', '.join(numbers)}" for label, numbers in (
-            ("Замените комментарии по умолчанию", comments),
-            ("Замените слова для поиска", words),
-            ("Нет вариантов комментариев", empty),
-            ("Список не вставлен в текст", hidden),
-        ) if numbers
-    ]
+    problems = comment_issues(cfg)
+    issues = []
+    for issue, label in (
+        ("stock", "Обязательно замените комментарии по умолчанию"),
+        ("empty", "Нет вариантов комментариев"),
+        ("hidden", "Список не вставлен в текст"),
+    ):
+        numbers = [str(i + 1) for i, problem in problems.items() if problem == issue]
+        if numbers:
+            issues.append(f"{label} · {', '.join(numbers)}")
+    if not personal:
+        words = [str(i) for i, stage in enumerate(cfg["stages"], 1) if default_words(stage)]
+        if words:
+            issues.append("Проверьте слова для поиска · " + ", ".join(words))
     return "! Проверьте этапы\n" + "\n".join(issues) if issues else ""
 
 

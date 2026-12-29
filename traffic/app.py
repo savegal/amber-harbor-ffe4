@@ -10151,11 +10151,8 @@ def _platform_home(worker, has_soft, page="main"):
                 lines.append("TikTok · " + ("доступ открыт" if has_soft else "требуется доступ"))
         elif page == "guide" and funnels:
             lines = ["<b>◈ Как подключить воронку</b>", "",
-                     "1. Создай отдельного бота в @BotFather командой /newbot.",
-                     "2. Нажми «Подключить бота» и пришли токен в личный чат Proxima Hub.",
-                     "3. Нажми «Добавить ссылку», пришли адрес канала или бота и нажми «Сохранить»." if mode.own else "3. Выбери доступную ссылку в карточке.",
-                     "4. Шаблон уже готов. Проверь его в своём боте через /admin → Предпросмотр.",
-                     "5. Отправь посетителям ссылку «Для трафика» из карточки."]
+                     "Создай бота через @BotFather → /newbot. Нажми «Подключить бота» и пришли токен в личный чат Proxima Hub.",
+                     "", _funnel_ui.launch_steps(mode)]
             if mode.own:
                 lines += ["", "Свои ссылки · видны запуски, показы и прохождение этапов."]
             if mode.links:
@@ -10172,7 +10169,7 @@ def _platform_home(worker, has_soft, page="main"):
                 else:
                     lines.append("Подключи Telegram-бота. Сценарий с заданиями уже готов.")
                     if mode.own:
-                        lines.append("Для запуска достаточно одной ссылки на канал или бота.")
+                        lines.append("Добавь ссылки, замени примеры комментариев и проверь воронку с другого аккаунта.")
                 rows.append([("◈ Мои боты-воронки" if connected else "+ Подключить бота", "fb:home", "primary")])
                 if connected and (not mode.limit or len(connected) < mode.limit):
                     rows.append([("+ Подключить ещё бота", "fb:add")])

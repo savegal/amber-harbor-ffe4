@@ -25,7 +25,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from config import CFG
 from db import Offer, Setting, Worker, WorkerOfferLink, begin_sqlite_immediate, session
-from funnel_editor import content_warning
+from funnel_editor import comment_issues
 from funnel_metrics import activity, button_report, period_rows
 from funnel_models import ExtraFunnel, Funnel, FunnelBot, FunnelTemplate, worker_funnels
 from funnel_service import apply_template, default_config, load_template, remove_bot, save_template, template_payload
@@ -322,6 +322,43 @@ def _confirmation(funnel, saved, op):
     return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def launch_steps(mode, cfg=None, *, linked=False, prompt_link=False):
+    """Same launch instructions in the Hub guide and in the selected bot's card."""
+    if linked:
+        first = "✓ Ссылка добавлена. Проверь все кнопки."
+    elif mode.own and mode.links:
+        first = "Добавь свои ссылки или выбери оффер."
+    elif mode.own:
+        first = "Добавь одну или несколько ссылок."
+        if prompt_link:
+            first += " <b>Пришли сюда ссылку или @имя.</b> Каждую с новой строки."
+    else:
+        first = "Выбери оффер и ссылку в карточке бота."
+    problems = comment_issues(cfg) if cfg is not None else {}
+    if cfg is None or problems:
+        third = "❗ <b>Обязательно задай свои варианты комментариев для каждого этапа.</b>"
+        if cfg is None or "stock" in problems.values():
+            third += " Замени все примеры по умолчанию."
+        if "hidden" in problems.values():
+            third += " Вставь списки в тексты заданий."
+        if problems:
+            third += "\nОсталось настроить этапы · " + ", ".join(str(i + 1) for i in problems)
+    elif any("{comment}" in stage["text"] for stage in cfg["stages"]):
+        third = "✓ Свои комментарии заданы. Проверь подстановку на каждом этапе."
+    else:
+        third = "В этом шаблоне нет заданий с подстановкой комментариев."
+    return (
+        "<b>Перед запуском</b>\n\n"
+        f"1. {first}\n\n"
+        "2. Проверь весь шаблон в «Предпросмотре». Если он не подходит, "
+        "отредактируй его или собери свой в настройках подключённого бота.\n\n"
+        f"3. {third}\n\n"
+        "4. <b>Пройди всю воронку с другого аккаунта Telegram</b>, который ещё не запускал бота. "
+        "Проверь ссылки, задания и финал.\n\n"
+        "<b>Запускай трафик только после успешной проверки.</b>"
+    )
+
+
 def _scenario(cfg):
     stages = cfg["stages"]
     label = "Комментарии" if stages == default_config()["stages"] else "Свои настройки"
@@ -608,16 +645,9 @@ def worker_card(tg_id, action, *, connection=None):
                 text += f"\nДополнительных кнопок · {len(extras)}"
         elif personal:
             text += "\nСвоя ссылка отключена владельцем. Выберите оффер."
-        elif not mode.links and mode.own:
-            if identity.status not in {"invalid", "conflict"}:
-                text += ("\nОсталось добавить ссылку на канал или бота." if identity.status == "online"
-                         else "\nСсылку на канал или бота можно добавить уже сейчас.")
-                if connection and connection.prompt_link:
-                    text += "\n\n<b>Пришли сюда ссылку или @имя.</b> Можно несколько, каждую с новой строки."
         elif mode.own and mode.links and not offer and not funnel.auto:
-            text += ("\n\n<b>Добавь свою ссылку или выбери оффер.</b>\n"
-                     "Своя ссылка · запуски, показы и прохождение заданий.\n"
-                     "Ссылка оффера · дополнительно учитываются заявки или подписчики.")
+            text += ("\nСвоя ссылка · запуски, показы и прохождение заданий."
+                     "\nСсылка оффера · дополнительно учитываются заявки или подписчики.")
         elif offer and link:
             model = "подписчики" if offer.billing_basis == "subscriber" else "заявки"
             text += f"\nОффер · <b>{escape(offer.title)}</b> · {model}\nСсылка оффера · <code>{escape(link.invite_link)}</code>"
@@ -641,19 +671,26 @@ def worker_card(tg_id, action, *, connection=None):
         if mode.links and not personal:
             text += f"\nАвтозамена · {'включена' if funnel.auto else 'выключена'}"
         buttons_rows = []
-        if (link or personal and mode.own) and identity.status == "online" and not funnel.paused and funnel.enabled:
+        linked = bool(link or personal and mode.own)
+        pending = comment_issues(cfg)
+        if identity.status not in {"invalid", "conflict"}:
+            text += "\n\n" + launch_steps(mode, cfg, linked=linked, prompt_link=bool(connection and connection.prompt_link))
+        if linked and identity.status == "online" and not funnel.paused and funnel.enabled:
             public_url = f"https://t.me/{identity.username}"
-            text += f"\n\nДля трафика · <code>{escape(public_url)}</code>"
-        warning = content_warning(cfg, personal=own_stats)
-        if warning:
-            text += f"\n\n{escape(warning)}\nОткройте /admin в своём боте → «Комментарии и слова»."
+            label = "Для проверки" if pending else "Для трафика после проверки"
+            text += f"\n\n{label} · <code>{escape(public_url)}</code>"
         if mode.own:
             buttons_rows.append((("⧉ Мои ссылки" if personal else "＋ Добавить ссылку", "fb:own",
                                   "primary" if not link and not personal else None),))
         if cfg["stages"] == [{"text": "Ознакомься с материалами и нажми «Готово».", "photos": 0, "phrases": []}]:
             buttons_rows.append((("↻ Включить «Комментарии» · 3 этапа", "fb:tpl:base"),))
-        buttons_rows.append((("◈ Шаблон", "fb:tpl"),) + (
-            (("⚙ Настройки", f"https://t.me/{identity.username}?start=admin"),) if identity.status != "invalid" else ()))
+        if identity.status != "invalid":
+            bot_url = f"https://t.me/{identity.username}?start=admin"
+            buttons_rows.append((("▶ Предпросмотр", bot_url + "_preview"), ("⚙ Настройки", bot_url)))
+            if pending or any("{comment}" in stage["text"] for stage in cfg["stages"]):
+                label = "❗ Настроить комментарии" if pending else "✓ Мои комментарии"
+                buttons_rows.append(((label, bot_url + "_comments"),))
+        buttons_rows.append((("◈ Шаблон", "fb:tpl"),))
         if offer and not link and mode.offers:
             buttons_rows.append((("⧉ Мои ссылки оффера", f"offer_links:{offer.id}"),))
         if mode.links:
