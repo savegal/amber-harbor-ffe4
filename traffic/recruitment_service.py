@@ -29,6 +29,7 @@ from autoresponder_service import (
 from config import CFG
 from db import Worker, session
 from group_stopwords import Matcher, normalize
+from queue_polling import due, signal_due_queues, wait_for_work
 from recruitment_answers import effective_keys, experience_answer
 from recruitment_models import (
     STOP_WORDS, RecruitmentChat, RecruitmentConnection, RecruitmentInbox,
@@ -1248,11 +1249,11 @@ class RecruitmentAutomation:
             await run_ingress_db(AUTOMATION.repo.capture, message, update_id, edited)
             await run_db(self.repo.complete_inbox, event_id)
 
-    async def _inbox_worker(self, bot, actor, *, lookup=False):
+    async def _inbox_worker(self, bot, actor, wake, *, lookup=False):
         while True:
             event_id = await run_db(self.repo.claim_inbox, actor, lookup=lookup)
             if event_id is None:
-                await asyncio.sleep(0.25)
+                await wait_for_work(wake)
                 continue
             try:
                 await self._process_inbox(bot, actor, event_id)
@@ -1329,21 +1330,21 @@ class RecruitmentAutomation:
             else:
                 await run_db(self.repo.finish_send, request, "unknown")
 
-    async def _reply_worker(self, bot, actor):
+    async def _reply_worker(self, bot, actor, wake):
         while True:
             await self.reply_pacer.wait()
             request = await run_db(self.repo.begin_send, actor)
             if request:
                 await self._send(bot, request)
             elif request is None:
-                await asyncio.sleep(0.25)
+                await wait_for_work(wake)
 
-    async def _notice_worker(self, bot, actor):
+    async def _notice_worker(self, bot, actor, wake):
         while True:
             await self.notice_pacer.wait()
             notice = await run_db(self.repo.claim_notice, actor)
             if not notice:
-                await asyncio.sleep(0.5)
+                await wait_for_work(wake)
                 continue
             key, chat_id, text = notice
             try:
@@ -1369,11 +1370,21 @@ class RecruitmentAutomation:
         from recruitment_funnel import run_followups
 
         await run_db(self.repo.recover, actor)
+        inbox, replies, notices = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        checks = {
+            inbox: due(RecruitmentInbox, RecruitmentInbox.owner_id == actor,
+                       RecruitmentInbox.status == "queued"),
+            replies: due(RecruitmentChat, RecruitmentChat.owner_id == actor,
+                         RecruitmentChat.status.in_(PENDING), at=RecruitmentChat.due_at),
+            notices: due(RecruitmentNotice, RecruitmentNotice.owner_id == actor,
+                         RecruitmentNotice.status == "queued"),
+        }
         async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(self._inbox_worker(bot, actor))
-            tasks.create_task(self._inbox_worker(bot, actor, lookup=True))
-            tasks.create_task(self._reply_worker(bot, actor))
-            tasks.create_task(self._notice_worker(bot, actor))
+            tasks.create_task(signal_due_queues(run_db, checks, clock=now, interval=0.25))
+            tasks.create_task(self._inbox_worker(bot, actor, inbox))
+            tasks.create_task(self._inbox_worker(bot, actor, inbox, lookup=True))
+            tasks.create_task(self._reply_worker(bot, actor, replies))
+            tasks.create_task(self._notice_worker(bot, actor, notices))
             tasks.create_task(self._maintenance(actor))
             tasks.create_task(run_followups(bot, actor))
             tasks.create_task(run_approvals(bot, actor))

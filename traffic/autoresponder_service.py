@@ -35,6 +35,7 @@ from sqlalchemy.orm import aliased
 from config import CFG
 from admin_audit import add_admin_audit_tx
 from db import Offer, Setting, Worker, WorkerOfferLink, session
+from queue_polling import due, signal_due_queues, wait_for_work
 from teamlead_access import is_owner
 from autoresponder_models import (
     ReplyAccount,
@@ -2398,7 +2399,7 @@ class Automation:
         else:
             await run_db(self.repo.notice_result, row["id"], "sent")
 
-    async def worker(self, bot, queues, *, urgent=None):
+    async def worker(self, bot, queues, wake, *, urgent=None):
         while True:
             worked = False
             for model, processor in queues:
@@ -2427,7 +2428,7 @@ class Automation:
                                 self.repo.notice_result, row["id"], "queued", 30
                             )
             if not worked:
-                await asyncio.sleep(0.5)
+                await wait_for_work(wake)
 
     async def run(self, bot):
         await run_db(self.repo.recover)
@@ -2439,18 +2440,28 @@ class Automation:
 
         business_queues = ((ReplyInbox, self.process_inbox), (ReplyJob, self.process_job))
         notice_queue = ((ReplyNotice, self.process_notice),)
+        business, urgent, regular = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        checks = {
+            business: or_(due(ReplyInbox, ReplyInbox.status == "queued"),
+                          due(ReplyJob, ReplyJob.status == "queued")),
+            urgent: due(ReplyNotice, ReplyNotice.status == "queued_urgent"),
+            regular: due(ReplyNotice, ReplyNotice.status == "queued"),
+        }
         tasks = [
-            asyncio.create_task(self.worker(bot, business_queues), name=f"autoresponder_worker_{i}")
+            asyncio.create_task(self.worker(bot, business_queues, business), name=f"autoresponder_worker_{i}")
             for i in range(4)
         ]
+        tasks.append(asyncio.create_task(
+            signal_due_queues(run_db, checks, clock=now, interval=0.5), name="autoresponder_queue_poll"
+        ))
         tasks.extend(
             asyncio.create_task(
-                self.worker(bot, notice_queue, urgent=True), name=f"autoresponder_urgent_notice_{i}"
+                self.worker(bot, notice_queue, urgent, urgent=True), name=f"autoresponder_urgent_notice_{i}"
             )
             for i in range(2)
         )
         tasks.append(asyncio.create_task(
-            self.worker(bot, notice_queue, urgent=False), name="autoresponder_notice"
+            self.worker(bot, notice_queue, regular, urgent=False), name="autoresponder_notice"
         ))
         tasks.append(asyncio.create_task(maintenance(), name="autoresponder_cleanup"))
         from autoresponder_admin import ADMIN_ENGINE, AdminEngine

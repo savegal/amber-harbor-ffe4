@@ -7,6 +7,7 @@ Only disposable databases and a fake Telegram API. Never starts polling.
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 import os
 from pathlib import Path
 import sys
@@ -31,6 +32,7 @@ from autoresponder_models import (
 )
 from autoresponder_service import AUTOMATION, Automation, now
 from autoresponder_ui import AutomationIngressMiddleware, ReplyInput
+from queue_polling import due, signal_due_queues, wait_for_work
 
 db, app = fixture.db, fixture.app
 
@@ -307,9 +309,48 @@ async def wipe_includes_automation():
         await asyncio.gather(engine, return_exceptions=True)
 
 
+async def idle_queue_wakeup():
+    # An urgent message must wake both idle consumers, but never wake the
+    # normal lane or be claimed by the read-only poll itself.
+    stamp = now()
+    key = "polling-test"
+    with db.session() as s, s.begin():
+        s.add(ReplyNotice(id=key, chat_id=101, text="test", status="queued_urgent",
+                          available_at=stamp + timedelta(seconds=1)))
+    urgent, normal = asyncio.Event(), asyncio.Event()
+    checks = {
+        urgent: due(ReplyNotice, ReplyNotice.id == key, ReplyNotice.status == "queued_urgent"),
+        normal: due(ReplyNotice, ReplyNotice.id == key, ReplyNotice.status == "queued"),
+    }
+    first_poll = asyncio.Event()
+
+    async def read(query):
+        result = query()
+        first_poll.set()
+        return result
+
+    poller = asyncio.create_task(signal_due_queues(read, checks, clock=lambda: stamp, interval=0.01))
+    workers = [asyncio.create_task(wait_for_work(urgent)) for _ in range(2)]
+    try:
+        await asyncio.wait_for(first_poll.wait(), 2)
+        assert not any(task.done() for task in workers)
+        stamp += timedelta(seconds=2)
+        await asyncio.wait_for(asyncio.gather(*workers), 2)
+        assert not normal.is_set()
+        with db.session() as s:
+            assert s.get(ReplyNotice, key).status == "queued_urgent"
+    finally:
+        for task in [poller, *workers]:
+            task.cancel()
+        await asyncio.gather(poller, *workers, return_exceptions=True)
+        with db.session() as s, s.begin():
+            s.delete(s.get(ReplyNotice, key))
+
+
 async def run():
     failures = []
     for check in (
+        idle_queue_wakeup,
         failed_helper_lookup,
         failed_access_hook,
         failed_runtime_start,
