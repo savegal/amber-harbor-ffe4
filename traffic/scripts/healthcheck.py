@@ -2,21 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import time
-import json
 from datetime import datetime, timezone
 from pathlib import Path
-
-from sqlalchemy import text
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from config import CFG, FUNNEL_RUNTIME_HEARTBEAT_PATH
-from db import engine
-from utils import normalize_datetime_for_db
 
 
 RUNTIME_HEARTBEAT_PATH = ROOT_DIR / ".runtime" / "bot.heartbeat"
@@ -26,7 +22,10 @@ def _database_timestamp(value):
     # Untyped SQL queries return text dates on SQLite and datetime on psycopg.
     if isinstance(value, str):
         value = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return normalize_datetime_for_db(value)
+    # Naive database timestamps are UTC. Importing utils here also loads aiogram.
+    if value is not None and value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
 
 
 def runtime_heartbeat_error(
@@ -53,6 +52,12 @@ def main(*, funnel: bool = False) -> int:
         error = runtime_heartbeat_error(FUNNEL_RUNTIME_HEARTBEAT_PATH)
         print(f"unhealthy: funnel {error}" if error else "healthy: funnel runner")
         return int(error is not None)
+
+    # The funnel runner updates its file only after a successful DB heartbeat.
+    # Keep ORM startup out of its five-second Docker probe.
+    from sqlalchemy import text
+    from db import engine
+
     try:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
@@ -94,23 +99,21 @@ def main(*, funnel: bool = False) -> int:
     if quarantined_membership:
         print(f"unhealthy: {int(quarantined_membership)} membership events are quarantined")
         return 1
+    now_db = _database_timestamp(datetime.now(timezone.utc))
     oldest_membership_db = _database_timestamp(oldest_membership)
     if oldest_membership_db is not None:
-        now_db = normalize_datetime_for_db(datetime.now(timezone.utc))
         age = max((now_db - oldest_membership_db).total_seconds(), 0.0)
         if age > int(CFG.LEAD_INGEST_HEALTH_MAX_AGE_SECONDS):
             print(f"unhealthy: oldest membership event is {int(age)}s old")
             return 1
     oldest_db = _database_timestamp(oldest)
     if oldest_db is not None:
-        now_db = normalize_datetime_for_db(datetime.now(timezone.utc))
         age_seconds = max((now_db - oldest_db).total_seconds(), 0.0)
         if age_seconds > int(CFG.LEAD_INGEST_HEALTH_MAX_AGE_SECONDS):
             print(f"unhealthy: oldest application is {int(age_seconds)}s old")
             return 1
     oldest_notifier_db = _database_timestamp(oldest_notifier)
     if oldest_notifier_db is not None:
-        now_db = normalize_datetime_for_db(datetime.now(timezone.utc))
         notifier_age_seconds = max((now_db - oldest_notifier_db).total_seconds(), 0.0)
         if notifier_age_seconds > int(CFG.LEAD_NOTIFIER_HEALTH_MAX_AGE_SECONDS):
             print(
