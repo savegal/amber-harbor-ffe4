@@ -323,20 +323,37 @@ async def check_ui():
                 assert access.auto_mode(access.load(s)) == slug
             with patch.object(app, "_schedule_admin_notification_delivery") as scheduled:
                 text, menu = await event(uid, text="/start")
+                scheduled.assert_called_once()
                 if slug == "off":
-                    scheduled.assert_called_once()
                     assert text == app.PENDING
-                else:
-                    scheduled.assert_not_called()
+                scheduled_ids = scheduled.call_args.args[0]
+            category = f"direct:worker_auto_admitted:{uid}"
             with db.session() as s:
                 worker = s.scalar(select(db.Worker).where(db.Worker.tg_id == uid))
                 assert worker and worker.is_approved == (slug != "off")
                 assert bool(worker.approved_at) == worker.is_approved
+                notices = s.scalars(select(db.AdminNotification).where(db.AdminNotification.category == category)).all()
                 if slug == "off":
+                    assert not notices
                     break
                 assert worker.soft_access == (slug == "full")
                 assert not s.scalar(select(db.AdminNotification.id).where(
                     db.AdminNotification.category.like(f"worker_approval:{uid}:%")))
+                assert {n.tg_id for n in notices} == set(app.CFG.ADMIN_IDS)
+                assert {n.id for n in notices} == set(scheduled_ids)
+                assert all(access.PRESETS[slug][0] in n.text and str(uid) in n.text for n in notices)
+                worker_id = worker.id
+            with patch.object(app.bot, "send_message", AsyncMock()) as send:
+                for notice_id in scheduled_ids:
+                    assert await app._deliver_admin_notification(notice_id)
+                    assert routes(send.await_args.kwargs["reply_markup"]) == [f"adm_w:{worker_id}"]
+                assert send.await_count == len(scheduled_ids)
+            with patch.object(app, "_schedule_admin_notification_delivery") as scheduled:
+                await event(uid, text="/start")
+                scheduled.assert_not_called()
+            with db.session() as s:
+                assert len(s.scalars(select(db.AdminNotification.id).where(
+                    db.AdminNotification.category == category)).all()) == len(scheduled_ids)
             mode = access.for_user(uid).mode
             assert mode == access.PRESETS[slug][1]
             assert ("hub:traffic" in menu) == mode.offers and ("hub:soft" in menu) == mode.soft, (text, menu)
@@ -353,12 +370,19 @@ async def check_ui():
                     assert notice and not await app._deliver_admin_notification(notice)
                     send.assert_not_called()
                 # Concurrent starts must neither grant twice nor lose a different user's grant.
-                results = await asyncio.gather(*(asyncio.to_thread(access.auto_admit, w.id, w.tg_id)
-                                                 for w in entrants * 2))
-                assert all(w.is_approved and rights.mode == mode for w, rights in results)
+                results = await asyncio.gather(*(asyncio.to_thread(
+                    access.auto_admit, w.id, w.tg_id, queue_notice=app._queue_auto_admission_notice_tx)
+                    for w in entrants * 2))
+                assert all(w.is_approved and rights.mode == mode for w, rights, _ in results)
+                assert sum(bool(ids) for _, _, ids in results) == len(entrants)
                 with db.session() as s:
                     assert access.load(s)["rev"] == revision + len(entrants)
                     assert all(access.policy(s, w.id).mode == mode for w in entrants)
+                    for w in entrants:
+                        notices = s.scalars(select(db.AdminNotification).where(
+                            db.AdminNotification.category == f"direct:worker_auto_admitted:{w.tg_id}")).all()
+                        assert {n.tg_id for n in notices} == set(app.CFG.ADMIN_IDS)
+                        assert len(notices) == len(set(app.CFG.ADMIN_IDS))
                 assert access.DENIED in (await event(uid, data="hub:traffic"))[0]
                 assert access.DENIED in (await event(uid, text="/tiktok"))[0]
             assert "fb:home" in (await event(9200, text="/start"))[1]
@@ -368,6 +392,8 @@ async def check_ui():
                     await event(refused, text="/start")
                     with db.session() as s:
                         assert not s.scalar(select(db.Worker.is_approved).where(db.Worker.tg_id == refused))
+                        assert not s.scalar(select(db.AdminNotification.id).where(
+                            db.AdminNotification.category == f"direct:worker_auto_admitted:{refused}"))
         assert access.for_user(9200).mode == access.PRESETS["funnel"][1]
         update("all", "preset", "funnel")
         print("PASS: automatic entry, first menu, manual fallback, pending, stale and blocked starts")

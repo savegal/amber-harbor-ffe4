@@ -201,26 +201,27 @@ def _assign_locked(s, worker, name, row, data):
     save(s, row, data)
 
 
-def auto_admit(worker_id, tg_id):
+def auto_admit(worker_id, tg_id, *, queue_notice=None):
     """Serialize a private start with manual approvals, blocks and owner changes."""
     with session() as s, s.begin():
         begin_sqlite_immediate(s)
         worker = s.get(Worker, worker_id, with_for_update=True)
         if not worker or worker.tg_id != tg_id or worker.is_blocked:
-            return None, None
+            return None, None, []
         if worker.is_approved:
-            return worker, policy(s, worker_id, tg_id=tg_id)
+            return worker, policy(s, worker_id, tg_id=tg_id), []
         if tg_id in CFG.ADMIN_IDS or worker.rejected_at or worker.approved_at:
-            return worker, None
+            return worker, None, []
         row = s.scalar(select(Setting).where(Setting.key == KEY).with_for_update())
         data = decode(row.value if row else None)
         name = auto_mode(data)
         if name == "off":
-            return worker, None
+            return worker, None, []
         worker.is_approved = True
         worker.approved_at = datetime.now(timezone.utc)
         _assign_locked(s, worker, name, row, data)
-        return worker, resolve(data, worker_id)
+        notification_ids = queue_notice(s, worker, name) if queue_notice else []
+        return worker, resolve(data, worker_id), notification_ids
 
 
 def notice_allowed(rights, category):

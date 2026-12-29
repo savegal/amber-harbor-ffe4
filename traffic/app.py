@@ -12366,6 +12366,26 @@ async def cb_traffic_inquiry_send(c: CallbackQuery, state: FSMContext):
     )
 
 
+def _queue_auto_admission_notice_tx(s, worker, access_name):
+    """Record the grant and its administrator notice in the same transaction."""
+    name = html.escape(worker.display_name or "Без имени")
+    username = html.escape("@" + worker.username if worker.username else "—")
+    text = (
+        "✓ <b>Новый пользователь · автовыдача доступа</b>\n\n"
+        f'◎ <a href="tg://user?id={worker.tg_id}">{name}</a>\n'
+        f"# ID: <code>{worker.tg_id}</code>\n"
+        f"□ Username: <code>{username}</code>\n\n"
+        f"Доступ выдан автоматически · <b>{_platform.PRESETS[access_name][0]}</b>"
+    )
+    markup = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="◎ Карточка траффера", callback_data=f"adm_w:{worker.id}")
+    ]])
+    return _queue_direct_admin_notice_tx(
+        s, text, category=f"direct:worker_auto_admitted:{worker.tg_id}",
+        reply_markup=markup, parse_mode="HTML",
+    )
+
+
 @dp.message(CommandStart())
 async def on_start(m: Message, state: FSMContext):
     if not m.from_user:
@@ -12409,7 +12429,11 @@ async def on_start(m: Message, state: FSMContext):
         
         if (not w.is_approved and getattr(getattr(m, "chat", None), "type", None) == "private"
                 and not getattr(m.from_user, "is_bot", False)):
-            w, granted = await asyncio.to_thread(_platform.auto_admit, w.id, m.from_user.id)
+            w, granted, notification_ids = await asyncio.to_thread(
+                _platform.auto_admit, w.id, m.from_user.id, queue_notice=_queue_auto_admission_notice_tx,
+            )
+            if notification_ids:
+                _schedule_admin_notification_delivery(notification_ids, task_name=f"worker-auto-admit-{m.from_user.id}")
             if not w:
                 return await m.answer(ACCESS_DENIED)
             if granted is not None:
