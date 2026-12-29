@@ -1617,7 +1617,7 @@ class WorkspaceApp:
         if not allowed:
             if query:await self.acknowledge(query)
             if self.cfg.hub_mode:
-                return await self.tg.send(actor, '⊘ Раздел TikTok · Proxima Soft закрыт или доступ к боту ограничен. Обратись к администратору.')
+                return await self.tg.send(actor, 'Пока недоступно.')
             return await self.admission.status(actor)
         if self.cfg.hub_mode:
             selected_ws = self.registry.selected(actor, self.cfg.owner_id)

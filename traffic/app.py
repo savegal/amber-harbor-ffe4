@@ -1036,6 +1036,12 @@ class _CaptureRawUpdateMiddleware(_BaseMiddleware):
     async def __call__(self, handler, event, data):
         if isinstance(event, types.Update) and isinstance(data, dict):
             data["hub_update"] = event
+            if query := event.callback_query:
+                # The platform middleware must run before any private action.
+                # Inline/channel callbacks are not a supported Hub entry point.
+                if query.message is None or query.message.chat.type == "channel" or (
+                        query.message.chat.type == "private" and query.message.chat.id != query.from_user.id):
+                    return await query.answer(_platform.DENIED, show_alert=True)
             chat_event = (event.message or (event.callback_query.message if event.callback_query else None)
                           or event.chat_join_request or event.chat_member or event.my_chat_member or event.edited_message)
             if chat_event is not None:
@@ -1551,7 +1557,8 @@ async def _prepare_broadcast_audience(segment: str) -> dict:
             candidates = s.scalars(q).all()
         else:
             candidates = s.scalars(base_q).all()
-        candidates = [w for w in candidates if _platform.policy(s, w.id, tg_id=w.tg_id).mode.offers]
+        if segment != "all":
+            candidates = [w for w in candidates if _platform.policy(s, w.id, tg_id=w.tg_id).mode.offers]
 
     deliverable_workers = [w for w in candidates if _worker_started_current_bot(w, current_bot_username)]
     return {
@@ -7319,7 +7326,8 @@ async def _refresh_open_soft_home(tg_id: int, message_id: int, workspace: str) -
             if _HUB_HOME_REFRESH.get(tg_id) != task:
                 return
             worker = await asyncio.to_thread(_load_hub_worker, tg_id)
-            if (not _worker_can_enter(worker, "soft")
+            rights = await asyncio.to_thread(_platform.for_user, tg_id)
+            if (not rights.mode.soft or not _worker_can_enter(worker, "soft")
                     or _resolve_hub_worker_section(worker, owner_ids=CFG.ADMIN_IDS) != "soft"):
                 return
             panel = await asyncio.to_thread(get_ui_state, worker.id)
@@ -7469,8 +7477,8 @@ async def _report_hub_forward_failure(tg_id: int, update: dict, reason: str | No
             )
             if notice is not None:
                 _schedule_worker_notification_delivery([notice], task_name=f"hub-forward-failure-{notice}")
-                return
-        await bot.send_message(tg_id, text, reply_markup=_kb_soft_retry(), request_timeout=5)
+        # None can mean access was withdrawn, not merely a storage failure.
+        # Do not fall back to direct Telegram sends outside the permission gate.
     except (SQLAlchemyError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError,
             TelegramServerError, TelegramRetryAfter):
         logging.warning("Could not notify user of Soft delivery failure", exc_info=True)
@@ -9216,7 +9224,9 @@ def _queue_worker_notification_tx(
     if not worker:
         logging.warning("Cannot queue %s notification: worker %s was not found", category, worker_id)
         return None
-    if not _platform.notice_allowed(_platform.policy(s, worker.id, tg_id=worker.tg_id), category):
+    access_notice = category in {"access_approved", "access_unblocked", "access_rejected", "access_blocked"}
+    if (not access_notice and not _hub_worker_can_enter(worker, "traffic", owner_ids=CFG.ADMIN_IDS)
+            or not _platform.notice_allowed(_platform.policy(s, worker.id, tg_id=worker.tg_id), category)):
         return None
     notification = WorkerNotification(
         worker_id=int(worker.id),
@@ -9414,10 +9424,15 @@ async def _deliver_worker_notification(
                 return bool(notification and notification.status == "sent")
             category_parts = str(notification.category or "").split(":")
             category_name = str(notification.category or "")
+            recipient = s.get(Worker, notification.worker_id)
             permissions = _platform.policy(s, notification.worker_id)
             mode = permissions.mode
-            if not _platform.notice_allowed(permissions, category_name):
+            access_notice = category_name in {"access_approved", "access_unblocked", "access_rejected", "access_blocked"}
+            if (not recipient or recipient.tg_id != notification.tg_id
+                    or not access_notice and not _hub_worker_can_enter(recipient, "traffic", owner_ids=CFG.ADMIN_IDS)
+                    or not _platform.notice_allowed(permissions, category_name)):
                 notification.status = "superseded"
+                notification.next_attempt_at = None
                 s.commit()
                 return False
             if not HUB_FEATURES.lead_notifier_ui and category_parts[0] in {"lead_notifier_mode", "notifier_bot_changed"}:
@@ -9429,7 +9444,7 @@ async def _deliver_worker_notification(
                 funnel = next((item for item in worker_funnels(s, notification.worker_id)
                                if str(item.bot_id) == category_parts[1]), None)
                 identity = s.get(FunnelBot, funnel.bot_id) if funnel and funnel.bot_id else None
-                if (not identity or identity.status != "invalid"
+                if (not identity or identity.worker_id != notification.worker_id or identity.status != "invalid"
                         or (str(identity.bot_id), str(funnel.generation)) != tuple(category_parts[1:])):
                     notification.status = "superseded"
                     s.commit()
@@ -9437,11 +9452,33 @@ async def _deliver_worker_notification(
                 reply_markup = reply_markup or InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(text="↻ Заменить токен бота", callback_data=f"fb:notice:b:{identity.bot_id}", style="primary")
                 ]])
+            if category_parts[0] == "funnel_offer_changed":
+                from funnel_models import worker_funnels
+                # Old rows without a bot ID cannot be tied to a current binding.
+                funnel = next((item for item in worker_funnels(s, notification.worker_id)
+                               if len(category_parts) == 4 and item.bot_id
+                               and (str(item.bot_id), str(item.generation)) == tuple(category_parts[2:])), None)
+                identity = s.get(FunnelBot, funnel.bot_id) if funnel else None
+                assigned = s.get(WorkerOfferLink, funnel.auto_link_id) if funnel and funnel.auto_link_id else None
+                if (not identity or identity.worker_id != notification.worker_id or identity.status == "archived"
+                        or not assigned or assigned.worker_id != notification.worker_id
+                        or str(assigned.offer_id) != category_parts[1] or not funnel.auto
+                        or not funnel.enabled or funnel.paused or (funnel.config or {}).get(_platform.DESTINATION)):
+                    notification.status = "superseded"
+                    s.commit()
+                    return False
             if category_parts[0] == "funnel_link_required":
                 from funnel_models import worker_funnels
-                funnel = next((item for item in worker_funnels(s, notification.worker_id)
-                               if item.bot_id and (len(category_parts) == 1 or str(item.bot_id) == category_parts[1])), None)
-                if not funnel or funnel.route_status not in {"offer", "link"}:
+                candidates = [item for item in worker_funnels(s, notification.worker_id) if item.bot_id]
+                # Legacy unscoped notices are safe only when exactly one bot remains.
+                if len(category_parts) == 1:
+                    funnel = candidates[0] if len(candidates) == 1 else None
+                else:
+                    funnel = next((item for item in candidates if str(item.bot_id) == category_parts[1]), None)
+                identity = s.get(FunnelBot, funnel.bot_id) if funnel else None
+                if (not identity or identity.worker_id != notification.worker_id or identity.status == "archived"
+                        or not funnel.enabled or funnel.paused or funnel.route_status not in {"offer", "link"}
+                        or (funnel.config or {}).get(_platform.DESTINATION)):
                     notification.status = "superseded"
                     s.commit()
                     return False
@@ -9473,7 +9510,7 @@ async def _deliver_worker_notification(
                 ])
             if broadcast_retry:
                 worker = s.get(Worker, int(notification.worker_id))
-                broadcaster = int(category_parts[1]) if len(category_parts) == 2 and category_parts[1].isdigit() else 0
+                broadcaster = int(category_parts[1]) if len(category_parts) in {2, 3} and category_parts[1].isdigit() else 0
                 can_broadcast = broadcaster > 0 and (
                     is_owner(broadcaster) or has_permission(broadcaster, "broadcast.send")
                 )
@@ -9859,6 +9896,18 @@ async def _deliver_worker_notification(
                     s.commit()
                     return False
             raw_text = notification.text
+            parse_mode = notification.parse_mode
+            if category_parts[0] == "offer_announcement" and not mode.transitions:
+                # The transition job may have produced a combined announcement
+                # before the user lost that section. Rebuild from current offer data.
+                offer = s.get(Offer, int(category_parts[1]))
+                if not offer or not offer.is_open:
+                    notification.status = "superseded"
+                    notification.next_attempt_at = None
+                    s.commit()
+                    return False
+                raw_text = _plain_offer_announcement(recipient, offer)
+                parse_mode = "Markdown"
             if preference == "traffic_tools":
                 from hub_workspace import current_alert_text
 
@@ -9880,7 +9929,6 @@ async def _deliver_worker_notification(
                     text = "✓ Доступ к Proxima Hub открыт. Нажми «Подключить бота» на главной или отправь /start."
             if category_name != _HUB_HOME_FALLBACK_CATEGORY and mode.offers:
                 text = traffic_notice(text)
-            parse_mode = notification.parse_mode
             if (reply_markup is None or permissions != _platform.DEFAULT) and category_name in {
                 "access_approved",
                 "access_unblocked",
@@ -11028,7 +11076,9 @@ def _prepare_notifier_service_notice_sync(notice_id: int) -> dict | bool:
         worker = s.get(Worker, row.worker_id)
         if (control["enabled"] or row.policy_epoch != control["epoch"]
                 or row.bot_id != control["bot_id"] or worker is None
-                or not worker.is_approved or worker.is_blocked):
+                or not worker.is_approved or worker.is_blocked
+                or not _platform.policy(s, worker.id, tg_id=worker.tg_id).mode.offers
+                or row.chat_id != worker.tg_id):
             row.status = "superseded"
             s.commit()
             return False
@@ -11057,6 +11107,8 @@ def _prepare_traffer_notification_batch_sync(notification_id: int) -> dict | boo
         worker = s.get(Worker, worker_id)
         mode = _normalize_traffer_notification_mode(getattr(subscription, "mode", "off"))
         if (worker is None or not worker.is_approved or worker.is_blocked or mode == "off"
+                or notification.recipient_tg_id != worker.tg_id
+                or subscription.notifier_chat_id not in (None, worker.tg_id)
                 or not _platform.policy(s, worker_id).mode.offers
                 or (mode in _OWNER_NOTIFICATION_MODES and not is_owner(worker.tg_id))):
             _supersede_pending_traffer_notifications_tx(
@@ -11244,6 +11296,13 @@ async def _deliver_traffer_lead_notification(notification_id: int) -> bool:
         # Reserve immediately before the HTTP call, not before awaiting SQL:
         # variable query times must not collapse several slots into a burst.
         await runtime.wait_slot(batch["chat_id"])
+        if not _notifier_batch_allowed_now(batch, target_bot):
+            return False
+        # A final slot wait may span a mode change. Re-read the actual worker
+        # entitlement and the durable notice before sending to Telegram.
+        batch = await runtime.db(_prepare_traffer_notification_batch_sync, notification_id)
+        if isinstance(batch, bool):
+            return batch
         if not _notifier_batch_allowed_now(batch, target_bot):
             return False
         failure_kind = "retry"
@@ -11547,7 +11606,7 @@ async def _deliver_admin_notification(notification_id: int) -> bool:
             parse_mode = notification.parse_mode
             category = str(notification.category or "")
             buttons_json = notification.buttons_json
-            if category.startswith("direct:") and tg_id not in CFG.ADMIN_IDS:
+            if not is_owner(tg_id):
                 notification.status = "superseded"
                 s.commit()
                 return False
@@ -12662,6 +12721,8 @@ def _set_traffer_notifier_mode_sync(
             return None, None, "missing"
         if worker.is_blocked or not worker.is_approved:
             return worker, None, "inactive"
+        if not _platform.policy(s, worker.id, tg_id=worker.tg_id).mode.offers:
+            return worker, None, "restricted"
         subscription = s.scalar(select(TrafferNotifierSubscription).where(
             TrafferNotifierSubscription.worker_id == int(worker.id),
         ).with_for_update())
@@ -12680,7 +12741,8 @@ def _set_traffer_notifier_mode_sync(
 
 def _notifier_personal_access(worker, subscription, chat_id: int) -> bool:
     return bool(worker is not None and worker.is_approved and not worker.is_blocked
-                and subscription is not None and subscription.notifier_chat_id == int(chat_id))
+                and subscription is not None and subscription.notifier_chat_id == int(chat_id)
+                and _platform.for_user(worker.tg_id).mode.offers)
 
 
 async def _edit_notifier_panel(c: CallbackQuery, text: str, markup: InlineKeyboardMarkup):
@@ -12703,6 +12765,8 @@ def _connect_traffer_notifier_sync(
     chat_id: int,
     notifier_bot_id: int | None = None,
 ) -> tuple[Worker | None, TrafferNotifierSubscription | None, str]:
+    if int(tg_id) != int(chat_id):
+        return None, None, "restricted"
     now_utc = datetime.now(timezone.utc)
     with session() as s:
         # Serialize /start with bot replacement: a late update from the old bot
@@ -12715,6 +12779,8 @@ def _connect_traffer_notifier_sync(
             return None, None, "missing"
         if bool(worker.is_blocked) or not bool(worker.is_approved):
             return worker, None, "inactive"
+        if not _platform.policy(s, worker.id, tg_id=worker.tg_id).mode.offers:
+            return worker, None, "restricted"
         subscription = s.scalar(
             select(TrafferNotifierSubscription)
             .where(TrafferNotifierSubscription.worker_id == int(worker.id))
@@ -12768,6 +12834,8 @@ def _read_traffer_notifier_status_sync(
         worker = s.scalar(select(Worker).where(Worker.tg_id == int(tg_id)).limit(1))
         if worker is None:
             return None, None
+        if not _platform.policy(s, worker.id, tg_id=worker.tg_id).mode.offers:
+            return worker, None
         subscription = s.get(TrafferNotifierSubscription, int(worker.id))
         if subscription is not None:
             subscription.last_seen_at = datetime.now(timezone.utc)
@@ -12823,6 +12891,8 @@ async def notifier_start(m: Message):
         return await _send_notifier_message(m.chat.id,
             "× Твой профиль траффера не найден." + main_hint
         )
+    if state == "restricted":
+        return await _send_notifier_message(m.chat.id, _platform.DENIED)
     if state == "inactive" or worker is None or subscription is None:
         return await _send_notifier_message(m.chat.id,
             "⊘ Доступ к уведомлениям закрыт. Обратись к администратору основного бота."
@@ -12843,7 +12913,7 @@ async def notifier_mode_command(m: Message):
         _read_traffer_notifier_status_sync, int(m.from_user.id),
     )
     if not _notifier_personal_access(worker, subscription, int(m.chat.id)):
-        return await _send_notifier_message(m.chat.id, "Сначала нажми /start, чтобы подключить уведомления.")
+        return await _send_notifier_message(m.chat.id, _platform.DENIED if worker and not _platform.for_user(worker.tg_id).mode.offers else "Сначала нажми /start, чтобы подключить уведомления.")
     await _send_notifier_message(m.chat.id,
         _notifier_mode_text(worker, subscription),
         reply_markup=_notifier_mode_markup(subscription.mode, owner_view=is_owner(worker.tg_id)), parse_mode="HTML",
@@ -12858,7 +12928,7 @@ async def notifier_mode_callback(c: CallbackQuery):
         _read_traffer_notifier_status_sync, int(c.from_user.id),
     )
     if not _notifier_personal_access(worker, subscription, int(c.message.chat.id)):
-        return await c.answer("Сначала нажми /start, чтобы подключить уведомления.", show_alert=True)
+        return await c.answer(_platform.DENIED if worker and not _platform.for_user(worker.tg_id).mode.offers else "Сначала нажми /start, чтобы подключить уведомления.", show_alert=True)
     await c.answer()
     await _edit_notifier_panel(c, _notifier_mode_text(worker, subscription),
                                _notifier_mode_markup(subscription.mode, owner_view=is_owner(worker.tg_id)))
@@ -12879,6 +12949,7 @@ async def notifier_mode_set_callback(c: CallbackQuery):
         "changed": "Бот уведомлений обновлён. Открой актуального бота и нажми /start.",
         "missing": "Сначала зарегистрируйся в основном боте.",
         "inactive": "Доступ закрыт. Обратись к администратору основного бота.",
+        "restricted": _platform.DENIED,
         "not_connected": "Сначала нажми /start, чтобы подключить уведомления.",
         "disabled": "Уведомления отключены администратором.",
     }
@@ -12906,7 +12977,7 @@ async def notifier_status_command(m: Message):
         or bool(worker.is_blocked)
         or not bool(worker.is_approved)
     ):
-        return await _send_notifier_message(m.chat.id, "Сначала нажми /start, чтобы подключить уведомления.")
+        return await _send_notifier_message(m.chat.id, _platform.DENIED if worker and not _platform.for_user(worker.tg_id).mode.offers else "Сначала нажми /start, чтобы подключить уведомления.")
     await _send_notifier_message(m.chat.id,
         _notifier_status_text(worker, subscription),
         reply_markup=_notifier_status_markup(),
@@ -12927,7 +12998,7 @@ async def notifier_status_callback(c: CallbackQuery):
         or bool(worker.is_blocked)
         or not bool(worker.is_approved)
     ):
-        return await c.answer("Уведомления не подключены", show_alert=True)
+        return await c.answer(_platform.DENIED if worker and not _platform.for_user(worker.tg_id).mode.offers else "Уведомления не подключены", show_alert=True)
     # Acknowledge before rate-limit waiting, otherwise the callback can expire
     # during a long Telegram pause even though the status is eventually edited.
     await c.answer()
@@ -24245,6 +24316,9 @@ async def cb_pay_chat_ping(c: CallbackQuery):
             return await c.answer("× Траффер не найден", show_alert=True)
         if _teamlead_self_management_denied(c.from_user.id, worker):
             return await c.answer(_TEAMLEAD_SELF_MANAGEMENT_DENIED, show_alert=True)
+        if (not _hub_worker_can_enter(worker, "traffic", owner_ids=CFG.ADMIN_IDS)
+                or not _platform.policy(s, worker.id, tg_id=worker.tg_id).mode.offers):
+            return await c.answer("Пока недоступно: у траффера закрыт раздел выплат.", show_alert=True)
         target_tg_id = int(getattr(worker, "tg_id", 0) or 0)
 
     if target_tg_id <= 0:
@@ -26227,6 +26301,23 @@ async def adm_offer_edit_customer_price(c: CallbackQuery, state: FSMContext):
     )
 
 
+def _plain_offer_announcement(worker, offer):
+    title = _md_escape(str(offer.title or f"Оффер #{offer.id}"))
+    description = _md_escape(str(offer.description or ""))
+    rate = price_from_cents(_worker_offer_rate_cents(worker, offer))
+    unit = "подписчика" if _billing_basis_of(offer) == BILLING_SUBSCRIBER else "заявку"
+    return (
+        "→ *Новый оффер*\n\n"
+        f"▣ *{title}*\n"
+        f"₽ *{fmt_price(rate)} руб.* за {unit}\n\n"
+        "≡ *Описание:*\n"
+        f"{description if description else '—'}\n\n"
+        "→ *Как получить ссылку:*\n"
+        f"1) Открой *Офферы* → выбери *{title}*\n"
+        "2) Нажми *Ссылка* → *Получить ссылку*"
+    )
+
+
 def _prepare_offer_activation_tx(
     s,
     ofr: Offer,
@@ -26274,8 +26365,6 @@ def _prepare_offer_activation_tx(
         deliverable_workers = announcement_workers
         announcement_skipped_not_started = 0
 
-    title_md = _md_escape(ofr.title)
-    desc_md = _md_escape(ofr.description or "")
     queued_rows: list[WorkerNotification] = []
     immediate_rows: list[WorkerNotification] = []
     announcement_waiting_transition = 0
@@ -26294,11 +26383,7 @@ def _prepare_offer_activation_tx(
     for item in transition_rows:
         transitions_by_worker.setdefault(item.worker_id, []).append(item)
     for announcement_worker in deliverable_workers:
-        worker_rate = price_from_cents(
-            _worker_offer_rate_cents(announcement_worker, ofr)
-        )
         billing_basis = _billing_basis_of(ofr)
-        rate_unit = "подписчика" if billing_basis == BILLING_SUBSCRIBER else "заявку"
         channels = (transitions_by_worker.get(int(announcement_worker.id), [])
                     if _platform.policy(s, announcement_worker.id).mode.transitions else [])
         # A single-channel notice must never imply that every post was updated.
@@ -26314,16 +26399,7 @@ def _prepare_offer_activation_tx(
         )
         parse_mode: str | None = "Markdown"
         if transition is None or (open_offer_count_after > 1 and not waiting_for_transition):
-            message_text = (
-                "→ *Новый оффер*\n\n"
-                f"▣ *{title_md}*\n"
-                f"₽ *{fmt_price(worker_rate)} руб.* за {rate_unit}\n\n"
-                "≡ *Описание:*\n"
-                f"{desc_md if desc_md else '—'}\n\n"
-                "→ *Как получить ссылку:*\n"
-                f"1) Открой *Офферы* → выбери *{title_md}*\n"
-                "2) Нажми *Ссылка* → *Получить ссылку*"
-            )
+            message_text = _plain_offer_announcement(announcement_worker, ofr)
             if len(channels) > 1:
                 message_text += "\n\nВ «Переходниках» проверь, какой оффер выбран для каждого канала."
         else:
@@ -38669,7 +38745,8 @@ async def adm_broadcast(c: CallbackQuery, state: FSMContext):
     kb.adjust(1, 1, 1, 1)
     await c.message.edit_text(
         "▸ *Рассылка трафферам*\n\n"
-        "Сообщение получат только одобренные трафферы с доступом к офферам.\n"
+        "«Все одобренные» — включая пользователей только с воронками.\n"
+        "Сегменты по заявкам — только трафферы с доступом к офферам.\n"
         "Выбери аудиторию и отправь текст. Перед запуском бот покажет число получателей и попросит подтвердить рассылку.",
         reply_markup=kb.as_markup(),
         parse_mode="Markdown",
@@ -38861,6 +38938,7 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
     failed = 0
     queued_for_retry = 0
     broadcast_text = traffic_notice(text)
+    neutral_text = fit_telegram_text(text)
 
     from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
     import asyncio
@@ -38939,7 +39017,7 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
             return False
         broadcaster = int(actor.id if actor is not None else m.chat.id)
         return _queue_worker_notification(
-            worker.id, broadcast_text, category=f"broadcast_retry:{broadcaster}", parse_mode=None,
+            worker.id, neutral_text, category=f"broadcast_retry:{broadcaster}:{segment}", parse_mode=None,
         ) is not None
 
     try:
@@ -38974,11 +39052,15 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
         else None
     )
 
-    def can_receive(worker):
+    def recipient_text(worker):
         with session() as s:
             current = s.get(Worker, worker.id)
-            return (current and current.tg_id == worker.tg_id and current.is_approved and not current.is_blocked
-                    and _platform.policy(s, current.id, tg_id=current.tg_id).mode.offers)
+            if not current or current.tg_id != worker.tg_id or not current.is_approved or current.is_blocked:
+                return None
+            mode = _platform.policy(s, current.id, tg_id=current.tg_id).mode
+            if not mode.offers and segment != "all":
+                return None
+            return broadcast_text if mode.offers else neutral_text
 
     skipped_access = 0
     for idx, w in enumerate(workers, start=1):
@@ -38994,10 +39076,11 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
             break
         processed = idx
         try:
-            if not can_receive(w):
+            message_text = recipient_text(w)
+            if message_text is None:
                 skipped_access += 1
                 continue
-            await bot.send_message(w.tg_id, broadcast_text, parse_mode=None)
+            await bot.send_message(w.tg_id, message_text, parse_mode=None)
             sent += 1
             _mark_broadcast_success(w.id)
             if idx < deliverable_total:
@@ -39009,10 +39092,14 @@ async def _execute_broadcast_locked(m, text: str, segment: str, *, actor=None):
             )
             await asyncio.sleep(wait_time)
             try:
-                if not can_receive(w):
+                if delegated_actor_tg_id is not None and not has_permission(delegated_actor_tg_id, "broadcast.send"):
+                    access_revoked = True
+                    break
+                message_text = recipient_text(w)
+                if message_text is None:
                     skipped_access += 1
                     continue
-                await bot.send_message(w.tg_id, broadcast_text, parse_mode=None)
+                await bot.send_message(w.tg_id, message_text, parse_mode=None)
                 sent += 1
                 _mark_broadcast_success(w.id)
                 if idx < deliverable_total:

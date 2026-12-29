@@ -228,14 +228,26 @@ def notice_allowed(rights, category):
     """Check both the enqueue and delivery paths, including jobs from older releases."""
     mode = rights.mode
     name, _, rest = category.partition(":")
-    if name.startswith("access_"):
+    if category in {"access_approved", "access_unblocked", "access_rejected", "access_blocked"}:
         return True
+    if name == "broadcast_retry":
+        actor, _, segment = rest.partition(":")
+        # Old rows had no audience field and were created for offer workers only.
+        # Never reinterpret an old targeted message as a general broadcast.
+        return actor.isascii() and actor.isdecimal() and (
+            segment == "all" or segment in {"", "active_open", "inactive_clean"} and mode.offers)
     if name.startswith("funnel_"):
         if not mode.funnels:
             return False
-        if name in {"funnel_link_required", "funnel_offer_changed"} and not mode.links:
-            return False
-        return name != "funnel_offer_changed" or (rest.isdecimal() and rights.accepts(int(rest)))
+        if name == "funnel_invalid":
+            bot_id, _, generation = rest.partition(":")
+            return bot_id.isascii() and bot_id.isdecimal() and generation.isascii() and generation.isdecimal()
+        if name == "funnel_link_required":
+            return mode.links and (not rest or rest.isascii() and rest.isdecimal())
+        if name == "funnel_offer_changed":
+            offer_id, _, _ = rest.partition(":")
+            return mode.links and offer_id.isascii() and offer_id.isdecimal() and rights.accepts(int(offer_id))
+        return False
     if name.startswith("soft_") or name == "hub_home_fallback":
         return mode.soft
     if name.startswith("transition_"):

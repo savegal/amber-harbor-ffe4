@@ -143,9 +143,29 @@ async def check_ui():
         text, keys = await event(USER, text="⌂ Главная")
         assert "fb:home" in keys, (text, keys)
         for route in ("pa:view:all", "adm_workers", "hub:owner", "afb:home", "hb:offers", "offer_take:1", "hub:soft", "wc:r:abc", "hub:links", "ar:home",
-                      "transition:bind", "my_stats", "hub:workspace", "fb:target:1:b:777001"):
+                      "transition:bind", "my_stats", "hub:workspace", "fb:target:1:b:777001",
+                      "fb:offers:0", "fb:links:1:b:777001", "fb:use:1:b:777001", "fb:breakdown:0",
+                      "hub:notifications", "hub:n:traffic-item:1", "hub:n:soft-item:1",
+                      "hub:resume_payout", "adm_wt:1:f:0:0:n", "hub:worker-type:9101",
+                      "history_ops:notice", "transition:home", "notifier:mode"):
             text, _ = await event(USER, data=route)
             assert access.DENIED in text, (route, text)
+        # Inline or channel queries have no private-chat permission context.
+        for shape in ({"inline_message_id": "old_inline_message"}, {"message": {
+            "message_id": 1, "date": 1, "chat": {"id": -100123456, "type": "channel", "title": "Test"},
+            "text": "Old button"}}):
+            responses.clear()
+            await app.dp.feed_update(app.bot, Update.model_validate({
+                "update_id": 990001, "callback_query": {
+                    "id": "bad_context", "chat_instance": "bad_chat", "from": {
+                        "id": USER, "is_bot": False, "first_name": "Worker"},
+                    "data": "offer_take:1", **shape,
+                }}))
+            assert responses and access.DENIED in responses[-1][0]
+        stale_form = app.dp.fsm.get_context(bot=app.bot, chat_id=USER, user_id=USER)
+        await stale_form.set_state(app.LinkRequestFlow.note)
+        assert access.DENIED in (await event(USER, text="Старая форма оффера"))[0]
+        assert await stale_form.get_state() is None
         text, keys = await event(USER, data="profile")
         assert "Профиль" in text and "hub:funds" not in keys
         assert save_identity(USER, BOT, "test_external", "encrypted", 0) is None
@@ -990,6 +1010,204 @@ def check_scopes(wid, other_id, oid):
     print("PASS: limit, offers, strict link mode, private overrides and stale outbox")
 
 
+async def check_notification_boundaries():
+    """Real producers/delivery, including old records and mode changes."""
+    from aiogram.exceptions import TelegramRetryAfter
+    from aiogram.methods import SendMessage
+    from funnel_models import FunnelBot
+    from funnel_service import change_status
+    from hub_notifications import traffic_notices
+    from autoresponder_models import ReplyAccount, ReplyNotice, ReplyProfile
+    from autoresponder_service import Automation, PAIRING_CONFIRMED_TEXT
+
+    funnel_uid, earnings_uid, full_uid, blocked_uid, pending_uid, later_uid = range(9760, 9766)
+    uids = (funnel_uid, earnings_uid, full_uid, blocked_uid, pending_uid, later_uid)
+    with db.session() as s, s.begin():
+        recipients = [db.Worker(tg_id=uid, is_approved=uid != pending_uid,
+                                is_blocked=uid == blocked_uid, last_started_bot_username="notice_test_bot")
+                      for uid in uids]
+        s.add_all(recipients)
+        s.flush()
+        ids = [row.id for row in recipients]
+        for row, slug in zip(recipients, ("funnel", "offers", "full", "funnel", "funnel", "full")):
+            access.assign_on_approval(s, row, slug)
+        fw, ew, sw, bw, pw, lw = ids
+        offer = db.Offer(title="Test notification project", description="Test announcement",
+                         channel_id=-1009760750, is_open=True, start_at=datetime.now(timezone.utc))
+        s.add(offer)
+        s.flush()
+        oid = offer.id
+        # Direct producer and durable queue must not target a funnel-only worker.
+        activation = app._prepare_offer_activation_tx(s, offer, "notice_test_bot")
+        audience_ids = set(s.scalars(select(db.WorkerNotification.worker_id).where(
+            db.WorkerNotification.id.in_(activation["notification_ids"]))))
+        assert fw not in audience_ids and bw not in audience_ids and pw not in audience_ids
+        assert ew in audience_ids and sw in audience_ids and lw in audience_ids
+        excluded = (
+            f"offer_announcement:{oid}", f"offer_stopped:{oid}", f"offer_payment_state:{oid}",
+            "payment_paid:1", "lead_limit_changed:1", "link_limit_changed:1", "invite_link_revoked:1",
+            "daily:2026-12-29", "traffic_tools_status", "soft_delivery_failed:1", "hub_home_fallback",
+            "soft_access:1:0", "transition_ready:1:1", "transition_access_lost:1:1",
+            "transition_select_offer:1:1", "reply_link_changed:1", "autoresponder_disabled:1",
+            "lead_notifier_mode:every", "notifier_bot_changed:1", "teamlead_access:1:1",
+            "funnel_link_required:22", f"funnel_offer_changed:{oid}:22:1",
+            "funnel_unknown:22", "access_unknown", "system", "broadcast_retry:9000",
+            "broadcast_retry:9000:inactive_clean", "broadcast_retry:9000:active_open",
+        )
+        for category in excluded:
+            assert app._queue_worker_notification_id_tx(s, fw, "MUST NOT SEND", category=category) is None, category
+        # Rows inserted directly by older processes must also be checked at delivery.
+        legacy = [db.WorkerNotification(worker_id=fw, tg_id=funnel_uid,
+                                        category=category, text="MUST NOT SEND")
+                  for category in excluded]
+        legacy += [
+            db.WorkerNotification(worker_id=bw, tg_id=blocked_uid, category="funnel_invalid:22:1", text="blocked"),
+            db.WorkerNotification(worker_id=fw, tg_id=earnings_uid, category="broadcast_retry:9000:all", text="mismatched recipient"),
+            db.WorkerNotification(worker_id=fw, tg_id=funnel_uid, category="funnel_invalid:malformed", text="invalid bot"),
+        ]
+        s.add_all(legacy)
+        stale = app._queue_worker_notification_id_tx(s, lw, "old targeted broadcast",
+                                                    category="broadcast_retry:9000:active_open", parse_mode=None)
+        fresh = app._queue_worker_notification_id_tx(s, lw, "general after downgrade",
+                                                    category="broadcast_retry:9000:all", parse_mode=None)
+        obsolete_admin = db.AdminNotification(tg_id=funnel_uid, category="worker_approval:12345:0",
+                                              text="old administrator notice")
+        s.add(obsolete_admin)
+        payment = db.Payment(worker_id=fw, usdt_trc20="test-wallet", amount_uah=100)
+        s.add(payment)
+        # The separate autoresponder queue used to recheck only ar: callbacks.
+        # Include callback-free notices, a former owner and work accounts.
+        reply_cases = [
+            (funnel_uid, None, "old autoresponder access change", False),
+            (funnel_uid, "ar:home", "old autoresponder stop", False),
+            (funnel_uid, "ara:card:1", "old owner alert", False),
+            (blocked_uid, None, "old worker notice", False),
+            (pending_uid, None, "old pending notice", False),
+            (earnings_uid, None, "current autoresponder access change", True),
+            (OWNER.id, "ara:card:1", "current owner alert", True),
+            (9760801, None, PAIRING_CONFIRMED_TEXT, True),
+            (9760802, None, PAIRING_CONFIRMED_TEXT, False),
+            (9760803, None, PAIRING_CONFIRMED_TEXT, False),
+        ]
+        s.add_all([ReplyAccount(tg_id=9760801, worker_id=ew),
+                   ReplyAccount(tg_id=9760802, worker_id=lw)])
+        s.flush()
+        s.add_all([ReplyProfile(worker_id=ew, active_account_id=9760801),
+                   ReplyProfile(worker_id=lw, active_account_id=9760802)])
+        reply_jobs = []
+        for i, (uid, callback, message, permitted) in enumerate(reply_cases):
+            row = ReplyNotice(id=f"notice-boundary-{i}", chat_id=uid, callback=callback,
+                              text=message, available_at=datetime.now(timezone.utc), status="processing")
+            s.add(row)
+            reply_jobs.append((dict(id=row.id, chat_id=uid, callback=callback, text=message), permitted))
+        s.add_all([Funnel(worker_id=fw, bot_id=9760001, config=default_config()),
+                   Funnel(worker_id=ew, bot_id=9761001, config=default_config())])
+        s.flush()
+        s.add_all([FunnelBot(bot_id=9760001, worker_id=fw, username="own_notice_bot", status="online"),
+                   FunnelBot(bot_id=9761001, worker_id=ew, username="foreign_notice_bot", status="invalid")])
+        foreign = db.WorkerNotification(worker_id=fw, tg_id=funnel_uid,
+                                        category="funnel_invalid:9761001:0", text="foreign bot")
+        wrong_generation = db.WorkerNotification(worker_id=fw, tg_id=funnel_uid,
+                                        category="funnel_invalid:9760001:1", text="old binding")
+        s.add_all([foreign, wrong_generation])
+        s.add(db.TrafferNotifierSubscription(worker_id=fw, mode="every", notifier_chat_id=funnel_uid))
+        control = app._read_notifier_control_tx(s)
+        service = db.NotifierControlNotice(worker_id=fw, chat_id=funnel_uid,
+                                           bot_id=control["bot_id"] or 0, policy_epoch=control["epoch"])
+        s.add(service)
+        raw_lead = db.TrafferLeadNotification(ingest_event_id=9760777, worker_id=fw, offer_id=oid,
+                    recipient_tg_id=funnel_uid, delivery_mode="every", offer_title="hidden",
+                    policy_epoch=control["epoch"], event_at=datetime.now(timezone.utc))
+        s.add(raw_lead)
+        s.flush()
+        raw_lead_id = raw_lead.id
+        payment_id = payment.id
+        legacy_ids = [row.id for row in legacy] + [foreign.id, wrong_generation.id]
+        old_admin_id, service_id = obsolete_admin.id, service.id
+        access.assign_on_approval(s, recipients[-1], "funnel")
+    assert change_status(9760001, 0, "invalid")
+    with db.session() as s:
+        own = s.scalar(select(db.WorkerNotification.id).where(
+            db.WorkerNotification.worker_id == fw,
+            db.WorkerNotification.category == "funnel_invalid:9760001:0"))
+    assert own
+    assert not traffic_notices(funnel_uid)
+    assert app._connect_traffer_notifier_sync(funnel_uid, funnel_uid)[2] == "restricted"
+    assert app._set_traffer_notifier_mode_sync(funnel_uid, funnel_uid, control["bot_id"] or 0, "every")[2] == "restricted"
+    assert app._read_traffer_notifier_status_sync(funnel_uid)[1] is None
+    with patch.object(app, "_read_notifier_control_tx", return_value={**control, "enabled": False}):
+        assert app._prepare_notifier_service_notice_sync(service_id) is False
+    with patch.object(app, "_read_notifier_control_tx", return_value={**control, "enabled": True}):
+        assert app._prepare_traffer_notification_batch_sync(raw_lead_id) is False
+    with patch.object(app.bot, "send_message", AsyncMock()) as send:
+        for notice_id in [*legacy_ids, stale]:
+            assert not await app._deliver_worker_notification(notice_id), notice_id
+        assert not await app._deliver_admin_notification(old_admin_id)
+        await app._report_hub_forward_failure(funnel_uid, {"update_id": 90909}, "http_403")
+        callback = SimpleNamespace(from_user=OWNER, data=f"pay_chat_ping:{payment_id}", answer=AsyncMock())
+        await app.cb_pay_chat_ping(callback)
+        assert "закрыт раздел выплат" in callback.answer.await_args.args[0]
+        send.assert_not_called()
+        assert await app._deliver_worker_notification(own)
+        assert send.await_args.args[0] == funnel_uid
+        assert "own_notice_bot" in send.await_args.args[1]
+        assert "Офферы и статистика" not in send.await_args.args[1]
+        assert await app._deliver_worker_notification(fresh)
+        assert send.await_args.args == (later_uid, "general after downgrade")
+    with db.session() as s:
+        assert s.get(db.WorkerNotification, stale).status == "superseded"
+        assert s.get(db.AdminNotification, old_admin_id).status == "superseded"
+        assert s.get(db.NotifierControlNotice, service_id).status == "superseded"
+        assert s.get(db.TrafferLeadNotification, raw_lead_id).status == "superseded"
+
+    automation = Automation()
+    automation.notice_pacer.wait = AsyncMock()
+    reply_bot = SimpleNamespace(send_message=AsyncMock())
+    for row, permitted in reply_jobs:
+        reply_bot.send_message.reset_mock()
+        await automation.process_notice(reply_bot, row)
+        assert reply_bot.send_message.await_count == int(permitted), row
+        with db.session() as s:
+            assert s.get(ReplyNotice, row["id"]).status == ("sent" if permitted else "cancelled")
+
+    # Audience plus actual broadcast, including a network retry for a funnel-only
+    # recipient. Offer segment must continue to exclude the funnel-only audience.
+    with (patch.object(app, "_get_bot_username", AsyncMock(return_value="notice_test_bot")),
+          patch.object(app, "_bootstrap_current_bot_start_marks", AsyncMock())):
+        general = await app._prepare_broadcast_audience("all")
+        targeted = await app._prepare_broadcast_audience("inactive_clean")
+        general_ids = {row.tg_id for row in general["deliverable_workers"]}
+        targeted_ids = {row.tg_id for row in targeted["deliverable_workers"]}
+        assert {funnel_uid, earnings_uid, full_uid, later_uid} <= general_ids
+        assert not {blocked_uid, pending_uid} & general_ids
+        assert {earnings_uid, full_uid} <= targeted_ids
+        assert not {funnel_uid, later_uid} & targeted_ids
+        calls = []
+
+        async def send_message(chat_id, text, **kwargs):
+            calls.append((chat_id, text))
+            if chat_id == funnel_uid and sum(uid == funnel_uid for uid, _ in calls) <= 2:
+                raise TelegramRetryAfter(method=SendMessage(chat_id=chat_id, text=text), message="test rate limit", retry_after=1)
+            return SimpleNamespace(message_id=123)
+
+        with patch.object(app, "bot", SimpleNamespace(send_message=AsyncMock(side_effect=send_message),
+                                                       edit_message_text=AsyncMock())):
+            await app._execute_broadcast_locked(SimpleNamespace(chat=SimpleNamespace(id=OWNER.id)),
+                                                "General admin announcement", "all")
+            with db.session() as s:
+                retry = s.scalar(select(db.WorkerNotification.id).where(
+                    db.WorkerNotification.worker_id == fw,
+                    db.WorkerNotification.category == f"broadcast_retry:{OWNER.id}:all",
+                    db.WorkerNotification.status == "pending"))
+            assert retry
+            assert await app._deliver_worker_notification(retry)
+        assert (funnel_uid, "General admin announcement") in calls
+        assert (later_uid, "General admin announcement") in calls
+        assert (earnings_uid, app.traffic_notice("General admin announcement")) in calls
+        assert not any(uid in {blocked_uid, pending_uid} for uid, _ in calls)
+    print("PASS: offer notification exclusion, stale access, separate notifier, autoresponder, payout ping, general broadcast and retry")
+
+
 if __name__ == "__main__":
     try:
         if os.name == "nt" and db.engine.dialect.name == "postgresql":
@@ -1002,6 +1220,7 @@ if __name__ == "__main__":
         check_broadcast()
         check_scopes(worker, other, offer)
         check_link_retries()
+        asyncio.run(check_notification_boundaries())
     finally:
         db.engine.dispose()
         scratch.cleanup()

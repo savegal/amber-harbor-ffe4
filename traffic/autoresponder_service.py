@@ -61,6 +61,7 @@ ACCESS_DENIED_TEXT = (
     "Администратор запретил вам пользоваться автоответчиком. "
     "Автоответ остановлен. Включить его можно будет только после разрешения администратора."
 )
+PAIRING_CONFIRMED_TEXT = "✓ Рабочий аккаунт привязан. Настраивайте автоответчик из основного профиля траффера."
 AUTORESPONDER_TRAFFERS_SETTING_KEY = "autoresponder_traffers_enabled"
 GLOBAL_DISABLED_TEXT = "Автоответчик отключён администратором."
 HELPER_GLOBAL_DISABLED_TEXT = (
@@ -1221,7 +1222,7 @@ class Repository:
             _notice(
                 s,
                 a.tg_id,
-                "✓ Рабочий аккаунт привязан. Настраивайте автоответчик из основного профиля траффера.",
+                PAIRING_CONFIRMED_TEXT,
             )
 
     def connection_state(self, connection_id):
@@ -2048,11 +2049,31 @@ class Repository:
                 now() + timedelta(seconds=max(1, retry_after)),
             )
 
-    def notice_allowed(self, tg_id):
+    def notice_allowed(self, tg_id, callback=None, text=None):
+        # All queued notices must be reauthorised, including messages without
+        # keyboards (access-change notifications and pairing confirmations).
+        if callback and not callback.startswith("ar:"):
+            return is_owner(tg_id)
+        if is_owner(tg_id):
+            return True
         with session() as s:
-            worker_id = s.scalar(select(Worker.id).where(Worker.tg_id == tg_id))
-            return (traffer_autoresponder_feature_enabled_tx(s, tg_id)
-                    and (worker_id is None or not _access_denied(s, worker_id)))
+            worker = s.scalar(select(Worker).where(Worker.tg_id == tg_id))
+            if worker and (not allowed(worker)
+                           or not traffer_autoresponder_feature_enabled_tx(s, tg_id)):
+                return False
+            if not callback and text == PAIRING_CONFIRMED_TEXT:
+                # A work account need not have its own Proxima membership.
+                # Only its current, eligible primary account can authorise it.
+                account = s.get(ReplyAccount, tg_id)
+                primary = s.get(Worker, account.worker_id) if account and account.worker_id else None
+                profile = s.get(ReplyProfile, primary.id) if primary else None
+                return bool(profile and profile.active_account_id == tg_id
+                            and allowed(primary)
+                            and traffer_autoresponder_feature_enabled_tx(s, primary.tg_id)
+                            and not _access_denied(s, primary.id))
+            # A personal autoresponder ban must itself still be communicated
+            # to a worker whose platform mode includes the autoresponder.
+            return bool(worker and (not callback or not _access_denied(s, worker.id)))
 
     def recover(self):
         with session() as s, s.begin():
@@ -2346,10 +2367,8 @@ class Automation:
 
     async def process_notice(self, bot, row):
         await self.notice_pacer.wait()
-        if (
-            row["callback"]
-            and row["callback"].startswith("ar:")
-            and not await run_db(self.repo.notice_allowed, row["chat_id"])
+        if not await run_db(
+            self.repo.notice_allowed, row["chat_id"], row["callback"], row["text"]
         ):
             await run_db(self.repo.notice_result, row["id"], "cancelled")
             return

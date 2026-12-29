@@ -466,7 +466,7 @@ def _check_funnel_route(s, worker, funnel, allocations):
             funnel.manual_link_id = None
         if previous_link and previous_link.offer_id != offer.id:
             s.add(WorkerNotification(
-                worker_id=worker.id, tg_id=worker.tg_id, category=f"funnel_offer_changed:{offer.id}",
+                worker_id=worker.id, tg_id=worker.tg_id, category=f"funnel_offer_changed:{offer.id}:{identity.bot_id}:{funnel.generation}",
                 text=f"Ссылка воронки @{identity.username} обновлена. Текущий оффер: {offer.title}",
             ))
     if funnel.restored_link_id:
