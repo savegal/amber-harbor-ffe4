@@ -1,0 +1,13 @@
+**
+!soft/
+soft/**
+!soft/requirements.txt
+!soft/proxima_bot/
+soft/proxima_bot/**
+!soft/proxima_bot/**/*.py
+!soft/docs/
+soft/docs/**
+!soft/docs/tokora-openapi.json
+!traffic/
+traffic/**
+!traffic/owner_alerts.py

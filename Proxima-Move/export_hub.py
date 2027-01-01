@@ -128,7 +128,8 @@ def main():
             ready.mkdir(mode=0o700)
             archive = ready / 'hub.zip'
             with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=4) as z:
-                for name in ('compose.yaml', 'soft/Dockerfile', 'soft/.dockerignore', 'soft/requirements.txt',
+                for name in ('compose.yaml', 'soft/Dockerfile', 'soft/.dockerignore',
+                             'soft/Dockerfile.hub', 'soft/Dockerfile.hub.dockerignore', 'soft/requirements.txt',
                              'soft/docs/tokora-openapi.json', 'traffic/Dockerfile','traffic/.dockerignore',
                              'traffic/requirements.txt'):
                     z.write(ROOT / name, 'app/' + name)

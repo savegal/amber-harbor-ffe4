@@ -46,7 +46,7 @@ def test_hub_mode_blocks_entry_and_migrate_members_and_enforces_fail_closed(tmp_
 
             # Unauthenticated / missing _hub_access fails closed
             await app.handle_chat_update(message(1, MEMBER, '/start'))
-            assert 'закрыт' in _sent_to(transport, MEMBER)[-1]['text'].lower()
+            assert _sent_to(transport, MEMBER)[-1]['text'] == 'Пока недоступно.'
             assert app.db.conn.execute('SELECT COUNT(*) FROM bot_admissions').fetchone()[0] == 0
 
             # entry: callbacks are blocked even if called directly
@@ -68,7 +68,7 @@ def test_hub_mode_blocks_entry_and_migrate_members_and_enforces_fail_closed(tmp_
                 upd = message(idx, MEMBER, '/start')
                 upd['_hub_access'] = claim
                 await app.handle_chat_update(upd)
-                assert 'закрыт' in _sent_to(transport, MEMBER)[-1]['text'].lower()
+                assert _sent_to(transport, MEMBER)[-1]['text'] == 'Пока недоступно.'
 
             # Valid Hub entitlement opens Soft home cleanly without bot_admissions rows
             transport.calls.clear()
@@ -84,10 +84,10 @@ def test_hub_mode_blocks_entry_and_migrate_members_and_enforces_fail_closed(tmp_
             sent = _sent_to(transport, MEMBER)
             assert sent, 'expected Soft home screen to render'
             rendered = str(sent[-1].get('html') or sent[-1].get('text') or '')
-            assert 'закрыт' not in rendered.lower()
+            assert 'Пока недоступно.' not in rendered
             fresh_access = False
             await app.handle_chat_update(ok_upd)
-            assert 'закрыт' in _sent_to(transport, MEMBER)[-1]['text'].lower()
+            assert _sent_to(transport, MEMBER)[-1]['text'] == 'Пока недоступно.'
             assert app.db.conn.execute('SELECT COUNT(*) FROM bot_admissions').fetchone()[0] == 0
         finally:
             await app.close()

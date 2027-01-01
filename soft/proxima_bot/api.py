@@ -591,6 +591,7 @@ class TelegramError(Exception):
 
 
 class Telegram:
+    diagnostics = None
     member_privacy_owner:int|None=None
 
     def __init__(self, session:aiohttp.ClientSession,token:str):
@@ -656,6 +657,8 @@ class Telegram:
                 if not raw.get('ok'):
                     raise TelegramError(int(raw.get('error_code',response.status)),str(raw.get('description','')),
                                         int((raw.get('parameters') or {}).get('retry_after',0)))
+                if self.diagnostics:
+                    self.diagnostics.responded(method, data.get("chat_id"), data.get("callback_query_id"))
                 return raw.get('result')
         except (aiohttp.ClientError, asyncio.TimeoutError):
             exc = TelegramError(503, 'Telegram connection unavailable')

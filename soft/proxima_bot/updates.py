@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 
 from .api import TelegramError, defer_chat_response
 from .flash import FLASH_TOKEN
@@ -301,7 +301,11 @@ class UpdateInbox:
                 defer = (lambda method, payload, exc: outbox.defer_response(uid, update_id, method, payload, exc)) if outbox else None
                 token = defer_chat_response.set(defer)
                 try:
-                    await self.app.handle_chat_update(update)
+                    query = update.get("callback_query") or {}
+                    diagnostics = getattr(getattr(self.app, "tg", None), "diagnostics", None)
+                    guard = diagnostics.watch(query.get("id"), uid, query.get("data"), update_id) if diagnostics else nullcontext()
+                    with guard:
+                        await self.app.handle_chat_update(update)
                 finally:
                     defer_chat_response.reset(token)
         except HubUnavailable:

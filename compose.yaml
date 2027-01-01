@@ -59,7 +59,8 @@ services:
 
   soft:
     build:
-      context: ./soft
+      context: .
+      dockerfile: soft/Dockerfile.hub
     restart: unless-stopped
     environment:
       PROXIMA_DISABLE_DOTENV: "true"

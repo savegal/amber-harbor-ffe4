@@ -1260,7 +1260,7 @@ def test_every_screen_route_and_volume_bridge_with_real_cabinet_telegram():
             press = query(U2, 123, 'create')
             await ws._handle_chat_update({**press, '_hub_access': access})
             assert db.user(U2) is None
-            assert 'закрыт' in str(tg.calls[-1][1])
+            assert tg.calls[-1][1]['text'] == 'Пока недоступно.'
             await ws._handle_chat_update({**press, '_hub_access': {**access, 'soft_access': True}})
             assert 'Подписка неактивна' in str(tg.calls[-1][1])
             summary = HubHttpServer(ws, '')._member_summary(U2)

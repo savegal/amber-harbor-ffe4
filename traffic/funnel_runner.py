@@ -4,6 +4,7 @@ import asyncio
 from collections import Counter
 from contextlib import contextmanager, suppress
 import logging
+import owner_alerts
 import signal
 
 from datetime import timedelta
@@ -348,6 +349,8 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
                     await db(record_exposure, bot_id, uid, *screen.invitation)
 
     async with create_telegram_bot(token).context() as bot:
+        if owner_alerts.active:
+            bot.session.middleware(owner_alerts.observe_request)
         configured = False
         connected = False
         while True:
@@ -374,11 +377,18 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
                         duplicates = Counter()
                         for update in items:
                             try:
-                                duplicate_album = await handle(bot, update)
+                                query = update.callback_query
+                                with owner_alerts.watch(query.id if query else None,
+                                                        query.from_user.id if query else None,
+                                                        query.data if query else None, update.update_id):
+                                    duplicate_album = await handle(bot, update)
                                 if duplicate_album:
                                     duplicates[(update.message.chat.id, duplicate_album)] += 1
-                            except (TelegramBadRequest, TelegramForbiddenError):
-                                # Deleted messages, stale callbacks and blocked chats are viewer-local.
+                            except TelegramBadRequest as exc:
+                                if update.callback_query and "message is not modified" not in str(exc).lower():
+                                    LOG.warning("[PH-%s] Funnel %s callback failed · Telegram 400",
+                                                update.update_id, bot_id, exc_info=True)
+                            except TelegramForbiddenError:
                                 continue
                         for (chat_id, _), count in duplicates.items():
                             with suppress(TelegramBadRequest, TelegramForbiddenError):
@@ -397,9 +407,11 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
                 await send_reminders(bot)
                 await deliver_broadcast(bot, bot_id, generation, db)
             except (TelegramUnauthorizedError, TelegramNotFound):
+                LOG.exception("Funnel %s authentication failed", bot_id)
                 await db(change_status, bot_id, generation, "invalid")
                 return
             except TelegramConflictError:
+                LOG.exception("Funnel %s polling conflict · Telegram 409", bot_id)
                 connected = False
                 await db(change_status, bot_id, generation, "conflict")
                 await asyncio.sleep(30)
@@ -408,7 +420,7 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                LOG.warning("Bot %s request failed (%s)", bot_id, type(exc).__name__)
+                LOG.warning("Bot %s request failed (%s)", bot_id, type(exc).__name__, exc_info=True)
                 connected = False
                 await db(change_status, bot_id, generation, "network")
                 await asyncio.sleep(5)
@@ -610,7 +622,6 @@ def wait_for_schema(timeout_seconds: int = 60, *, target_engine=None, sleep_fn=N
 
 
 def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     # A restarted container must produce a fresh heartbeat before reporting ready.
     FUNNEL_RUNTIME_HEARTBEAT_PATH.unlink(missing_ok=True)
     # Traffic owns migrations. The runner may be started concurrently by the
@@ -621,4 +632,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    owner_alerts.install("Боты-воронки", CFG.BOT_TOKEN, CFG.ADMIN_IDS)
+    try:
+        main()
+    except Exception:
+        LOG.exception("Funnel runner stopped")
+        raise
+    finally:
+        owner_alerts.shutdown()

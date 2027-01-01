@@ -594,6 +594,7 @@ class _TeamLeadPermissionMiddleware(_BaseMiddleware):
                 )
 
 import logging
+import owner_alerts
 import hashlib
 
 
@@ -981,6 +982,11 @@ async def _retry_bot_connection(make_request, bot_obj, method):
         except TelegramRetryAfter as exc:
             _live_stats.pause(exc.retry_after)
             raise
+        if method.__api_method__ == "getUpdates" and bot_obj is bot:
+            owner_alerts.ready()
+        elif result:
+            owner_alerts.responded(method.__api_method__, getattr(method, "chat_id", None),
+                                   getattr(method, "callback_query_id", None))
         if isinstance(result, Message) and result.chat.type == "private":
             _live_stats.observe(result.chat.id, result.message_id)
             view = _live_stats.visible.get(result.chat.id)
@@ -1062,10 +1068,12 @@ class _CaptureRawUpdateMiddleware(_BaseMiddleware):
                     else:
                         _PRIVATE_INGRESS_WAKE.set()
                         return None
-                async with _HUB_INGRESS_LOCKS.setdefault(chat.id, asyncio.Lock()):
-                    if chat.type == "private":
-                        return await _dispatch_with_navigation(handler, event, data, chat.id)
-                    return await handler(event, data)
+                with owner_alerts.watch(query.id if query else None, chat.id,
+                                        query.data if query else None, event.update_id):
+                    async with _HUB_INGRESS_LOCKS.setdefault(chat.id, asyncio.Lock()):
+                        if chat.type == "private":
+                            return await _dispatch_with_navigation(handler, event, data, chat.id)
+                        return await handler(event, data)
         return await handler(event, data)
 
 
@@ -7576,6 +7584,9 @@ async def _forward_hub_event_to_soft(
         else:
             ok, error = await _forward_update_to_soft(update_dict, claim, timeout_seconds=1.0)
         if ok:
+            # Soft's durable inbox now owns this callback and monitors its response.
+            if _is_callback_event(event):
+                owner_alerts.responded("answerCallbackQuery", query_id=event.id)
             if not await _acknowledge_hub_forward(row_id):
                 _queue_hub_forward(tg_id, row_id, update_dict)
         elif error not in _HUB_TERMINAL_FORWARD_ERRORS and not _is_callback_event(event):
@@ -12168,6 +12179,8 @@ async def errors_handler(event):
         if "message is not modified" in text:
             return True
         if "query is too old" in text or "query id is invalid" in text:
+            logging.warning("[PH-%s] Telegram 400 · кнопка не отвечает · срок запроса истёк",
+                            getattr(getattr(event, "update", None), "update_id", 0))
             return True
 
     update = getattr(event, "update", None)
@@ -12186,19 +12199,21 @@ async def errors_handler(event):
         safe_detail or "no exception detail",
         f"\n{stack_text}" if stack_text else "",
     )
-    try:
-        await notify_admins(
-            "! *Внутренняя ошибка бота*\n\n"
-            f"Код обращения · `{ref}`\n"
-            f"Тип · `{type(exc).__name__ if exc is not None else 'UnknownError'}`\n\n"
-            "Найти подробности можно по коду обращения в журнале приложения.",
-            parse_mode="Markdown",
-        )
-    except Exception as notify_error:
-        logging.error(
-            "[unhandled-update] Could not notify administrators: %s",
-            _diagnostic_detail(notify_error),
-        )
+    # The owner handler above already includes the PH code and trace in production.
+    if owner_alerts.active is None:
+        try:
+            await notify_admins(
+                "! *Внутренняя ошибка бота*\n\n"
+                f"Код обращения · `{ref}`\n"
+                f"Тип · `{type(exc).__name__ if exc is not None else 'UnknownError'}`\n\n"
+                "Найти подробности можно по коду обращения в журнале приложения.",
+                parse_mode="Markdown",
+            )
+        except Exception as notify_error:
+            logging.error(
+                "[unhandled-update] Could not notify administrators: %s",
+                _diagnostic_detail(notify_error),
+            )
     if update is not None:
         callback = update.callback_query
         message = callback.message if callback else update.message
@@ -42054,8 +42069,10 @@ async def _runtime_heartbeat_loop() -> None:
             raise RuntimeError(
                 "PostgreSQL runtime-lock was lost; stopping before another bot instance can overlap"
             )
-        await asyncio.to_thread(_write_runtime_heartbeat_sync)
-        await asyncio.sleep(_RUNTIME_HEARTBEAT_INTERVAL_SECONDS)
+        # Compose must not announce a healthy release while polling is in conflict.
+        if owner_alerts.polling_ready:
+            await asyncio.to_thread(_write_runtime_heartbeat_sync)
+        await asyncio.sleep(_RUNTIME_HEARTBEAT_INTERVAL_SECONDS if owner_alerts.polling_ready else 1)
 
 
 async def _verify_queued_offer_channel_before_auto_start(offer_id: int) -> bool:
@@ -52323,7 +52340,6 @@ async def _run_notifier_polling_resilient(shutdown_event: asyncio.Event) -> None
 
 if __name__ == "__main__":
     import sys
-    import traceback
 
     async def _watch_replacement_request(
         instance_guard: SingleInstanceGuard, shutdown_event: asyncio.Event
@@ -52722,6 +52738,8 @@ if __name__ == "__main__":
                 # already submitted to the dedicated pool before process exit.
                 _TRAFFER_NOTIFIER_RUNTIME.close(wait=True)
 
+    owner_alerts.install("Proxima Hub", CFG.BOT_TOKEN, CFG.ADMIN_IDS,
+                         marker=_RUNTIME_HEARTBEAT_PATH.with_name("updating"))
     instance_guard = SingleInstanceGuard(__file__)
     try:
         print("[BOOT] Starting bot bootstrap…")
@@ -52775,15 +52793,15 @@ if __name__ == "__main__":
             asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
         asyncio.run(main(instance_guard))
         print("[BOOT] Bot stopped cleanly")
-    except InstanceAlreadyRunningError as error:
-        print(f"[BOOT][FATAL] {error}")
+    except InstanceAlreadyRunningError:
+        logging.exception("[BOOT] Конфликт при запуске")
         sys.exit(1)
     except KeyboardInterrupt:
         print("[BOOT] Bot stopped by keyboard interrupt")
-    except Exception as error:
-        print("[BOOT][FATAL] Unhandled exception during startup:", error)
-        traceback.print_exc()
+    except Exception:
+        logging.exception("[BOOT] Ошибка при запуске или работе бота")
         sys.exit(1)
     finally:
         release_distributed_runtime_lock()
         instance_guard.release()
+        owner_alerts.shutdown()

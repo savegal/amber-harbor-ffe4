@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import signal
+from pathlib import Path
 import sys
 from ipaddress import IPv4Address
 from socket import AF_INET
@@ -79,6 +80,14 @@ async def main() -> None:
             stream.reconfigure(errors='replace')
     cfg=Config.from_env()
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s %(message)s')
+    if cfg.hub_mode:
+        # Local launcher runs the two packages in separate working directories.
+        shared = Path(__file__).resolve().parents[2] / "traffic"
+        if (shared / "owner_alerts.py").is_file():
+            sys.path.append(str(shared))
+        import owner_alerts
+        Telegram.diagnostics = owner_alerts
+        owner_alerts.install("Proxima Soft", cfg.telegram_token, [cfg.owner_id])
     db=ExtendedStore(cfg.database_path,timezone_name=cfg.timezone_name)
     db.owner_id=cfg.owner_id
     try:
@@ -116,3 +125,9 @@ if __name__=='__main__':
         asyncio.run(main())
     except KeyboardInterrupt:
         logging.getLogger('proxima_bot').info('Bot stopped.')
+    except Exception:
+        logging.getLogger('proxima_bot').exception('Soft stopped unexpectedly')
+        raise
+    finally:
+        if Telegram.diagnostics:
+            Telegram.diagnostics.shutdown()

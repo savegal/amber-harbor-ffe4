@@ -16,7 +16,7 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 repo() { git --git-dir="$state/repo" "$@"; }
 
 fetch_branch() {
-    repo fetch --quiet --no-tags "$origin" "refs/heads/$branch:refs/remotes/origin/deploy"
+    repo fetch --quiet --no-tags "$origin" "refs/heads/$branch:refs/remotes/origin/deploy" || return 1
     repo rev-parse --verify 'refs/remotes/origin/deploy^{commit}'
 }
 
@@ -37,6 +37,24 @@ image_overrides() {
     done
 }
 
+install_notices() {
+    local revision=$1
+    repo show "$revision:traffic/owner_alerts.py" > "$state/owner_alerts.py.new"
+    python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$state/owner_alerts.py.new"
+    mv -f -- "$state/owner_alerts.py.new" "$state/owner_alerts.py"
+    install -m 0700 -- "${BASH_SOURCE[0]}" "$installed.new"
+    mv -f -- "$installed.new" "$installed"
+}
+
+upgrade_timer() {
+    [[ -s $state/active && -x $installed ]] || fail 'Install the timer before upgrading it.'
+    local revision=${1:-}
+    [[ $revision =~ ^[0-9a-f]{40}$ ]] || fail 'Provide the full updater commit ID.'
+    repo show "$revision:deploy/auto-update.sh" | cmp -s - "${BASH_SOURCE[0]}" || fail 'Updater source mismatch.'
+    install_notices "$revision"
+    printf 'AUTO-UPDATE NOTICES READY · %s\n' "$revision"
+}
+
 install_timer() {
     local worker container revision
     [[ ! -e $state/active ]] || fail 'Auto-update is already configured. Use systemctl to manage its timer.'
@@ -53,7 +71,7 @@ install_timer() {
         docker image tag "$(docker inspect --format '{{.Image}}' "$container")" "proxima-hub-release-$worker:initial"
     done
     image_overrides initial > "$state/initial.yaml"
-    install -m 0700 -- "${BASH_SOURCE[0]}" "$installed"
+    install_notices "$revision"
     install -m 0644 /dev/stdin /etc/systemd/system/proxima-hub-update.service <<'UNIT'
 [Unit]
 Description=Update Proxima Hub from GitHub
@@ -99,7 +117,7 @@ from pathlib import Path
 app, baseline, candidate = map(Path, sys.argv[1:])
 patterns = (
     'compose.yaml', 'deploy/backup.sh', 'soft/Dockerfile', 'soft/.dockerignore',
-    'soft/requirements.txt', 'soft/docs/tokora-openapi.json', 'soft/proxima_bot/**/*.py',
+    'soft/Dockerfile.hub', 'soft/Dockerfile.hub.dockerignore', 'soft/requirements.txt', 'soft/docs/tokora-openapi.json', 'soft/proxima_bot/**/*.py',
     'traffic/Dockerfile', 'traffic/.dockerignore', 'traffic/requirements.txt',
     'traffic/*.py', 'traffic/scripts/**/*.py',
 )
@@ -162,6 +180,51 @@ PY
     return "$result"
 }
 
+# Keep Telegram credentials in the Compose pipe, away from argv, logs and shell evaluation.
+notify_update() {
+    if ! compose "$app" '' config --format json |
+        timeout 25s python3 -I "$state/owner_alerts.py" "$1" "$target" "$((SECONDS - started))" "$stage" "$2" "$journal"; then
+        printf 'Telegram update notification failed (%s)\n' "$1" >&2
+    fi
+}
+
+finish_update() {
+    local code=$?
+    trap - EXIT
+    set +e
+    if [[ $marked == yes ]]; then
+        compose "$app" '' exec -T traffic rm -f /app/.runtime/updating || printf 'Could not remove update marker.\n' >&2
+    fi
+    if (( code != 0 )); then
+        # A Git outage or a stopped service can persist across many timer ticks.
+        if [[ $announced == yes || ! -f $state/last-error ]] ||
+           (( $(date +%s) - $(stat -c %Y "$state/last-error") >= 900 )); then
+            notify_update error "$code"
+            touch "$state/last-error"
+        fi
+    elif [[ $announced == yes ]]; then
+        notify_update done 0
+        rm -f -- "$state/last-error"
+    fi
+    cat -- "$journal" >&3
+    rm -f -- "$journal"
+    exit "$code"
+}
+
+monitored_update() {
+    exec 3>&1
+    journal=$(mktemp "$state/journal.XXXXXXXX")
+    started=$SECONDS
+    stage='Проверка GitHub'
+    announced=no
+    marked=no
+    target=''
+    trap finish_update EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    run_update > "$journal" 2>&1
+}
+
 run_update() {
     [[ -s $state/active ]] || fail 'Auto-update has not been installed.'
     local currently_running current_slot latest next_slot current_source current_images next_source
@@ -175,6 +238,8 @@ run_update() {
     esac
     latest=$(fetch_branch)
     if [[ $latest == "$currently_running" ]] || [[ -f $state/failed && $(<"$state/failed") == "$latest" ]]; then return 0; fi
+    target=$latest
+    stage='Проверка ветки и сервисов'
     repo merge-base --is-ancestor "$currently_running" "$latest" || fail 'The configured branch was rewritten. Manual review required.'
     local service running
     running=$(compose "$current_source" "$current_images" ps --status running --services)
@@ -182,6 +247,10 @@ run_update() {
         grep -Fxq "$service" <<< "$running" || fail "$service is stopped. Update postponed."
     done
 
+    started=$SECONDS
+    announced=yes
+    notify_update start 0
+    stage='Подготовка и сборка'
     printf 'Preparing %s\n' "$latest"
     next_source=$state/$next_slot
     rm -rf -- "$next_source"
@@ -197,10 +266,16 @@ run_update() {
         fail 'Preflight or build failed. The running release was left in place.'
     fi
 
+    stage='Резервная копия'
+    # backup.sh also restarts the old workers. Both boots share traffic_runtime.
+    if compose "$current_source" "$current_images" exec -T traffic touch /app/.runtime/updating; then
+        marked=yes
+    fi
     if ! bash "$app/deploy/backup.sh" "$state/backups"; then
         printf '%s\n' "$latest" > "$state/failed"
         fail 'Backup failed. Check the backup directory and service status before retrying.'
     fi
+    stage='Запуск и проверка сервисов'
     if compose "$next_source" "$next_source/.release.yaml" up --detach --no-deps --no-build --pull never --wait --wait-timeout 180 "${workers[@]}"; then
         printf '%s %s\n' "$latest" "$next_slot" > "$state/active.new"
         mv -f -- "$state/active.new" "$state/active"
@@ -209,8 +284,13 @@ run_update() {
     fi
 
     printf '%s\n' "$latest" > "$state/failed"
+    stage='Запуск не удался · откат'
+    # A boot error may happen before Python installs its application logger.
+    compose "$next_source" "$next_source/.release.yaml" logs --no-color --tail 60 "${workers[@]}" 2>&1 |
+        grep -E 'ERROR|CRITICAL|FATAL|Traceback|Error:|Exception:|File ".+", line [0-9]+' | tail -24 || true
     printf 'New release failed its startup checks. Restoring the previous application images.\n' >&2
     compose "$current_source" "$current_images" up --detach --no-deps --no-build --pull never --wait --wait-timeout 180 "${workers[@]}" || fail 'Automatic application rollback failed. Check the journal and the backups.'
+    stage='Запуск не удался · предыдущая версия восстановлена'
     fail 'Previous application release restored. The failed commit was blocked.'
 }
 
@@ -220,7 +300,8 @@ exec 9> "$state/lock"
 flock -n 9 || fail 'Another installation or update is in progress.'
 case ${1:-} in
     install) install_timer ;;
-    run) run_update ;;
-    retry) rm -f -- "$state/failed"; run_update ;;
-    *) fail 'Usage: auto-update.sh install|run|retry' ;;
+    upgrade) upgrade_timer "${2:-}" ;;
+    run) monitored_update ;;
+    retry) rm -f -- "$state/failed" "$state/last-error"; monitored_update ;;
+    *) fail 'Usage: auto-update.sh install|upgrade COMMIT|run|retry' ;;
 esac
