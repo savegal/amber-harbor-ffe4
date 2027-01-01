@@ -15,6 +15,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from sqlalchemy import and_, case, cast, column, distinct, func, literal, or_, select, String, table, update
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -1092,6 +1093,30 @@ def observation_health(channel_id: int) -> dict[str, int]:
         return {"requests": request_inbox + request_archived, "joins": joins}
 
 
+def _is_scan_access_denied(exc: Exception) -> bool:
+    """Only Telegram's explicit channel-access errors are routine after closure."""
+    if isinstance(exc, TelegramForbiddenError):
+        return True
+    if not isinstance(exc, TelegramBadRequest):
+        return False
+    detail = str(exc).lower().replace("_", " ")
+    return any(marker in detail for marker in (
+        "chat not found", "bot was kicked", "bot is not a member",
+        "chat admin required", "not enough rights", "bot is not an administrator",
+        "member list is inaccessible",
+    ))
+
+
+def _channel_has_current_offer(channel_id: int) -> bool:
+    """A historical offer must never hide a failure on a reused channel."""
+    with session() as s:
+        return bool(s.scalar(select(Offer.id).where(
+            Offer.channel_id == int(channel_id),
+            or_(Offer.is_open.is_(True), Offer.auto_start_queued.is_(True),
+                Offer.owner_approval_pending.is_(True)),
+        ).limit(1)))
+
+
 async def scan_due_channels(bot, *, paused=None) -> None:
     """Bounded periodic scanner; Telegram requests never hold a DB transaction."""
     while True:
@@ -1120,7 +1145,14 @@ async def scan_due_channels(bot, *, paused=None) -> None:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logging.warning("[channel-admin] Scan %s failed: %s", channel_id, exc)
+                    if (_is_scan_access_denied(exc)
+                            and not await asyncio.to_thread(_channel_has_current_offer, channel_id)):
+                        # Owners normally remove our bot after closing an offer.
+                        # Keep the failed scan in the journal/card and keep polling
+                        # for restored access, without sending a diagnostic alert.
+                        logging.info("[channel-admin] Historical channel %s unavailable: %s", channel_id, exc)
+                    else:
+                        logging.warning("[channel-admin] Scan %s failed: %s", channel_id, exc)
                     await asyncio.to_thread(scan_result, channel_id, None, error=str(exc))
                 await asyncio.sleep(0.2)
         except asyncio.CancelledError:
