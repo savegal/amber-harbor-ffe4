@@ -12,7 +12,7 @@ import math
 from statistics import median
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import BigInteger, case, cast, delete, distinct, func, or_, select, update
+from sqlalchemy import BigInteger, and_, case, cast, delete, distinct, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from channel_admin_service import (
@@ -22,7 +22,7 @@ from config import CFG
 from db import (
     AdminNotification, ChannelAdminAnalyticsConfig, ChannelAdminBotAccess, ChannelAdminChannel,
     ChannelAdminPerson, ChannelAdminRequestWave, ChannelAdminWaveEpisode, ChannelTrafficEvent,
-    Offer, Setting, WorkerOfferLink, begin_sqlite_immediate, run_with_db_lock_retry, session,
+    Offer, Setting, Worker, WorkerOfferLink, begin_sqlite_immediate, run_with_db_lock_retry, session,
 )
 
 
@@ -44,9 +44,9 @@ BATCH_SIZE = 16
 CATEGORY_PREFIX = "channel_admin_wave:"
 SETTING_KEY = "channel_admin_request_waves"
 SCAN_GATE = asyncio.Lock()
-DEFAULT_WINDOW = 60
+DEFAULT_WINDOW = 1440
 WINDOWS = {15: "15 мин", 60: "1 час", 180: "3 часа", 360: "6 часов", 1440: "24 часа"}
-TIMELINE_STRIDES = {15: 1, 60: 5, 180: 15, 360: 30, 1440: 60}
+TIMELINE_STRIDES = {15: 1, 60: 5, 180: 15, 360: 30, 1440: 30}
 OWNER_TZ = ZoneInfo("Asia/Jerusalem")
 SUSTAINED_BUCKETS = 5
 ARCHIVE_CHANNELS = 3
@@ -223,38 +223,46 @@ def _epoch(s, column):
     return func.extract("epoch", column)
 
 
-def _filter(channel_id, start: int, end: int, owners: tuple[int, ...]):
+def _filter(channel_id, start: int, end: int):
+    # Channel demand is independent of the offer's financial attribution.
     event = ChannelTrafficEvent
     return (
         event.channel_id == channel_id, event.event_kind == "request",
-        event.source_kind == "admin", event.source_id.is_not(None),
-        event.source_id.not_in(owners), event.admission != "admin_role",
-        event.worker_offer_link_id.is_(None),
+        event.admission != "admin_role",
         event.event_at >= _time(start), event.event_at < _time(end),
     )
 
 
-def _sample_query(s, channel_id: int, start: int, end: int, owners: tuple[int, ...], *, received_by=None):
+def _sample_query(s, channel_id: int, start: int, end: int, owners: tuple[int, ...], *,
+                  received_by=None, sources=True):
     event = ChannelTrafficEvent
-    known_worker_link = select(WorkerOfferLink.id).join(Offer, Offer.id == WorkerOfferLink.offer_id).where(
-        Offer.channel_id == channel_id, WorkerOfferLink.invite_link == event.invite_link,
-        WorkerOfferLink.invite_link != "",
-    ).exists()
-    # Division of integer operands truncates on SQLite. PostgreSQL's epoch
-    # is numeric, so floor explicitly before converting to an integer bucket.
     epoch = _epoch(s, event.event_at)
     quotient = epoch.op("/")(BUCKET_SECONDS)
     bucket = quotient if s.get_bind().dialect.name == "sqlite" else cast(func.floor(quotient), BigInteger)
-    stmt = select(event.user_tg_id, event.source_id, event.id, event.event_at, bucket.label("bucket")).where(
-        *_filter(channel_id, start, end, owners),
-        or_(event.link_quality != "exact", ~known_worker_link),
-    )
-    # On catch-up, include all facts already stored for the unprocessed windows.
+    stmt = select(event.user_tg_id, event.id, event.event_at, bucket.label("bucket")).where(
+        *_filter(channel_id, start, end))
+    if sources:
+        # Old observations may predate worker attribution. Only resolve
+        # unambiguous exact links, once per channel, without multiplying rows.
+        links = (select(WorkerOfferLink.invite_link, func.min(WorkerOfferLink.worker_id).label("worker_id"))
+                 .join(Offer, Offer.id == WorkerOfferLink.offer_id)
+                 .where(Offer.channel_id == channel_id, WorkerOfferLink.invite_link != "")
+                 .group_by(WorkerOfferLink.invite_link)
+                 .having(func.count(distinct(WorkerOfferLink.worker_id)) == 1).subquery())
+        worker = or_(event.source_kind == "worker", event.worker_offer_link_id.is_not(None),
+                     links.c.worker_id.is_not(None))
+        admin = and_(event.source_kind == "admin", event.source_id.is_not(None))
+        kind = case((worker, "worker"), (and_(admin, event.source_id.in_(owners)), "owner"),
+                    (admin, "admin"), else_="other")
+        actor = case((event.source_kind == "worker", event.source_id), (worker, links.c.worker_id),
+                     (admin, event.source_id))
+        stmt = stmt.outerjoin(links, and_(event.link_quality == "exact", links.c.invite_link == event.invite_link)
+            ).add_columns(kind.label("kind"), func.coalesce(actor, 0).label("source_id"))
     return stmt.where(event.received_at <= received_by) if received_by is not None else stmt
 
 
 def _counts(s, channel_id: int, start: int, end: int, owners: tuple[int, ...], *, received_by=None) -> dict[int, tuple[int, int]]:
-    observations = _sample_query(s, channel_id, start, end, owners, received_by=received_by).subquery()
+    observations = _sample_query(s, channel_id, start, end, owners, received_by=received_by, sources=False).subquery()
     rows = s.execute(select(observations.c.bucket, func.count(distinct(observations.c.user_tg_id)),
                            func.count()).group_by(observations.c.bucket))
     return {int(bucket): (int(unique), int(requests)) for bucket, unique, requests in rows}
@@ -263,23 +271,23 @@ def _counts(s, channel_id: int, start: int, end: int, owners: tuple[int, ...], *
 def _top_sources(s, channel_id: int, end: int, owners: tuple[int, ...], *, windows=2, received_by=None,
                  sustained_level: float | None = None):
     facts = _sample_query(s, channel_id, end - windows, end, owners, received_by=received_by).subquery()
-    ranked = select(facts.c.source_id, facts.c.bucket, func.count().over().label("requests"), func.row_number().over(
+    ranked = select(facts.c.kind, facts.c.source_id, facts.c.bucket, func.count().over().label("requests"), func.row_number().over(
         partition_by=facts.c.user_tg_id, order_by=(facts.c.event_at, facts.c.id),
     ).label("rank")).subquery()
     # Attribute each applicant only to their first request in the signal.
     per_bucket = [func.sum(case((ranked.c.bucket == bucket, 1), else_=0))
                   for bucket in range(end - windows, end)] if sustained_level is not None else []
-    rows = s.execute(select(ranked.c.source_id, func.count(),
+    rows = s.execute(select(ranked.c.kind, ranked.c.source_id, func.count(),
         func.sum(case((ranked.c.bucket == end - 1, 1), else_=0)),
         func.max(ranked.c.requests), *per_bucket,
-    ).where(ranked.c.rank == 1).group_by(ranked.c.source_id).order_by(
-        func.count().desc(), ranked.c.source_id,
+    ).where(ranked.c.rank == 1).group_by(ranked.c.kind, ranked.c.source_id).order_by(
+        func.count().desc(), ranked.c.kind, ranked.c.source_id,
     )).tuples().all()
     if sustained_level is not None and not _sustained_pattern(
-        [sum(counts) for counts in zip(*(row[4:] for row in rows))], sustained_level,
+        [sum(counts) for counts in zip(*(row[5:] for row in rows))], sustained_level,
     ):
         return [], 0
-    return [(actor, unique, second) for actor, unique, second, *_ in rows], rows[0][3] if rows else 0
+    return [((kind, actor), unique, second) for kind, actor, unique, second, *_ in rows], rows[0][4] if rows else 0
 
 
 def _seasonal_peak(daily: dict, bucket: int) -> tuple[float, int]:
@@ -323,7 +331,7 @@ def _wave_reference(s, channel_id: int, recent: list[int], end: int,
         wave = ChannelAdminWaveEpisode
         row = s.execute(select(wave.through_bucket, wave.finished_reason).where(
             wave.channel_id == channel_id, wave.through_bucket <= end,
-            wave.through_bucket >= end - RECENT_BUCKETS, wave.finished_reason.in_(("quiet", "settled")),
+            wave.through_bucket >= end - RECENT_BUCKETS, wave.finished_reason.in_(("quiet", "settled", "scope")),
         ).order_by(wave.started_bucket.desc()).limit(1)).one_or_none()
         if row is not None:
             rearmed = (row.through_bucket, row.finished_reason)
@@ -331,6 +339,8 @@ def _wave_reference(s, channel_id: int, recent: list[int], end: int,
         previous_end, reason = rearmed
         if previous_end > end - windows:
             return [], MIN_REFERENCE_BUCKETS
+        if reason == "scope":
+            return recent, MIN_REFERENCE_BUCKETS
         baseline = SETTLED_BUCKETS if reason == "settled" else QUIET_BUCKETS
         if previous_end <= end - windows and end - len(recent) <= previous_end - baseline:
             return recent[-(end - previous_end + baseline):], baseline
@@ -446,67 +456,224 @@ def notice_is_current_tx(s, channel_id: int, confirmed_through: int, now: dateti
     age = now.timestamp() - _time(confirmed_through).timestamp()
     if not 0 <= age < NOTICE_MAX_AGE_SECONDS:
         return False
-    wave = ChannelAdminWaveEpisode
-    open_since = s.scalar(select(func.min(Offer.start_at)).where(Offer.channel_id == channel_id, *_open_offers(now)))
+    state = s.get(ChannelAdminRequestWave, channel_id)
+    if not state or not state.channel_wide or not state.episode_id:
+        return False
+    wave = s.get(ChannelAdminWaveEpisode, state.episode_id)
+    if (not wave or wave.channel_id != channel_id or wave.finished_reason is not None
+            or wave.last_alert_bucket != confirmed_through):
+        return False
+    offer = _current_offer(s, channel_id, now)
     channel = s.get(ChannelAdminChannel, channel_id)
-    if open_since is None or channel is None:
+    if not channel or not offer or offer.channel_access_failure_reason == "invite_permission_lost":
         return False
     available = _observation_start(s, channel, None, confirmed_through - SUSTAINED_BUCKETS, now)
-    if available is None:
+    if available is None or max(available, _bucket_after(offer.open_since)) > max(
+            wave.started_bucket, confirmed_through - SUSTAINED_BUCKETS):
         return False
-    earliest = max(available, _bucket_after(open_since))
-    candidates = s.scalars(select(wave).where(
-        wave.channel_id == channel_id, wave.started_bucket >= earliest,
-        wave.started_bucket.in_([confirmed_through - size for size in (1, 2, SUSTAINED_BUCKETS)]),
-        or_(wave.finished_reason.is_(None), wave.finished_reason.in_(("quiet", "settled"))),
-    ))
-    return any(item.started_bucket + signal_windows(item) == confirmed_through for item in candidates)
+    # Discard delayed retries once the latest completed windows show a drop.
+    if state.sampled_through > confirmed_through:
+        recent = json.loads(state.recent_counts)
+        if not recent or not _still_elevated(wave, recent[-1]):
+            return False
+    return True
+
+
+# Minutes between reminders. An increase can interrupt this cooldown.
+REMINDER_MINUTES = {2: 20, 3: 14, 4: 10}
+LEVELS = {1: "Волна", 2: "Высокий темп", 3: "Сильная волна", 4: "Мощный всплеск"}
+
+
+def _typical_peak(s, channel_id: int, end: int) -> float | None:
+    wave = ChannelAdminWaveEpisode
+    peaks = s.scalars(select(wave.peak_count).where(
+        wave.channel_id == channel_id, wave.started_bucket >= end - HISTORY_DAYS * BUCKETS_PER_DAY,
+        wave.through_bucket <= end, wave.finished_reason.in_(("quiet", "settled")),
+        wave.alert_level.is_not(None),
+    ).order_by(wave.started_bucket.desc()).limit(30)).all()
+    return float(median(peaks)) if len(peaks) >= 3 else None
+
+
+def intensity(rate: float, usual: float, typical_peak: float | None) -> int:
+    """A multiple of a quiet baseline alone must not trigger an urgent alert."""
+    baseline = max(1.0, usual)
+    if rate < max(4, 2 * baseline):
+        return 1
+    strong = max(20, 1.2 * typical_peak) if typical_peak else 40
+    extreme = max(50, 2 * typical_peak) if typical_peak else 100
+    if rate >= 3 * baseline and rate >= extreme:
+        return 4
+    if rate >= strong:
+        return 3
+    return 2
+
+
+def _still_elevated(wave, latest):
+    return latest > max(wave.usual, wave.seasonal) and latest >= 0.5 * wave.last_alert_rate
+
+
+def _followup(s, wave, recent, end, now):
+    confirmed = wave.started_bucket + signal_windows(wave)
+    elapsed = (end - (wave.last_alert_bucket or confirmed)) * 2
+    if elapsed < 4 or len(recent) < 2:
+        return None
+    normal = max(wave.usual, wave.seasonal)
+    floor = max(4, 2 * normal)
+    if min(recent[-2:]) < floor:
+        return None
+    # Two confirmed windows for acceleration, five for a sustained reminder.
+    # COUNT(DISTINCT) across the full span prevents the same people reapplying
+    # in each window from triggering another alert.
+    windows = min(5, len(recent), end - wave.started_bucket)
+    event = ChannelTrafficEvent
+    four, ten = s.execute(select(
+        func.count(distinct(event.user_tg_id)).filter(event.event_at >= _time(end - 2)),
+        func.count(distinct(event.user_tg_id)),
+    ).where(*_filter(wave.channel_id, end - windows, end), event.received_at <= now)).one()
+    rate = min(four / 2, *recent[-2:])
+    level = intensity(rate, normal, wave.typical_peak)
+    if level < 2:
+        return None
+    if wave.last_alert_bucket is None:
+        return "start", level, rate
+    if level > wave.alert_level or rate >= max(wave.last_alert_rate + 3, 1.5 * wave.last_alert_rate):
+        return "growth", level, rate
+    if (windows < 5 or elapsed < REMINDER_MINUTES[level]
+            or sum(value >= floor for value in recent[-5:]) < 4
+            or rate < 0.75 * median(recent[-5:])):
+        return None
+    stable_rate = min(rate, ten / 5)
+    stable_level = intensity(stable_rate, normal, wave.typical_peak)
+    if stable_level < 2 or elapsed < REMINDER_MINUTES[stable_level]:
+        return None
+    return "steady", stable_level, stable_rate
+
+
+def _fmt(value: int) -> str:
+    return f"{int(value):,}".replace(",", " ")
+
+
+def _volume(s, channel_id, end, now, owners):
+    facts = _sample_query(s, channel_id, end - 60, end, owners, received_by=now).subquery()
+    rows = s.execute(select(facts.c.kind, func.count(),
+        func.count().filter(facts.c.bucket >= end - 5),
+        func.count().filter(facts.c.bucket.between(end - 10, end - 6)),
+    ).group_by(facts.c.kind)).all()
+    ten = sum(row[2] for row in rows)
+    previous = sum(row[3] for row in rows)
+    two_hours = sum(row[1] for row in rows)
+    split = {kind: count for kind, _, count, _ in rows}
+    return ten, previous, two_hours, split
+
+
+def split_text(split: dict) -> str:
+    labels = {"admin": "Другие админы", "worker": "Трафферы", "owner": "Владельцы", "other": "Прочие"}
+    return " · ".join(f"{label} <b>{_fmt(split.get(key, 0))}</b>" for key, label in labels.items()
+                      if key in {"admin", "worker"} or split.get(key))
+
+
+def _notice_text(s, wave, kind, level, rate, end, now, owners):
+    ten, previous, two_hours, split = _volume(s, wave.channel_id, end, now, owners)
+    if kind == "steady":
+        heading = {2: "🔔 Высокий темп держится", 3: "🔥 Сильная волна продолжается",
+                   4: "🚨 Поток всё ещё очень высокий"}[level]
+    elif level == 4:
+        heading = "🚨 Мощный всплеск заявок" if kind == "start" else "🚨 Новый скачок · поток очень высокий"
+    elif level == 3:
+        heading = "🔥 Сильная волна заявок" if kind == "start" else "🔥 Волна усилилась"
+    else:
+        heading = "📈 Волна заявок" if kind == "start" else "⚡ Заявки идут активнее"
+    lines = [f"<b>{heading}</b>", html.escape(" ".join(wave.channel_title.split())[:100]), ""]
+    ordinary = max(wave.usual, wave.seasonal)
+    pace = f"Темп · <b>{_label(rate)}</b> чел. за 2 мин · обычно {_label(ordinary)}"
+    if ordinary:
+        pace += f" · <b>×{_label(rate / ordinary)}</b>"
+    lines.append(pace)
+    if kind == "growth":
+        lines.append(f"При прошлом сигнале · {_label(wave.last_alert_rate)} чел. за 2 мин")
+    elif kind == "steady":
+        lines.append("Темп остаётся высоким последние 10 минут.")
+    if wave.typical_peak is not None:
+        lines.append(f"Типичный пик прошлых волн · {_label(wave.typical_peak)} чел. за 2 мин")
+    lines.extend(("", f"<b>Заявки за 10 мин</b> · {_fmt(previous)} → <b>{_fmt(ten)}</b>",
+                  split_text(split), f"Заявки за 2 часа · <b>{_fmt(two_hours)}</b>",
+                  f"С начала волны · <b>{_fmt(wave.requests_count)}</b> за {wave.observed_buckets * 2} мин",
+                  f"Замер на {_time(end).astimezone(OWNER_TZ):%H:%M} · Израиль"))
+    if kind == "start":
+        lines.extend(("", _start_summary(wave), "", _sources_text(wave)))
+    if not split.get("admin") and split.get("worker"):
+        hint = "Заявки идут по ссылкам команды. Проверь, какие ролики дают трафик в TikTok."
+    elif level >= 3:
+        hint = "Возможен инфоповод в TikTok. Проверь тренды сейчас, пока поток высокий."
+    else:
+        hint = "Есть повод проверить TikTok и посмотреть, какие видео сейчас набирают просмотры."
+    lines.extend(("", hint))
+    return "\n".join(lines)
+
+
+def _start_summary(wave):
+    windows = signal_windows(wave)
+    total = wave.first_count + wave.second_count
+    kind = {1: "Резкий всплеск", 2: "Быстрый рост", 5: "Устойчивый рост"}[windows]
+    parts = f" · <b>{wave.first_count}</b> → <b>{wave.second_count}</b>" if windows == 2 else ""
+    return f"{kind} · <b>{total}</b> уникальных за {windows * 2} мин{parts}"
+
+
+def _sources_text(wave):
+    lines = ["<b>Источники на старте</b>"]
+    top, other = json.loads(wave.sources)
+    for actor_id, label, count in top:
+        caption = html.escape(" ".join(label.split())) or f"<code>{actor_id}</code>"
+        lines.append(f"• {caption} · <b>{_fmt(count)}</b>")
+    if other:
+        lines.append(f"• Остальные · {_fmt(other)}")
+    return "\n".join(lines)
 
 
 def episode_text(wave: ChannelAdminWaveEpisode) -> str:
     windows = signal_windows(wave)
     start, end = _time(wave.started_bucket), _time(wave.started_bucket + windows)
     title = html.escape(" ".join(wave.channel_title.split())[:120])
-    lines = [
-        "📈 <b>Волна заявок от других админов</b>",
-        f"<b>{title}</b>",
-        "",
-        f"<b>{wave.first_count + wave.second_count}</b> уникальных заявителей за {windows * 2} мин",
-        f"{clock_range(start, end)} · время Израиля",
-    ]
-    if windows == 2:
-        lines.append(f"Первые 2 мин — <b>{wave.first_count}</b>, следующие 2 мин — <b>{wave.second_count}</b>")
-    lines.append(f"Обычный темп перед ростом — <b>{_label(wave.usual)}</b> чел. за 2 мин (по {wave.reference_minutes} мин наблюдений)")
+    lines = ["📈 <b>Волна заявок</b>", f"<b>{title}</b>", "",
+             _start_summary(wave), f"{clock_range(start, end)} · Израиль",
+             f"До роста · {_label(wave.usual)} чел. за 2 мин по {wave.reference_minutes} мин наблюдений"]
     if wave.trained_days >= 3:
-        lines.append(f"Обычный пик в это время — {_label(wave.seasonal)} чел. за 2 мин (наблюдений за {wave.trained_days} дн.)")
-    if windows == 1:
-        lines.append(f"Резкий всплеск при пороге <b>{wave.threshold}</b> за 2 мин")
-    elif windows == 2:
-        lines.append(f"Быстрый рост при пороге <b>{wave.threshold}</b> на каждые 2 мин")
+        lines.append(f"Обычный пик в это время · {_label(wave.seasonal)} чел. за 2 мин ({wave.trained_days} дн.)")
+    if wave.alert_level is None:
+        lines.append("До обновления учитывались только ссылки других админов.")
     else:
-        lines.append(f"Устойчивый рост при пороге <b>{wave.threshold}</b> за 10 мин")
-    lines.extend(("", "<b>Источники на старте</b>"))
-    top, other = json.loads(wave.sources)
-    for actor_id, label, count in top:
-        caption = html.escape(" ".join(label.split())) or f"<code>{actor_id}</code>"
-        lines.append(f"• {caption} · <b>{count}</b>")
-    if other:
-        lines.append(f"• Остальные админы · {other}")
-    lines.extend(("", "Есть повод проверить TikTok и посмотреть, какие видео сейчас набирают просмотры."))
+        if wave.last_alert_bucket is not None:
+            stamp = _time(wave.last_alert_bucket).astimezone(OWNER_TZ)
+            lines.append(f"Последний сигнал · {LEVELS[wave.alert_level]} · {stamp:%d.%m %H:%M}")
+        if wave.typical_peak is not None:
+            lines.append(f"Типичный пик прошлых волн · {_label(wave.typical_peak)} чел. за 2 мин")
+    lines.extend(("", _sources_text(wave)))
     return "\n".join(lines)
 
 
-def _source_labels(s, actor_ids) -> dict[int, str]:
-    return {
-        row.user_tg_id: (f"@{row.username}" if row.username else row.display_name)
-        for row in s.scalars(select(ChannelAdminPerson).where(ChannelAdminPerson.user_tg_id.in_(actor_ids)))
-    }
+def _source_labels(s, actors) -> dict:
+    people = {row.user_tg_id: (f"@{row.username}" if row.username else row.display_name)
+              for row in s.scalars(select(ChannelAdminPerson).where(
+                  ChannelAdminPerson.user_tg_id.in_([uid for kind, uid in actors if kind in {"admin", "owner"}])))}
+    workers = {wid: (f"@{name}" if name else title or f"ID {tg_id}")
+               for wid, name, title, tg_id in s.execute(select(Worker.id, Worker.username, Worker.display_name,
+                   Worker.tg_id).where(Worker.id.in_([uid for kind, uid in actors if kind == "worker"])))}
+    labels = {}
+    for kind, uid in actors:
+        if kind == "worker":
+            label = "Траффер · " + (workers.get(uid) or (f"№{uid}" if uid else "без имени"))
+        elif kind == "other":
+            label = "Боты и неизвестные"
+        else:
+            label = ("Владелец · " if kind == "owner" else "") + (people.get(uid) or f"ID {uid}")
+        labels[kind, uid] = label
+    return labels
 
 
 def _source_snapshot(s, sources) -> str:
     top = sources[:3]
-    labels = _source_labels(s, [actor_id for actor_id, _, _ in top])
-    snapshot = [(int(actor_id), labels.get(actor_id, "")[:80], int(count)) for actor_id, count, _ in top]
+    labels = _source_labels(s, [key for key, _, _ in top])
+    snapshot = [(key[1], labels[key][:80], int(count)) for key, count, _ in top]
     return json.dumps((snapshot, sum(count for _, count, _ in sources[len(top):])), ensure_ascii=False)
 
 
@@ -565,8 +732,11 @@ def _start_wave(s, channel, recent, daily, end, rearmed, owners, now, profile):
 
 def _new_episode(s, channel, end, windows, reference, minutes, threshold, first, second,
                  recent, sources, requests):
+    typical = _typical_peak(s, channel.channel_id, end - windows)
+    rate = (first + second) / windows
     wave = ChannelAdminWaveEpisode(
-        channel_id=channel.channel_id, channel_title=channel.title or str(channel.channel_id),
+        last_alert_rate=rate, alert_level=intensity(rate, max(reference[:2]), typical),
+        typical_peak=typical, last_alert_bucket=end, channel_id=channel.channel_id, channel_title=channel.title or str(channel.channel_id),
         started_bucket=end - windows, through_bucket=end, observed_buckets=windows, confirmation_buckets=windows,
         usual=reference[0], seasonal=reference[1], trained_days=reference[2], threshold=threshold,
         reference_minutes=minutes, first_count=first, second_count=second,
@@ -584,6 +754,9 @@ def _finish_reason(wave, recent, release_below):
     if len(recent) >= SETTLED_BUCKETS and wave.through_bucket - wave.started_bucket >= SETTLED_BUCKETS:
         tail = recent[-SETTLED_BUCKETS:]
         level = median(tail)
+        # A lower plateau can still be a valuable, sustained opportunity.
+        if level >= max(4, 2 * max(wave.usual, wave.seasonal)):
+            return None
         if 2 * max(tail) <= wave.peak_count and max(tail) <= max(level + 2, 1.5 * level):
             return "settled"
     return None
@@ -617,15 +790,18 @@ def _sample_channel_once(
         enabled, enabled_from, mode = _setting_tx(s)
         if not enabled or channel is None or (config and not config.enabled) or not is_admin_channel_tx(s, channel_id):
             return []
-        open_since = s.scalar(select(func.min(Offer.start_at)).where(Offer.channel_id == channel_id, *_open_offers(now)))
-        if open_since is None:
+        offer = _current_offer(s, channel_id, now)
+        if offer is None:
             return []
+        open_since = offer.open_since
         profile = SENSITIVITY[mode]
         state = s.get(ChannelAdminRequestWave, channel_id, with_for_update=True)
         if state and state.sampled_through >= end:
             return []
         earliest = end - RECENT_BUCKETS
         available = _observation_start(s, channel, config, earliest, now)
+        if offer.channel_access_failure_reason == "invite_permission_lost":
+            available = None
         if available is not None:
             available = max(available, _bucket_after(open_since), enabled_from or earliest)
         previous = state.sampled_through if state else earliest
@@ -633,6 +809,16 @@ def _sample_channel_once(
         daily = json.loads(state.daily_peaks) if state else {}
         active = s.get(ChannelAdminWaveEpisode, state.episode_id) if state and state.episode_id else None
         release_below = state.release_below if active else None
+        upgraded = state is not None and not state.channel_wide
+        if upgraded:
+            # Never mix the old admin-only reference with the new channel rate.
+            if active:
+                active.finished_reason = "scope"
+                s.flush()
+            active = release_below = None
+            recent, daily = [], {}
+            state.channel_wide = True
+            previous = earliest
         if available is None or previous < available:
             if active is not None:
                 active.finished_reason = "coverage"
@@ -661,8 +847,9 @@ def _sample_channel_once(
         day = (end - 1) // BUCKETS_PER_DAY
         daily = {key: slots for key, slots in daily.items() if 0 <= day - int(key) <= HISTORY_DAYS}
         # A first sample builds a baseline; subsequent scans replay recent missed windows.
-        first_signal_bucket = end - (REPLAY_BUCKETS if state is not None else 1)
+        first_signal_bucket = end - (REPLAY_BUCKETS if state is not None and not upgraded else 1)
         notice_ids = []
+        initial = None
         rearmed = None
         for bucket in range(start, end):
             unique, requests = counts.get(bucket, (0, 0))
@@ -681,12 +868,26 @@ def _sample_channel_once(
             elif bucket >= first_signal_bucket:
                 active, release_below = _start_wave(s, channel, recent, daily, bucket + 1, rearmed, owners, now, profile)
                 if active is not None:
-                    confirmed_through = bucket + 1
-                    age = (now - _time(confirmed_through)).total_seconds()
-                    if 0 <= age < NOTICE_MAX_AGE_SECONDS:
-                        notice_ids.extend(queue(s, episode_text(active),
-                            category=f"{CATEGORY_PREFIX}{channel_id}:{confirmed_through}", parse_mode="HTML"))
+                    initial = active
             _remember_slot(daily, recent, bucket + 1)
+        # Decide once at the newest window, never burst through missed alerts
+        # after downtime. State, alert idempotency key and outbox commit together.
+        if active is not None:
+            signal = _followup(s, active, recent, end, now)
+            if active is initial and not signal:
+                if (end == active.last_alert_bucket or
+                        (_still_elevated(active, recent[-1]) and
+                         (now - _time(active.last_alert_bucket)).total_seconds() < NOTICE_MAX_AGE_SECONDS)):
+                    signal = ("start", active.alert_level, active.last_alert_rate)
+                else:
+                    active.last_alert_bucket = None
+            if signal:
+                kind, level, rate = signal
+                if active is initial:
+                    kind = "start"
+                text = _notice_text(s, active, kind, level, rate, end, now, owners)
+                active.last_alert_bucket, active.alert_level, active.last_alert_rate = end, level, rate
+                notice_ids = queue(s, text, category=f"{CATEGORY_PREFIX}{channel_id}:{end}", parse_mode="HTML")
         if state is None:
             state = ChannelAdminRequestWave(channel_id=channel_id)
             s.add(state)
@@ -707,7 +908,7 @@ def scan(queue, owner_ids, *, now: datetime | None = None, cursor: _ScanCursor |
     channel = ChannelAdminChannel
     state = ChannelAdminRequestWave
     has_traffic = select(ChannelTrafficEvent.id).where(
-        *_filter(channel.channel_id, end - RECENT_BUCKETS, end, owners),
+        *_filter(channel.channel_id, end - RECENT_BUCKETS, end),
     ).exists()
     with session() as s:
         _limit_queries(s)
@@ -767,39 +968,54 @@ class TimelineWindow:
     requests: int | None
 
 
-def _requests_by_interval(s, channel_id: int, start: int, end: int, stride: int, *, first_at=None, received_by=None) -> dict[int, int]:
+@dataclass(frozen=True)
+class PeriodCounts:
+    intervals: dict[int, int]
+    requests: dict[int, int]
+    peaks: dict[int, int]
+    split: dict[str, int]
+
+
+def _requests_by_interval(s, channel_id: int, start: int, end: int, stride: int, *,
+                          first_at=None, received_by=None) -> PeriodCounts:
+    # A single bounded aggregation (at most 721 rows) covers the chart, source
+    # split and exact slices of episodes crossing the selected period boundary.
     owners = tuple(sorted({int(value) for value in CFG.ADMIN_IDS}))
     sample = _sample_query(s, channel_id, start, end, owners, received_by=received_by)
     if first_at is not None:
         sample = sample.where(ChannelTrafficEvent.event_at >= first_at)
     facts = sample.subquery()
-    # The bucket numbers are integers in both PostgreSQL and SQLite.
-    group = facts.c.bucket.op("/")(stride)
-    rows = s.execute(select(group, func.count()).group_by(group))
-    return {int(index) * stride: int(count) for index, count in rows}
+    kinds = ("admin", "worker", "owner", "other")
+    rows = s.execute(select(facts.c.bucket, func.count(), func.count(distinct(facts.c.user_tg_id)),
+                           *(func.count().filter(facts.c.kind == kind) for kind in kinds))
+                     .group_by(facts.c.bucket))
+    result = PeriodCounts({}, {}, {}, dict.fromkeys(kinds, 0))
+    for bucket, count, unique, *by_kind in rows:
+        group = int(bucket) // stride * stride
+        result.intervals[group] = result.intervals.get(group, 0) + count
+        result.requests[int(bucket)] = count
+        result.peaks[int(bucket)] = unique
+        for kind, volume in zip(kinds, by_kind):
+            result.split[kind] += volume
+    return result
 
 
-def _timeline(state, start: float, end: int, stride: int, requests: dict[int, int] | None) -> list[TimelineWindow]:
-    if start >= end or (state is None and not requests):
+def _timeline(state, start: float, end: int, stride: int, counts: PeriodCounts | None) -> list[TimelineWindow]:
+    if start >= end or (state is None and not (counts and counts.requests)):
         return []
-    recent = json.loads(state.recent_counts) if state is not None else []
-    sampled_through = state.sampled_through if state is not None else start
+    recent = json.loads(state.recent_counts) if state and state.channel_wide else []
+    sampled_through = state.sampled_through if state else end
     first_recent = sampled_through - len(recent)
-    daily = json.loads(state.daily_peaks) if state is not None else {}
     points = []
     for group in range(math.floor(start / stride) * stride, end, stride):
         low, high = max(group, start), min(group + stride, end)
-        recent_low, recent_high = max(math.ceil(low), first_recent), min(high, sampled_through)
-        values = recent[recent_low - first_recent:recent_high - first_recent] if recent_low < recent_high else []
-        # Older observations store peaks for completed ten-minute slots.
-        # Do not include a slot that straddles the displayed range.
-        if stride >= SLOT_BUCKETS:
-            for bucket in range(math.ceil(low / SLOT_BUCKETS) * SLOT_BUCKETS, high - SLOT_BUCKETS + 1, SLOT_BUCKETS):
-                day, within_day = divmod(bucket, BUCKETS_PER_DAY)
-                peak = daily.get(str(day), {}).get(str(within_day // SLOT_BUCKETS))
-                if peak is not None:
-                    values.append(peak)
-        count = requests.get(group, 0) if requests is not None else None
+        values = []
+        for bucket in range(math.floor(low), high):
+            if counts and bucket in counts.peaks:
+                values.append(counts.peaks[bucket])
+            elif low <= bucket and first_recent <= bucket < sampled_through:
+                values.append(recent[bucket - first_recent] if counts is None else 0)
+        count = counts.intervals.get(group, 0) if counts is not None else None
         points.append(TimelineWindow(_time(low), _time(high), max(values, default=None), count))
     return points
 
@@ -828,13 +1044,13 @@ def _live_requests(s, channel_id: int, now: datetime) -> int:
 def _live_sources(s, channel_id: int, since: datetime, now: datetime) -> tuple[int, list[tuple[str, int]], int]:
     facts = _live_facts(s, channel_id, since, now)
     count = func.count()
-    rows = s.execute(select(facts.c.source_id, count, func.sum(count).over()).group_by(facts.c.source_id)
-                     .order_by(count.desc(), facts.c.source_id).limit(3)).all()
+    rows = s.execute(select(facts.c.kind, facts.c.source_id, count, func.sum(count).over())
+                     .group_by(facts.c.kind, facts.c.source_id).order_by(count.desc(), facts.c.kind, facts.c.source_id).limit(3)).all()
     if not rows:
         return 0, [], 0
-    labels = _source_labels(s, [actor_id for actor_id, _, _ in rows])
-    top = [(labels.get(actor_id) or f"ID {actor_id}", int(requests)) for actor_id, requests, _ in rows]
-    total = int(rows[0][2])
+    labels = _source_labels(s, [(kind, uid) for kind, uid, _, _ in rows])
+    top = [(labels[kind, uid], int(requests)) for kind, uid, requests, _ in rows]
+    total = int(rows[0][3])
     return total, top, total - sum(requests for _, requests in top)
 
 
@@ -867,7 +1083,7 @@ def overview(channel_id: int, *, now: datetime | None = None, include_sources: b
         state = s.get(ChannelAdminRequestWave, channel_id)
         latest_sample = current = usual = forecast = None
         active = False
-        if enabled and collecting and available is not None and state and end - 1 <= state.sampled_through <= end:
+        if enabled and collecting and available is not None and state and state.channel_wide and end - 1 <= state.sampled_through <= end:
             start = max(available, _bucket_after(offer.open_since), enabled_from or available)
             recent = json.loads(state.recent_counts)
             if recent and start < state.sampled_through:
@@ -928,14 +1144,9 @@ def history(channel_id: int, minutes: int, page: int, limit: int, *, now: dateti
                 raise ValueError("История волн для этого канала недоступна")
             end = math.floor(utc(closed_at).timestamp() / BUCKET_SECONDS)
         start = end - minutes * 60 / BUCKET_SECONDS
-        criteria = [wave.channel_id == channel_id]
-        if not archived:
-            criteria += [wave.through_bucket > start, wave.started_bucket < end]
-        total, channels, active, peak, requests = s.execute(select(
-            func.count(), func.count(distinct(wave.channel_id)),
-            func.count().filter(wave.finished_reason.is_(None), wave.through_bucket >= end - 1),
-            func.max(wave.peak_count), func.sum(wave.requests_count),
-        ).select_from(wave).where(*criteria)).one()
+        criteria = [wave.channel_id == channel_id, wave.through_bucket > start, wave.started_bucket < end]
+        spans = s.execute(select(wave.id, wave.started_bucket, wave.through_bucket).where(*criteria)).all()
+        total = len(spans)
         page = max(0, min(int(page), (total - 1) // limit))
         rows = s.scalars(select(wave).where(*criteria).order_by(
             wave.started_bucket.desc(), wave.id.desc(),
@@ -946,7 +1157,7 @@ def history(channel_id: int, minutes: int, page: int, limit: int, *, now: dateti
         available = _observation_start(s, channel, config, end - RECENT_BUCKETS, now) if channel and not archived else None
         if offer and offer.channel_access_failure_reason == "invite_permission_lost":
             available = None
-        recent = json.loads(state.recent_counts) if state is not None else []
+        recent = json.loads(state.recent_counts) if state and state.channel_wide else []
         latest_sample = state.sampled_through if recent and state.sampled_through <= end else None
         forecast = None
         fresh = False
@@ -958,27 +1169,49 @@ def history(channel_id: int, minutes: int, page: int, limit: int, *, now: dateti
                     forecast = _forecast(recent[-(latest_sample - from_bucket):], json.loads(state.daily_peaks),
                                          latest_sample, SENSITIVITY[mode])
         stride = TIMELINE_STRIDES[minutes]
-        interval_requests = None
-        live = None
+        counts = live = None
         try:
             with s.begin_nested():
-                interval_requests = _requests_by_interval(s, channel_id, math.floor(start), end, stride,
-                                                          first_at=_time(start), received_by=now)
+                counts = _requests_by_interval(s, channel_id, math.floor(start), end, stride,
+                                                first_at=_time(start), received_by=now)
                 if include_live and collecting and available is not None:
                     live = _live_requests(s, channel_id, now)
         except SQLAlchemyError:
             LOG.warning("[channel-admin] Could not load request totals for channel %s", channel_id, exc_info=True)
+        in_waves, volumes = set(), {}
+        if counts is not None:
+            for wave_id, first, last in spans:
+                buckets = range(max(first, math.floor(start)), min(end, last))
+                volumes[wave_id] = sum(counts.requests.get(b, 0) for b in buckets)
+                in_waves.update(buckets)
+        active = s.get(wave, state.episode_id) if fresh and enabled and collecting and state.episode_id else None
+        if active and (active.finished_reason or active.through_bucket < end - 1):
+            active = None
+        usual = max(active.usual, active.seasonal) if active else None
+        if not active and forecast and len(recent) > FAST_REFERENCE_BUCKETS:
+            reference = _threshold(recent[-(latest_sample - from_bucket):], json.loads(state.daily_peaks),
+                                   latest_sample, windows=1)
+            if reference:
+                usual = max(reference[:2])
+        trend = None
+        if counts and minutes >= 120:
+            trend = tuple(sum(counts.requests.get(b, 0) for b in range(end - offset, end - stop))
+                          for offset, stop in ((10, 5), (5, 0), (60, 0)))
         return {"enabled": enabled, "collecting": collecting, "mode": mode, "archived": archived, "forecast": forecast,
+                "trend": trend,
                 "title": (channel.title if channel else "") or (offer.title if offer else ""),
-                "total": total, "channels": channels,
-                "active": active if not archived and fresh else 0,
-                "peak": peak or 0, "requests": requests or 0, "page": page, "rows": rows,
-                "available": available is not None, "live": live, "latest_unique": recent[-1] if fresh else None,
+                "total": total, "channels": int(bool(total)), "usual": usual,
+                "active": int(bool(active)), "active_id": active.id if active else None,
+                "split": counts.split if counts else {}, "volumes": volumes,
+                "peak": max(counts.peaks.values(), default=0) if counts else None,
+                "requests": sum(counts.requests.get(b, 0) for b in in_waves) if counts else None,
+                "page": page, "rows": rows, "available": available is not None,
+                "live": live, "latest_unique": recent[-1] if fresh and enabled and collecting else None,
                 "measured_channels": int(latest_sample is not None and latest_sample > start),
                 "latest_sample": _time(latest_sample) if latest_sample is not None else None,
                 "period_start": _time(start), "period_end": _time(end),
-                "period_requests": sum(interval_requests.values()) if interval_requests is not None else None,
-                "timeline": _timeline(state, start, end, stride, interval_requests)}
+                "period_requests": sum(counts.intervals.values()) if counts else None,
+                "timeline": _timeline(state, start, end, stride, counts)}
 
 
 def episode(episode_id: int, *, now: datetime | None = None) -> ChannelAdminWaveEpisode:

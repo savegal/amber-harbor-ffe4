@@ -2064,6 +2064,7 @@ class ChannelAdminRequestWave(Base):
         ForeignKey("channel_admin_channels.channel_id", ondelete="CASCADE"), primary_key=True
     )
     sampled_through: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    channel_wide: Mapped[Optional[bool]] = mapped_column(Boolean, default=True)
     recent_counts: Mapped[str] = mapped_column(Text, nullable=False)
     daily_peaks: Mapped[str] = mapped_column(Text, nullable=False)
     release_below: Mapped[Optional[int]] = mapped_column(Integer)
@@ -2082,6 +2083,11 @@ class ChannelAdminWaveEpisode(Base):
     finished_reason: Mapped[Optional[str]] = mapped_column(String(16))
     observed_buckets: Mapped[int] = mapped_column(Integer, nullable=False)
     confirmation_buckets: Mapped[Optional[int]] = mapped_column(Integer)
+    # NULL alert_level identifies historical, external-admin-only episodes.
+    alert_level: Mapped[Optional[int]] = mapped_column(Integer)
+    last_alert_bucket: Mapped[Optional[int]] = mapped_column(BigInteger)
+    last_alert_rate: Mapped[Optional[float]] = mapped_column()
+    typical_peak: Mapped[Optional[float]] = mapped_column()
     usual: Mapped[float] = mapped_column(nullable=False)
     reference_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
     seasonal: Mapped[float] = mapped_column(nullable=False)
@@ -4876,9 +4882,17 @@ def _migrate_admin_notification_buttons() -> None:
 
 def _migrate_channel_admin_wave_confirmation() -> None:
     with engine.begin() as con:
-        columns = {column["name"] for column in inspect(con).get_columns("channel_admin_wave_episodes")}
-        if "confirmation_buckets" not in columns:
-            con.exec_driver_sql("ALTER TABLE channel_admin_wave_episodes ADD COLUMN confirmation_buckets INTEGER")
+        for table, additions in (
+            ("channel_admin_request_waves", {"channel_wide": "BOOLEAN"}),
+            ("channel_admin_wave_episodes", {
+                "confirmation_buckets": "INTEGER", "alert_level": "INTEGER",
+                "last_alert_bucket": "BIGINT", "last_alert_rate": "FLOAT", "typical_peak": "FLOAT",
+            }),
+        ):
+            columns = {column["name"] for column in inspect(con).get_columns(table)}
+            for name, kind in additions.items():
+                if name not in columns:
+                    con.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
 
 def _migrate_recruitment_funnel_columns() -> None:

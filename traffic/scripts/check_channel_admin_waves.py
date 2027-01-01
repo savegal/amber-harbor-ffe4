@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, Message
-from sqlalchemy import select, text
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -110,11 +110,12 @@ def check_large_postgres_sample():
         waves._limit_queries(s)
         started = perf_counter()
         assert waves._counts(s, -1009999, BASE - 2, BASE, OWNERS) == {
-            BASE - 2: (20000, 20000), BASE - 1: (20000, 20000),
+            BASE - 2: (30000, 30000), BASE - 1: (30000, 30000),
         }
-        assert waves._top_sources(s, -1009999, BASE, OWNERS) == ([(1234, 40000, 20000)], 40000)
-        assert waves._requests_by_interval(s, -1009999, BASE - 2, BASE, 60) == {
-            (BASE - 2) // 60 * 60: 40000,
+        assert waves._top_sources(s, -1009999, BASE, OWNERS) == (
+            [(("admin", 1234), 40000, 20000), (("worker", 1234), 20000, 10000)], 60000)
+        assert waves._requests_by_interval(s, -1009999, BASE - 2, BASE, 60).intervals == {
+            (BASE - 2) // 60 * 60: 60000,
         }
         print(f"PASS: PostgreSQL aggregated and confirmed 60,000 test events in {perf_counter() - started:.2f}s")
 
@@ -134,7 +135,7 @@ def check_wave_regressions():
             if channel != idle:
                 for bucket in range(start - 20, start):
                     insert(s, channel, bucket, 2)
-        for offset, count in enumerate((25, 25, 8, 8, 8, 8, 8, 8, 50, 50)):
+        for offset, count in enumerate((25, 25, 3, 3, 3, 3, 3, 3, 50, 50)):
             insert(s, plateau, start + offset, count)
         insert(s, brief, start, 70, delay_after_window=70)
         for channel in (delayed, finished):
@@ -153,7 +154,7 @@ def check_wave_regressions():
     stats = waves.history(plateau, 60, 0, 6, now=sample_time(start + 10))
     newer, earlier = stats["rows"]
     assert earlier.finished_reason == "settled"
-    assert newer.usual == 8 and newer.first_count == newer.second_count == 50
+    assert newer.usual == 3 and newer.first_count == newer.second_count == 50
 
     assert waves.history(idle, 15, 0, 6, now=sample_time(start))["measured_channels"] == 0
     short_alert = sample(brief, start + 1)
@@ -163,11 +164,11 @@ def check_wave_regressions():
     assert waves.signal_windows(short_wave) == 1 and short_wave.first_count == 70
     assert "Резкий всплеск" in waves.episode_text(short_wave)
 
-    assert len(sample(delayed, start + 4)) == len(OWNERS)
+    assert not sample(delayed, start + 4)  # already back to normal
     delayed_stats = waves.history(delayed, 15, 0, 6, now=sample_time(start + 4))
     caught, = delayed_stats["rows"]
     assert (caught.started_bucket, caught.first_count, caught.second_count) == (start, 12, 14)
-    assert len(sample(finished, start + 5)) == len(OWNERS)
+    assert not sample(finished, start + 5)  # keep history without a stale alert
     ended, = waves.history(finished, 15, 0, 6, now=sample_time(start + 5))["rows"]
     assert ended.finished_reason == "quiet"
 
@@ -175,13 +176,13 @@ def check_wave_regressions():
     send = AsyncMock()
     with (patch.object(app, "bot", SimpleNamespace(send_message=send)),
           patch.object(admins, "utc", return_value=sample_time(start + 4))):
-        assert asyncio.run(app._deliver_admin_notification(short_alert[0]))
+        assert not asyncio.run(app._deliver_admin_notification(short_alert[0]))
     with (patch.object(app, "bot", SimpleNamespace(send_message=send)),
           patch.object(admins, "utc", return_value=sample_time(start + 70))):
         assert not asyncio.run(app._deliver_admin_notification(second[0]))
-    send.assert_awaited_once()
+    send.assert_not_awaited()
     with db.session() as s:
-        assert s.get(db.AdminNotification, short_alert[0]).status == "sent"
+        assert s.get(db.AdminNotification, short_alert[0]).status == "superseded"
         assert s.get(db.AdminNotification, second[0]).status == "superseded"
 
 
@@ -204,13 +205,13 @@ def check_catch_up_signals():
 
     assert not sample(channel, start)
     ids = sample(channel, start + 7)
-    assert len(ids) == len(set(ids)) == 2 * len(OWNERS), ids
+    assert len(ids) == len(set(ids)) == len(OWNERS), ids
     assert not sample(channel, start + 7)
     with db.session() as s:
         categories = {notice.category for notice in s.scalars(select(db.AdminNotification).where(
             db.AdminNotification.id.in_(ids),
         ))}
-        assert categories == {f"{waves.CATEGORY_PREFIX}{channel}:{start + offset}" for offset in (2, 7)}
+        assert categories == {f"{waves.CATEGORY_PREFIX}{channel}:{start + 7}"}
         with patch.object(admins, "utc", return_value=sample_time(start + 7)):
             assert all(admins.prepare_admin_notice(notice_id, s.get(db.AdminNotification, notice_id).category)
                        for notice_id in ids)
@@ -241,16 +242,16 @@ def check_period_volume():
     assert waves._sample_channel(channel, start + 3, sample_time(start + 3), OWNERS,
                                  app._queue_admin_notifications_tx) == []
     data = waves.history(channel, 1440, 0, 6, now=sample_time(start + 3))
-    assert data["total"] == 0 and data["period_requests"] == 578
-    assert (data["timeline"][-1].requests, data["timeline"][-1].peak) == (578, 208)
+    assert data["total"] == 0 and data["period_requests"] == 678
+    assert (data["timeline"][-1].requests, data["timeline"][-1].peak) == (678, 280)
     assert (data["timeline"][-1].end - data["timeline"][0].start) == timedelta(hours=24)
     target = SimpleNamespace(from_user=SimpleNamespace(id=OWNERS[0]))
     with patch.object(ui, "show", new_callable=AsyncMock) as show, patch.object(waves, "history", return_value=data):
         asyncio.run(ui.wave_history(target, channel, 1440, 0))
     screen = show.await_args.args[1]
-    assert "<b>578</b> / 208" in screen and "Волны за выбранное время</b> · 0" in screen
+    assert "<b>678</b> / 280" in screen and "Волны за выбранное время</b> · 0" in screen
     assert "Сводка за 24 часа" in screen and "Израиль" in screen
-    assert "▰▰▰▰▰▰</code>  <b>578</b> / 208" in screen
+    assert "▰▰▰▰▰▰</code>  <b>678</b> / 280" in screen
 
     async def open_report(*, reject_rich=False):
         telegram = AsyncMock()
@@ -276,14 +277,14 @@ def check_period_volume():
             assert method.__api_method__ == "editMessageText"
             rich = method.rich_message["html"]
             assert "<table compact striped>" in rich and "<details><summary>Динамика по времени</summary>" in rich
-            assert "<code>▰▰▰▰▰▰</code>&nbsp;<b>578</b>" in rich and '<td align="right">208</td>' in rich
+            assert "<code>▰▰▰▰▰▰</code>&nbsp;<b>678</b>" in rich and '<td align="right">280</td>' in rich
             assert f'style="primary" type="callback_data" data="ca:waves:{channel}:1440:0"' in rich
             assert not any(button.text == "✓ 24 часа" for row in method.reply_markup.inline_keyboard for button in row)
             assert any(button.callback_data == f"ca:wnow:{channel}" for row in method.reply_markup.inline_keyboard for button in row)
             if reject_rich:
                 edit.assert_awaited_once()
                 body = edit.await_args.args[0]
-                assert "Сводка за 24 часа" in body and "<b>578</b> / 208" in body
+                assert "Сводка за 24 часа" in body and "<b>678</b> / 280" in body
                 keyboard = edit.await_args.kwargs["reply_markup"]
                 assert any(button.text == "✓ 24 часа" for row in keyboard.inline_keyboard for button in row)
             else:
@@ -296,7 +297,7 @@ def check_period_volume():
          patch.object(waves.LOG, "warning") as warning:
         incomplete = waves.history(channel, 1440, 0, 6, now=sample_time(start + 3))
     assert incomplete["period_requests"] is None
-    assert (incomplete["timeline"][-1].requests, incomplete["timeline"][-1].peak) == (None, 208)
+    assert (incomplete["timeline"][-1].requests, incomplete["timeline"][-1].peak) == (None, 280)
     warning.assert_called_once()
 
 
@@ -376,7 +377,7 @@ def check_sensitivity_and_ingestion():
     method = telegram.await_args.args[0]
     assert method.__api_method__ == "sendRichMessage"
     rich = method.rich_message["html"]
-    assert "Устойчивый рост" in rich and "<footer>Есть повод проверить TikTok" in rich
+    assert "Устойчивый рост" in rich and "<footer>Есть повод проверить TikTok" in rich, rich
     assert "<h3>Источники на старте</h3><ul><li>" in rich
     assert method.reply_markup.inline_keyboard[0][0].style == "primary"
     telegram.send_message.assert_not_awaited()
@@ -415,9 +416,9 @@ def check_sensitivity_and_ingestion():
                 answer.assert_awaited_once_with("Волны заявок доступны только владельцу.", show_alert=True)
                 show.assert_not_awaited()
 
-        for action, expected in (("wlist:0", f"ca:wnow:{quick}"),
-                                 ("wstart", f"ca:wnow:{quick}"),
-                                 (f"wnow:{quick}", f"ca:waves:{quick}:60:0"),
+        for action, expected in (("wlist:0", f"ca:waves:{quick}:1440:0"),
+                                 ("wstart", f"ca:waves:{quick}:1440:0"),
+                                 (f"wnow:{quick}", f"ca:waves:{quick}:1440:0"),
                                  (f"wconfig:{quick}:60", f"ca:wmode:medium:{quick}:60")):
             callback = CallbackQuery.model_validate(dict(
                 id="owner-wave", chat_instance="test", data=f"ca:{action}",
@@ -436,7 +437,7 @@ def check_sensitivity_and_ingestion():
                 _, panel, markup = show.await_args.args
                 assert expected in surface_buttons(markup)
                 if action == "wstart":
-                    assert "⚡ Волна подтверждена" in panel
+                    assert "Сводка за 24 часа" in panel
     channel_list = waves.channels(0, 6, now=sample_time(start))
     asyncio.run(check_access())
     return steady, steady_ids[1]
@@ -466,7 +467,7 @@ def check_current_sources():
 
     live = waves.overview(channel, now=now)
     assert not live["active"] and (live["current"], live["usual"]) == (5, 2)
-    assert live["live"] == 10 and live["others"] == 1
+    assert live["live"] == 16 and live["others"] == 7
     assert live["sources"] == [("@traffic_source", 4), ("ID 4002", 3), ("ID 4003", 2)]
     partial = waves.overview(new_channel, now=now)
     assert partial["partial"] and partial["since"] == waves._time(start - 2) and partial["live"] == 2
@@ -537,8 +538,131 @@ def check_archive(steady: int, undelivered: int):
         assert not s.scalar(select(db.AdminNotification.id).where(db.AdminNotification.category == f"{waves.CATEGORY_PREFIX}{legacy}:{start}"))
 
 
+def check_existing_schema():
+    # Exercise the real additive migration on a disposable pre-update schema.
+    engine = create_engine("sqlite://")
+    with engine.begin() as con:
+        con.exec_driver_sql("CREATE TABLE channel_admin_request_waves (channel_id BIGINT PRIMARY KEY)")
+        con.exec_driver_sql("CREATE TABLE channel_admin_wave_episodes (id INTEGER PRIMARY KEY, sources TEXT)")
+        con.exec_driver_sql("INSERT INTO channel_admin_request_waves VALUES (-100)")
+        con.exec_driver_sql("INSERT INTO channel_admin_wave_episodes VALUES (1, 'legacy source')")
+    with patch.object(db, "engine", engine):
+        db._migrate_channel_admin_wave_confirmation()
+        db._migrate_channel_admin_wave_confirmation()
+    with engine.connect() as con:
+        fields = {field["name"] for field in inspect(con).get_columns("channel_admin_wave_episodes")}
+        assert {"last_alert_rate", "alert_level", "last_alert_bucket", "typical_peak", "confirmation_buckets"} <= fields
+        assert con.exec_driver_sql("SELECT channel_id, channel_wide FROM channel_admin_request_waves").one() == (-100, None)
+        assert con.exec_driver_sql("SELECT sources, alert_level FROM channel_admin_wave_episodes").one() == ("legacy source", None)
+    engine.dispose()
+
+
+def check_adaptive_alerts():
+    start = BASE + 600
+    growth, stable, repeats, learned, legacy, high = range(-1005500, -1005494)
+    fixtures = (growth, stable, repeats, learned, legacy, high)
+
+    def sample(channel, offset):
+        end = start + offset
+        return waves._sample_channel(channel, end, sample_time(end), OWNERS, app._queue_admin_notifications_tx)
+
+    def message(ids):
+        assert len(ids) == len(OWNERS)
+        with db.session() as s:
+            recipients = [s.get(db.AdminNotification, nid) for nid in ids]
+            assert {r.tg_id for r in recipients} == set(OWNERS)
+            assert len({r.category for r in recipients}) == 1
+            return recipients[0].text
+
+    with db.session() as s, s.begin():
+        for channel in fixtures:
+            s.add(db.ChannelAdminChannel(channel_id=channel, title="<Рост>", first_seen_at=waves._time(start - 80)))
+            add_open(s, channel, start - 80)
+            for b in range(start - 40, start):
+                insert(s, channel, b, 2)
+        for i, amount in enumerate([6, 6, 12, 12, 45, 45] + [110] * 7):
+            # Team links alone must also be able to trigger the signal.
+            insert(s, growth, start + i, amount, kind="worker", creator=1)
+        for i in range(12):
+            insert(s, stable, start + i, 6)
+            insert(s, repeats, start + i, 6 if i < 2 else 7,
+                   people=None if i < 2 else [900000 + n for n in range(7)])
+        for i in range(2):
+            insert(s, learned, start + i, 30)
+        # A new version must not train on the narrower, old admin-only baseline.
+        s.flush()
+        s.add(db.ChannelAdminRequestWave(channel_id=legacy, channel_wide=False, sampled_through=start - 1,
+              recent_counts="[300,300,300,300]", daily_peaks='{"1":{"0":300}}'))
+        for i, peak in enumerate((10, 15, 1000)):
+            first = start - 200 - i * 30
+            s.add(db.ChannelAdminWaveEpisode(channel_id=learned, channel_title="Test", started_bucket=first,
+                through_bucket=first + 6, observed_buckets=6, confirmation_buckets=2, finished_reason="quiet",
+                usual=2, reference_minutes=60, seasonal=0, trained_days=0, threshold=5, first_count=7,
+                second_count=8, peak_count=peak, requests_count=100, sources="[[],0]", alert_level=2,
+                last_alert_bucket=first + 2, last_alert_rate=7.5))
+        for i in range(60):
+            insert(s, high, start + i, 84, kind="worker" if i % 2 else "admin")
+
+    for channel in fixtures:
+        assert not sample(channel, 0)
+    with db.session() as s:
+        upgraded = s.get(db.ChannelAdminRequestWave, legacy)
+        assert upgraded.channel_wide and json.loads(upgraded.recent_counts)[-10:] == [2] * 10
+        assert "300" not in upgraded.daily_peaks
+    first = sample(growth, 2)
+    initial = message(first)
+    assert "📈 Волна заявок" in initial and "Трафферы <b>12</b>" in initial and "&lt;Рост&gt;" in initial
+    assert not sample(growth, 3)
+    second = sample(growth, 4)
+    assert "Заявки идут активнее" in message(second)
+    assert not sample(growth, 4)
+    with db.session() as s:
+        assert not waves.notice_is_current_tx(s, growth, start + 2, sample_time(start + 4))
+        assert waves.notice_is_current_tx(s, growth, start + 4, sample_time(start + 4))
+    assert "🔥 Волна усилилась" in message(sample(growth, 6))
+    assert "🚨 Новый скачок" in message(sample(growth, 8))
+    assert not sample(growth, 12)
+    assert "🚨 Поток всё ещё очень высокий" in message(sample(growth, 13))
+    card = waves.history(growth, 15, 0, 6, now=sample_time(start + 13))
+    assert card["active"] == 1 and card["total"] == 1
+    assert card["requests"] == card["period_requests"] == 770
+    assert card["split"]["worker"] == 770 and card["volumes"][card["active_id"]] == 770
+    assert card["rows"][0].requests_count == 896  # whole episode vs. 15 minute slice
+    assert not sample(growth, 16)
+    with db.session() as s:
+        assert not waves.notice_is_current_tx(s, growth, start + 13, sample_time(start + 16))
+    assert "Волна заявок" in message(sample(stable, 2))
+    assert not sample(stable, 11)
+    assert "Высокий темп держится" in message(sample(stable, 12))
+    assert not sample(stable, 12)
+    assert sample(repeats, 2) and not sample(repeats, 12)
+    learned_text = message(sample(learned, 2))
+    assert "🔥 Сильная волна" in learned_text and "Типичный пик прошлых волн · 15" in learned_text
+    assert "🔥 Сильная волна" in message(sample(high, 2))
+    assert not sample(high, 8)
+    assert "Сильная волна продолжается" in message(sample(high, 9))
+    for i in range(16, 59, 7):
+        message(sample(high, i))
+    # At 120 minutes this is above 5,000 actual requests, not an extrapolation.
+    report = waves.history(high, 1440, 0, 6, now=sample_time(start + 60))
+    assert report["period_requests"] == 5120
+    assert report["trend"] == (420, 420, 5040)
+    with patch.object(ui, "show", new_callable=AsyncMock) as show, patch.object(waves, "history", return_value=report):
+        asyncio.run(ui.wave_history(SimpleNamespace(), high, 1440, 0))
+    _, panel, keyboard = show.await_args.args
+    assert "5 040" in panel and "Трафферы <b>2 520</b>" in panel and "420 → <b>420</b>" in panel
+    assert len(panel.encode("utf-16-le")) // 2 < 3900
+    assert all(len(b.callback_data.encode()) <= 64 for row in keyboard.inline_keyboard for b in row)
+    with db.session() as s:
+        ten, previous, two_hours, split = waves._volume(s, high, start + 60, sample_time(start + 60), OWNERS)
+        assert (ten, previous, two_hours) == (420, 420, 5040)
+        assert split == {"admin": 168, "worker": 252}
+    print("PASS: growth, escalation, sustained reminders, duplicates, upgrade, 5,040 requests and clipped intervals")
+
+
 def check():
     db.ensure_schema()
+    check_existing_schema()
     midnight_day = BASE // waves.BUCKETS_PER_DAY
     last_slot = str(waves.BUCKETS_PER_DAY // waves.SLOT_BUCKETS - 1)
     previous_nights = {str(midnight_day - i - 1): {last_slot: 12 + i} for i in range(1, 4)}
@@ -620,8 +744,8 @@ def check():
         ids = [entry.id for entry in alerts]
         assert {entry.tg_id for entry in alerts} == set(OWNERS)
         assert all(entry.category == f"{waves.CATEGORY_PREFIX}{FIRST}:{BASE}" for entry in alerts)
-        assert all("<b>26</b>" in entry.text and "<b>12</b>" in entry.text and "<b>14</b>" in entry.text for entry in alerts)
-        assert all("&lt;Канал&gt;" in entry.text and "&lt;Админ&gt;" in entry.text for entry in alerts)
+        assert all("<b>266</b>" in entry.text and "<b>132</b>" in entry.text and "<b>134</b>" in entry.text for entry in alerts)
+        assert all("&lt;Канал&gt;" in entry.text and "Трафферы <b>80</b>" in entry.text for entry in alerts)
         assert s.get(db.ChannelAdminRequestWave, SEASONAL).release_below is None
         assert s.get(db.ChannelAdminRequestWave, OUTSIDE) is None
         assert len(json.loads(s.get(db.ChannelAdminRequestWave, RESTORED).recent_counts)) == 4
@@ -632,7 +756,7 @@ def check():
         assert asyncio.run(app._deliver_admin_notification(ids[0]))
     assert send.await_args.args[0] == first_recipient
     assert send.await_args.kwargs["parse_mode"] == "HTML"
-    assert send.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == f"ca:wnow:{FIRST}"
+    assert send.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == f"ca:waves:{FIRST}:1440:0"
 
     with db.session() as s, s.begin():
         insert(s, FIRST, BASE, 30)
@@ -662,10 +786,10 @@ def check():
         assert s.get(db.ChannelAdminRequestWave, FIRST).release_below is not None
     timestamp = sample_time(BASE + 13)
     with patch.object(admins, "utc", return_value=timestamp):
-        assert admins.prepare_admin_notice(repeated[0], category)
+        assert not admins.prepare_admin_notice(repeated[0], category)
     stats = waves.history(FIRST, 60, 0, 6, now=timestamp)
     assert (stats["enabled"], stats["total"], stats["active"], stats["peak"], stats["requests"]) == (
-        True, 2, 1, 38, 154,
+        True, 2, 1, 134, 394,
     )
     newest, earlier = stats["rows"]
     assert waves.episode(earlier.id).finished_reason == "quiet"
@@ -685,10 +809,10 @@ def check():
     with patch.object(ui, "show", show), patch.object(waves, "history", return_value=stats):
         asyncio.run(ui.wave_history(target, FIRST, 60, 0))
     _, screen, keyboard = show.await_args.args
-    assert all(label in screen for label in ("пик людей за 2 мин", "1 час", "Динамика и история", "Израиль"))
+    assert all(label in screen for label in ("пик людей за 2 мин", "1 час", "Волны заявок", "Израиль"))
     assert any(button.callback_data == f"ca:waves:{FIRST}:60:0" and button.style == "primary"
                for row in keyboard.inline_keyboard for button in row)
-    assert any(button.callback_data == f"ca:wnow:{FIRST}" for row in keyboard.inline_keyboard for button in row)
+    assert any(button.callback_data == f"ca:waves:{FIRST}:1440:0" for row in keyboard.inline_keyboard for button in row)
     with patch.object(ui, "show", show):
         asyncio.run(ui.wave_details(target, newest.id, FIRST, 60, 0))
     assert "Данные есть за" in show.await_args.args[1]
@@ -708,6 +832,7 @@ def check():
     assert scan(BASE + 16) == []  # Resuming does not reuse time spent disabled.
     check_archive(*check_sensitivity_and_ingestion())
     check_current_sources()
+    check_adaptive_alerts()
     admins.set_analytics_enabled(False)
     assert scan(BASE + 17) == []
     check_large_postgres_sample()

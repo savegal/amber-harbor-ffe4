@@ -11660,9 +11660,10 @@ async def _deliver_admin_notification(notification_id: int) -> bool:
                 channel_id = int(category.split(":")[1])
                 markup = InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(
-                        text="Посмотреть, что сейчас", style="primary",
-                        callback_data=f"ca:wnow:{channel_id}",
-                    )
+                        text="📈 За 24 часа", style="primary",
+                        callback_data=f"ca:waves:{channel_id}:{_channel_admin_waves.DEFAULT_WINDOW}:0",
+                    ),
+                    InlineKeyboardButton(text="Сейчас", callback_data=f"ca:wnow:{channel_id}"),
                 ]])
                 await send_wave_notice(bot, tg_id, text, markup)
             else:

@@ -290,7 +290,7 @@ async def send_wave_notice(bot, chat_id: int, body: str, markup: InlineKeyboardM
 async def wave_channels(target, page: int, *, archived: bool = False, open_single: bool = False) -> None:
     data = await asyncio.to_thread(waves.channels, page, PAGE, archived=archived)
     if open_single and not archived and data["total"] == 1:
-        await wave_now(target, data["rows"][0][0])
+        await wave_history(target, data["rows"][0][0], waves.DEFAULT_WINDOW, 0)
         return
     if archived:
         body = ("<b>Архив волн</b>\n\nДоступные данные по трём последним закрытым каналам."
@@ -299,10 +299,10 @@ async def wave_channels(target, page: int, *, archived: bool = False, open_singl
                    for channel_id, title, _ in data["rows"]]
         buttons.append(("← Открытые каналы", "ca:wlist:0"))
     else:
-        body = ("📈 <b>Волны заявок</b>\n\nВыбери канал, чтобы увидеть, растёт ли поток заявок и по чьим ссылкам они приходят.")
+        body = ("📈 <b>Волны заявок</b>\n\nВыбери канал, чтобы увидеть заявки и волны за 24 часа.")
         if not data["total"]:
             body += "\n\nОткрытых каналов сейчас нет."
-        buttons = [(str(title or channel_id), f"ca:wnow:{channel_id}")
+        buttons = [(str(title or channel_id), f"ca:waves:{channel_id}:{waves.DEFAULT_WINDOW}:0")
                    for channel_id, title in data["rows"]]
         buttons.append(pages("ca:wlist", data["page"], data["total"]))
         buttons.append(("⚙ Чувствительность", f"ca:wconfig:0:{waves.DEFAULT_WINDOW}"))
@@ -342,9 +342,13 @@ async def wave_settings(target, channel_id: int, minutes: int) -> None:
                   "Бот берёт типичный темп за предыдущие 24–90 минут и повышает порог, если заявки часто скачут. "
                   "После трёх дней с замерами в похожее время учитывает и обычный пик за последние 7 дней.",
                   "С 6 минут наблюдений возможен быстрый сигнал, но порог выше. После 24 минут доступны также устойчивый рост и резкий всплеск за 2 минуты.",
-                  "Повторы от одного человека внутри сигнала считаются один раз. На одну волну приходит одно уведомление. "
-                  "Уровень применяется к следующим проверкам.",
-                  "Волны учитывают заявки по ссылкам других админов. Ссылки трафферов, свои ссылки, боты и обычные вступления исключены."))
+                  "Считаем заявки всего канала, включая трафферов, админов, владельцев и прочие ссылки. "
+                  "Обычные вступления не считаем. В общем объёме видны повторы, для сигналов считаем людей.",
+                  "При новом скачке бот напишет повторно, но не раньше чем через 4 мин. "
+                  "Если темп остаётся хотя бы вдвое выше обычного, напоминания приходят через 20, 14 или 10 мин "
+                  "в зависимости от силы волны. После спада напоминания прекращаются.",
+                  "Когда за неделю есть хотя бы три завершённые волны, бот сравнивает темп с их типичным пиком. "
+                  "Сами заявки не подтверждают источник в TikTok."))
     forecast = channel["forecast"] if channel else None
     if forecast:
         quick = number(forecast["quick"])
@@ -354,7 +358,7 @@ async def wave_settings(target, channel_id: int, minutes: int) -> None:
         lines.extend(("", current))
     navigation = [("Выключить поиск волн" if enabled else "Включить поиск волн",
                      f"ca:waveset:{int(not enabled)}:{channel_id}:{minutes}:0:c"),
-                  ("← Сейчас", f"ca:wnow:{channel_id}") if channel_id else ("← К каналам", "ca:wlist:0")]
+                  ("← К волнам", f"ca:waves:{channel_id}:{minutes}:0") if channel_id else ("← К каналам", "ca:wlist:0")]
     markup = kb(modes[:2], modes[2:], *navigation)
     for row in markup.inline_keyboard:
         for button in row:
@@ -422,13 +426,13 @@ async def wave_now(target, channel_id: int) -> None:
         request_word = count_word(live, "заявка", "заявки", "заявок")
         period = (waves.clock_range(data["since"], data["until"]) + " · Израиль"
                   if data["partial"] else "за последние 15 мин")
-        header = f"<b>{number(live)}</b> {request_word} от других админов {period}"
+        header = f"<b>{number(live)}</b> {request_word} по каналу {period}"
         lines.extend(("", header))
         rich += f"<hr/><p>{header}</p>"
         if data["sources"]:
             rows = [(short(" ".join(label.split()), 36), count) for label, count in data["sources"]]
             if data["others"]:
-                rows.append(("Остальные админы", data["others"]))
+                rows.append(("Другие источники", data["others"]))
             lines.extend(f"{name} · <b>{number(count)}</b>" for name, count in rows)
             rich += '<table compact striped><tr><th>По чьим ссылкам</th><th>Заявки</th></tr>' + "".join(
                 f'<tr><td>{name}</td><td align="right"><b>{number(count)}</b></td></tr>' for name, count in rows
@@ -439,7 +443,7 @@ async def wave_now(target, channel_id: int) -> None:
         lines.extend(("", "Заявки за последние 15 минут пока недоступны."))
         rich += "<hr/><p>Заявки за последние 15 минут пока недоступны.</p>"
 
-    actions = [("Динамика и история", f"ca:waves:{channel_id}:{waves.DEFAULT_WINDOW}:0")]
+    actions = [("📈 Волны за 24 часа", f"ca:waves:{channel_id}:{waves.DEFAULT_WINDOW}:0")]
     last = data["last_wave"]
     if last is not None:
         confirmed_at = _wave_stamp(waves._time(last.started_bucket + waves.signal_windows(last)))
@@ -462,26 +466,61 @@ async def wave_history(target, channel_id: int, minutes: int, page: int) -> None
     data = await asyncio.to_thread(waves.history, channel_id, minutes, page, PAGE, include_live=False)
     page = data["page"]
     title = short(data['title'] or channel_id, 56)
-    heading = "Архив волн" if data["archived"] else "Динамика и история"
-    lines = [f"<b>{heading}</b>", title, ""]
+    heading = "Архив волн" if data["archived"] else "📈 Волны заявок"
+    lines = [f"<b>{heading}</b>", f"<b>{title}</b>", ""]
+    current, usual = data["latest_unique"], data["usual"]
+    if not data["archived"]:
+        if not data["collecting"] or not data["enabled"]:
+            lines.append("○ Сбор на паузе" if not data["collecting"] else "○ Поиск волн выключен")
+        elif not data["available"]:
+            lines.append("○ Нет свежих данных · проверь доступ к заявкам")
+        elif current is not None:
+            active = data["active"] and usual is not None and current > usual
+            status = "⚡ Волна идёт" if active else "↘ Темп снизился" if data["active"] else "Сейчас"
+            pace = f"<b>{status}</b> · {number(current)} чел. за 2 мин"
+            if usual is not None:
+                pace += f" · обычно {waves._label(usual)}"
+                if usual and current > usual:
+                    pace += f" · <b>×{waves._label(current / usual)}</b>"
+            lines.append(pace)
+        else:
+            lines.append("○ Пока нет свежего замера")
     period = waves.clock_range(data["period_start"], data["period_end"])
-    lines.append(f"<b>Сводка за {waves.WINDOWS[minutes]}</b> · {period} (Израиль)")
+    if data["trend"] and not data["archived"] and data["collecting"] and data["available"]:
+        previous, latest, two_hours = data["trend"]
+        lines.append(f"Заявки за 10 мин · {number(previous)} → <b>{number(latest)}</b>  ·  за 2 ч <b>{number(two_hours)}</b>")
+    lines.extend(("", f"<b>Сводка за {waves.WINDOWS[minutes]}</b> · {period} (Израиль)"))
     total = data["period_requests"]
     if total is not None:
-        word = count_word(total, "заявка", "заявки", "заявок")
-        lines.append(f"Всего · <b>{number(total)}</b> {word} по ссылкам других админов, включая повторы.")
+        volume = data["requests"]
+        share = f" · {volume * 100 / total:.0f}%" if total else ""
+        lines.extend((f"Заявки · <b>{number(total)}</b>  /  во время волн · <b>{number(volume)}</b>{share}",
+                      waves.split_text(data["split"]),
+                      f"Пик за 2 мин · <b>{number(data['peak'])}</b> чел."))
+        lines.append("В заявках учтены повторы. Темп и пик считаются по людям.")
     else:
         lines.append("Итог за период недоступен.")
     summary_end = len(lines)
-    lines.extend(("", f"<b>{'Волны в архиве' if data['archived'] else 'Волны за выбранное время'}</b> · {number(data['total'])}"))
+    lines.extend(("", f"<b>Волны за выбранное время</b> · {number(data['total'])}"))
     periods = [(f"{'✓ ' if value == minutes else ''}{label}", f"ca:waves:{channel_id}:{value}:0")
                for value, label in waves.WINDOWS.items()]
-    buttons = [periods[:2], periods[2:4], periods[4:]]
+    buttons = [periods[-1:], periods[:2], periods[2:4]]
+    if not data["archived"]:
+        buttons.append([("◉ Сейчас", f"ca:wnow:{channel_id}"), ("⚙ Настройки", f"ca:wconfig:{channel_id}:{minutes}")])
     for item in data["rows"]:
         stamp = _wave_stamp(waves._time(item.started_bucket))
-        signal_minutes = waves.signal_windows(item) * 2
-        lines.append(f"{stamp:%d.%m %H:%M} · <b>{number(item.first_count + item.second_count)}</b> человек за {signal_minutes} мин")
-        buttons.append((f"› Волна {stamp:%d.%m %H:%M}", f"ca:wave:{item.id}:{channel_id}:{minutes}:{page}"))
+        ended = _wave_stamp(waves._time(item.through_bucket))
+        marker = "⚡" if item.id == data["active_id"] else "›"
+        volume = data["volumes"].get(item.id)
+        amount = number(volume) if volume is not None else "—"
+        word = count_word(volume or 0, "заявка", "заявки", "заявок")
+        end_label = ended.strftime("%H:%M" if stamp.date() == ended.date() else "%d.%m %H:%M")
+        lines.append(f"{marker} {stamp:%d.%m %H:%M}–{end_label} · <b>{amount}</b> {word}")
+        buttons.append((f"{marker} {stamp:%d.%m %H:%M} · {amount} {word}", f"ca:wave:{item.id}:{channel_id}:{minutes}:{page}"))
+    if any(waves._time(item.started_bucket) < data["period_start"] for item in data["rows"]):
+        lines.append("Здесь учтена только часть волны в выбранном периоде. Полный итог — в её карточке.")
+    if any(item.alert_level is None for item in data["rows"]):
+        lines.append("Старые волны определялись по другим админам. Итоги периода включают весь канал.")
     buttons.append(pages(f"ca:waves:{channel_id}:{minutes}", page, data["total"]))
     timeline = data["timeline"]
     waves_end = len(lines)
@@ -513,7 +552,7 @@ async def wave_history(target, channel_id: int, minutes: int, page: int) -> None
             lines.append("«—» · нет данных")
             chart += "<footer>«—» · нет данных</footer>"
     buttons.append([("↻ Обновить", f"ca:waves:{channel_id}:{minutes}:{page}"),
-                    ("← К архиву", "ca:warchive") if data["archived"] else ("← Сейчас", f"ca:wnow:{channel_id}")])
+                    ("← К архиву", "ca:warchive") if data["archived"] else ("← К каналам", "ca:wlist:0")])
     markup = kb(*buttons)
     for row in markup.inline_keyboard:
         for button in row:
@@ -533,7 +572,7 @@ async def wave_details(target, wave_id: int, channel_id: int, minutes: int, page
     if item.channel_id != channel_id:
         raise ValueError("Волна не найдена")
     status = {"quiet": "✓ Затихла", "settled": "✓ Темп стабилизировался", "disabled": "○ Мониторинг выключен",
-              "coverage": "○ Сбор прервался", "closed": "○ Канал закрыт"}.get(item.finished_reason, "● Активна")
+              "coverage": "○ Сбор прервался", "scope": "○ Изменился учёт источников", "closed": "○ Канал закрыт"}.get(item.finished_reason, "● Активна")
     duration = (item.through_bucket - item.started_bucket) * 2
     observed = item.observed_buckets * 2
     text = (waves.episode_text(item) + f"\n\n<b>{status}</b> · окно наблюдения {duration} мин\n"
@@ -1014,7 +1053,7 @@ async def channel(target, channel_id: int, page: int = 0, *, note: str = "") -> 
     buttons.append(pages(f"ca:channel:{channel_id}", page, data["roles_total"]))
     buttons.append(("▤ Статистика заявок и вступлений", f"ca:project:{channel_id}:0"))
     if is_owner(getattr(getattr(target, "from_user", None), "id", None)):
-        buttons.append(("📈 Волны заявок", f"ca:wnow:{channel_id}"))
+        buttons.append(("📈 Волны заявок", f"ca:waves:{channel_id}:{waves.DEFAULT_WINDOW}:0"))
     if can(target, "channel_admins.manage"):
         buttons.append(("↻ Проверить канал", f"ca:scan:{channel_id}"))
         if data["unresolved_events"]:
