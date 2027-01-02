@@ -25,6 +25,7 @@ from funnel_dialog import (
 from funnel_editor import telegram_post
 from funnel_models import ExtraFunnel, bot_funnel
 from funnel_metrics import membership
+from funnel_outages import PollingOutages
 from funnel_models import Funnel, FunnelBot, FunnelOutbox, FunnelViewer
 from funnel_delivery import (
     deliver_broadcast, deliver_outbox, download_attachment, download_phrases, send_payload, update_outbox_result,
@@ -140,7 +141,8 @@ def next_poll_timeout(bot_id, generation):
     return max(1, min(10, seconds))
 
 
-async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url=None):
+async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url=None, *, outages=None):
+    key = (bot_id, generation)
     try:
         token = decrypt_token(ciphertext, CFG.BOT_TOKEN)
     except ValueError:
@@ -355,15 +357,28 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
         connected = False
         while True:
             try:
-                if not configured:
-                    await bot.set_my_commands([BotCommand(command="start", description="Начать")])
-                    configured = True
                 # Confirm startup through this runner's first real poll, then resume long polling.
                 poll_timeout = await db(next_poll_timeout, bot_id, generation) if connected else 1
-                updates = await bot.get_updates(offset=offset, timeout=poll_timeout, request_timeout=poll_timeout + 8,
-                                                allowed_updates=["message", "callback_query", "my_chat_member"])
+                try:
+                    if not configured:
+                        await bot.set_my_commands([BotCommand(command="start", description="Начать")])
+                        configured = True
+                    updates = await bot.get_updates(offset=offset, timeout=poll_timeout, request_timeout=poll_timeout + 8,
+                                                    allowed_updates=["message", "callback_query", "my_chat_member"])
+                except (TelegramNetworkError, TelegramServerError, TimeoutError) as exc:
+                    if outages is None:
+                        raise
+                    outages.failed(key)
+                    LOG.info("Funnel %s polling interrupted (%s), retrying in 5s", bot_id, type(exc).__name__)
+                    connected = False
+                    if await db(change_status, bot_id, generation, "network") is False:
+                        return
+                    await asyncio.sleep(5)
+                    continue
                 if await db(change_status, bot_id, generation, "online") is False:
                     return  # Removed or replaced while getUpdates was in flight.
+                if outages is not None:
+                    outages.resolved(key, confirmed=True)
                 connected = True
                 groups = {}
                 for update in updates:
@@ -407,10 +422,14 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
                 await send_reminders(bot)
                 await deliver_broadcast(bot, bot_id, generation, db)
             except (TelegramUnauthorizedError, TelegramNotFound):
+                if outages is not None:
+                    outages.resolved(key, confirmed=False)
                 LOG.exception("Funnel %s authentication failed", bot_id)
                 await db(change_status, bot_id, generation, "invalid")
                 return
             except TelegramConflictError:
+                if outages is not None:
+                    outages.resolved(key, confirmed=False)
                 LOG.exception("Funnel %s polling conflict · Telegram 409", bot_id)
                 connected = False
                 await db(change_status, bot_id, generation, "conflict")
@@ -420,6 +439,8 @@ async def poll_bot(bot_id, generation, owner_id, ciphertext, offset, db, hub_url
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if outages is not None:
+                    outages.resolved(key, confirmed=False)
                 LOG.warning("Bot %s request failed (%s)", bot_id, type(exc).__name__, exc_info=True)
                 connected = False
                 await db(change_status, bot_id, generation, "network")
@@ -509,6 +530,7 @@ async def run(lock):
             return await asyncio.to_thread(fn, *args, **kwargs)
 
     tasks = {}
+    outages = PollingOutages(owner_alerts.active.enqueue) if owner_alerts.active else None
     next_heartbeat = 0.0
     async with create_telegram_bot(CFG.BOT_TOKEN).context() as primary:
         hub_url = None
@@ -531,9 +553,12 @@ async def run(lock):
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
                         del tasks[bot_id]
+                if outages is not None:
+                    outages.tick(desired)
                 for bot_id, config in desired.items():
                     if bot_id not in tasks:
-                        tasks[bot_id] = (config[0], asyncio.create_task(poll_bot(bot_id, *config, db, hub_url)))
+                        task = asyncio.create_task(poll_bot(bot_id, *config, db, hub_url, outages=outages))
+                        tasks[bot_id] = (config[0], task)
                 if loop.time() >= next_heartbeat:
                     next_heartbeat = loop.time() + 20
                     try:
